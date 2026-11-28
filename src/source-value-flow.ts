@@ -4040,16 +4040,39 @@ class SourceValueFlow {
         let cells=this.nativeMemberReceivers.get(node);if(!cells){cells=new Map();this.nativeMemberReceivers.set(node,cells);}
         let keys=cells.get(receiver);if(!keys){keys=new Map();cells.set(receiver,keys);}
         const prior=keys.get(key);if(prior)return prior;
-        const result=this.newCell(),seen=new Set<Atom>();keys.set(key,result);
-        this.rule([receiver],()=>{for(const atom of receiver.values){
-            if(seen.has(atom))continue;seen.add(atom);
-            if(!this.ordinaryOwner(atom)||this.isNativeValue(atom)){this.publish(result,atom);continue;}
-            const member=this.property(this.atomCell(atom),key,node);
-            // Only a native member: an unknown one (an opaque shape's) is a
-            // separate callee at this site, whose call writes every receiver.
-            this.rule([member],()=>{if([...member.values].some(value=>this.isNativeValue(value)))this.publish(result,atom);});
+        const result=this.newCell(),kept=new Set<Atom>();keys.set(key,result);
+        let rule!:Rule;rule=this.rule([receiver],()=>{for(const atom of receiver.values){
+            if(kept.has(atom))continue;
+            if(!this.ordinaryOwner(atom)||this.isNativeValue(atom)||this.memberMayBeNative(atom,key,rule)){kept.add(atom);this.publish(result,atom);}
         }});
         return result;
+    }
+    /** Whether `atom[key]` can be a native value, decided on the object graph
+     * without performing the read: a read would run the getters it meets
+     * again at this site, whose fresh results feed back as new receivers.
+     * Along the prototype chain a native instance, an accessor for the key
+     * (or for unknown keys), a field holding a native value, or a builtin's
+     * member that the model does not represent may supply one. An unknown
+     * member (an opaque shape's) is a separate callee at the call site,
+     * whose call writes every receiver. */
+    private memberMayBeNative(atom:Atom,key:string,rule:Rule):boolean {
+        const pending=[atom],seen=new Set<ObjectOwner>();
+        while(pending.length){
+            const current=pending.pop()!;
+            if(this.isNativeValue(current))return true;
+            const owner=this.ordinaryOwner(current);if(!owner||seen.has(owner))continue;seen.add(owner);
+            if(owner.nativeInstance!==undefined)return true;
+            this.watch(rule,owner.shape);
+            if(owner.accessors.has(key)||owner.accessors.has(null))return true;
+            const field=owner.fields.get(key);
+            if(field){this.watch(rule,field);if([...field.values].some(value=>this.isNativeValue(value)))return true;}
+            if(current.tag==="builtin"&&!owner.closedOwn){
+                const presence=this.presence(owner,key);this.watch(rule,presence);
+                if(!presence.values.has(this.primitive(true)))return true;
+            }
+            if(owner.prototype){this.watch(rule,owner.prototype);for(const prototype of owner.prototype.values)if(prototype!==this.primitive(null))pending.push(prototype);}
+        }
+        return false;
     }
     private conversionReceiver(atom:Atom,context:ts.Node|undefined,hint:PrimitiveHint):Cell {
         const site=context??this.conversionWithoutContext;
