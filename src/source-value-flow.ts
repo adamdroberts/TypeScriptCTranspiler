@@ -870,6 +870,15 @@ class SourceValueFlow {
     private readonly cells = new Map<ts.Node, Cell>();
     private readonly presenceRules = new Set<Rule>();
     private presenceClosed = false;
+    /** Rules whose property key waits on empty cells. Before empty facts are
+     * sealed as unknown, keys close: a read of a primitive base whose key is
+     * still waiting (not on an eval or Function source) takes every key of
+     * the value (a String's code units and length, its wrapper prototype's
+     * members),
+     * which is what it reads once sealing makes the key's empty inputs
+     * unknown, instead of being sealed itself as an unknown value first. */
+    private readonly pendingKeyRules = new Set<Rule>();
+    private keysClosed = false;
     private readonly errorPrototypes = new Map<string,Cell>();
     private readonly primitivePrototypes = new Map<string,Cell>();
     private readonly typedArrayPrototypes = new Map<string,Cell>();
@@ -4358,7 +4367,7 @@ class SourceValueFlow {
         key = this.primitiveConversion(key, context);
         const {proof, pending, unresolved} = this.primitiveState(key, rule);
         if (proof.primitiveComplete) return [...new Set(proof.values.map(value => typeof value === "symbol" ? value : String(value)))];
-        if (pending && !unresolved) return undefined;
+        if (pending && !unresolved) {this.pendingKeyRules.add(rule); return undefined;}
         // Primitive key extent cannot introduce a user-code conversion.
         // Actual object hooks remain on the shared ToPrimitive graph.
         if (context && (this.primitiveKinds(key) & (KIND_OBJECT | KIND_FUNCTION))) {
@@ -4483,7 +4492,8 @@ class SourceValueFlow {
         let rule!: Rule;
         rule = this.rule([base,key,converted], () => {
             for(const input of [base,converted])if(input.values.has(this.abrupt))this.publish(result,this.abrupt);
-            const names = this.propertyKeys(key, rule, context);
+            let names = this.propertyKeys(key, rule, context);
+            if (names === undefined && this.keysClosed && !this.primitiveReadiness(converted).pendingSource && this.primitiveBase(base)) names = null;
             const domain = names === null ? this.computedKeyDomain(key) : null;
             if (names === null) {
                 const projection=this.propertyKeyDomain(base,context,rule,domain?"numeric":"all");
@@ -4511,6 +4521,19 @@ class SourceValueFlow {
             }
         });
         return result;
+    }
+    /** Whether every value of `base` is a primitive (or a completion
+     * marker): any key of one reads its wrapper prototype chain's members
+     * (and a String's code units and length), no unknown object's. */
+    private primitiveBase(base:Cell):boolean {
+        let primitives=false;
+        for(const atom of base.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            const kinds=this.primitiveKinds(this.atomCell(atom));
+            if(!kinds||kinds&~KIND_PRIMITIVE)return false;
+            primitives=true;
+        }
+        return primitives;
     }
     private computedKeyDomain(key: Cell): {numeric: boolean; keys: readonly SourcePropertyKey[]} | null {
         if (!key.values.nonempty) return null;
@@ -11695,6 +11718,7 @@ class SourceValueFlow {
             // otherwise empty forwarding edge.
             for(const [node,calls]of this.callResults)for(const cell of calls.values())if(this.normalResults.has(cell))changed=this.sealSourceValue(node,cell)||changed;
             if(changed)continue;
+            if(!this.keysClosed){this.keysClosed=true;if(this.pendingKeyRules.size){for(const rule of this.pendingKeyRules)this.schedule(rule);continue;}}
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell)||changed;
             if (!changed) break;
         }
