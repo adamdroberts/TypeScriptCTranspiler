@@ -7111,6 +7111,7 @@ class SourceValueFlow {
         const result=this.newCell(),objects=coerce?this.toObject(input,context):input;calls.set(signature,result);
         this.returnTransforms.set(result,{kind:"projection",inputs:[input],evaluate:inputs=>this.getPrototype(inputs[0]!,context,coerce)});
         const selected=new Set<Atom>(),pending=this.newCell(),cells=new Map<Atom,Cell>();this.copy(objects,pending);
+        let opaque:Cell|undefined,escaped=false;
         const fail=()=>{this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));};
         let rule!:Rule;rule=this.rule([pending],()=>{for(const atom of pending.values){
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
@@ -7144,9 +7145,11 @@ class SourceValueFlow {
             }else if(atom.tag==="unknown"||atom.tag==="opaque-object"){
                 this.publish(result,this.isNativeValue(atom)?this.nativeUnknown:this.unknown);fail();
                 // A getPrototypeOf trap is user code reachable only through
-                // the argument: it escapes as a callee rather than widening
-                // every global binding.
-                if(!selected.has(atom)){selected.add(atom);this.onActive(context,()=>this.escapeCallableArgument(objects,context));}
+                // that value: it alone escapes as a callee, rather than every
+                // object beside it in the argument or every global binding.
+                // A native value's trap, if any, is a callable that already
+                // escaped to natives, whose calls its escape models.
+                if(!selected.has(atom)){selected.add(atom);if(!this.isNativeValue(atom)){opaque??=this.newCell();this.publish(opaque,atom);if(!escaped){escaped=true;const values=opaque;this.onActive(context,()=>this.escapeCallableArgument(values,context));}}}
             }else fail();
         }});return result;
     }
@@ -10156,7 +10159,9 @@ class SourceValueFlow {
                         // value (one shared atom rather than an error object per
                         // site); a Proxy or unknown code may throw any value.
                         if (handler) this.publish(handler, typedArrayNative&&!proxy?this.nativeException(node):directCallees&&!proxy?this.nativeUnknown:this.unknown);
-                        if(invocation.construct)this.publish(result!,this.opaqueObject);
+                        // A native constructor's object is a native value: its
+                        // members run no program code beyond the escapes.
+                        if(invocation.construct)this.publish(result!,directCallees&&!proxy?this.nativeUnknown:this.opaqueObject);
                         else if(arrayEffect?.receiverResult)this.copy(this.toObject(invocation.receiver,node),result!);
                         // A lazy helper (map, filter, take, drop, flatMap) returns a
                         // fresh Iterator Helper; its underlying iterator and
