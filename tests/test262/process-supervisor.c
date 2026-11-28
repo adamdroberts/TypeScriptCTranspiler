@@ -75,10 +75,17 @@ static int direct_children(pid_t **children, size_t *count) {
     return 0;
 }
 
-/* Returns 1 when a surviving descendant was killed, 0 when none existed, -1 on containment failure. */
+/* Returns 1 when a surviving descendant was killed, 0 when none existed, -1 on containment failure.
+ * A killed process stays listed until the kernel has torn it down; one with a
+ * large address space (a compile holding gigabytes) can take seconds, so the
+ * bound is a deadline rather than a round count. */
+#define DESCENDANT_DRAIN_DEADLINE_MS 60000LL
 static int terminate_descendants(void) {
     bool observed = false;
-    for (int round = 0; round < 1000; round++) {
+    const long long started = monotonic_milliseconds();
+    for (int round = 0;; round++) {
+        const long long now = monotonic_milliseconds();
+        if (started < 0 || now < 0 || now - started >= DESCENDANT_DRAIN_DEADLINE_MS) break;
         pid_t *children = NULL;
         size_t count = 0;
         if (direct_children(&children, &count) != 0) return -1;
@@ -100,7 +107,7 @@ static int terminate_descendants(void) {
         }
         free(children);
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
-        struct timespec pause = { .tv_sec = 0, .tv_nsec = 1000000L };
+        struct timespec pause = { .tv_sec = 0, .tv_nsec = round < 100 ? 1000000L : 10000000L };
         nanosleep(&pause, NULL);
     }
     errno = EBUSY;
