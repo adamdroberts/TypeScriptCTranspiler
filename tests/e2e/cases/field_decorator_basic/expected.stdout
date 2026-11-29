@@ -1,2 +1,2 @@
-decorators: field:value:false|field:count:true|
+decorators: field:count:true|field:value:false|
 fields: 5 2

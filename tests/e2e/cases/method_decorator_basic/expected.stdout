@@ -1,2 +1,2 @@
-decorators: method:getValue:false|method:label:true|
+decorators: method:label:true|method:getValue:false|
 calls: 3 box

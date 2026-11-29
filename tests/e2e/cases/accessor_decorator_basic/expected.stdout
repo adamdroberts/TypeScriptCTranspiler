@@ -1,1 +1,1 @@
-decorators: getter:value:false|setter:value:false|getter:label:true|
+decorators: getter:label:true|getter:value:false|setter:value:false|

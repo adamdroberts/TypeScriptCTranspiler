@@ -717,8 +717,6 @@ class Emitter {
     private nativeObjectValueInitializers = new Map<string, string>();
     private classInstanceFieldGetterAdapters = new Map<string, string>();
     private classInstanceFieldSetterAdapters = new Map<string, string>();
-    private decoratorAddInitializerAdapter: string | null = null;
-    private decoratorApplyFieldInitializersHelper = false;
     private eventListenerAdapters = new Map<string, string>();
     private eventListenerIdentities = new Map<string, string>();
     private capturedCellsCache = new WeakMap<ts.Node, Map<ts.Symbol, CaptureCell>>();
@@ -1308,6 +1306,8 @@ class Emitter {
             // A struct holds every field as own storage; a `declare` field
             // defines none, and an auto-accessor's field is private storage.
             declaration.members.some(member => isTypeOnlyClassElement(member) || isAutoAccessorElement(member)) ||
+            // Decorators apply to class definitions.
+            this.classHasDecorators(declaration) ||
             this.sourceEnvironmentEnabled(declaration.getSourceFile()) ||
             !!declaration.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword);
     }
@@ -12834,20 +12834,6 @@ class Emitter {
                 return;
             }
             this.emitClassStaticInitializers(initBuf, inner);
-            const metadata = this.classHasDecorators(inner)
-                ? this.freshTemp("_decorator_metadata")
-                : null;
-            const initializers = metadata
-                ? this.freshTemp("_decorator_initializers")
-                : null;
-            if (metadata) {
-                initBuf.line(`tsc_object_t* ${metadata} = tsc_object_new();`);
-                initBuf.line(`tsc_array_t* ${initializers} = tsc_array_new(sizeof(tsc_value_t), 4);`);
-                this.emitClassFieldDecoratorInitializerSetup(initBuf, inner);
-            }
-            this.emitClassMemberDecorators(initBuf, inner, metadata, initializers);
-            this.emitClassDecorators(initBuf, inner, metadata, initializers);
-            this.emitDecoratorInitializers(initBuf, initializers);
             if (this.emitTest262ScriptGlobalClassLexicalInitializer(initBuf, inner)) return;
             this.emitModuleClassLexicalInitializer(initBuf, inner);
             return;
@@ -21512,9 +21498,7 @@ class Emitter {
         const binding = this.moduleLexicalBindingForDeclaration(declaration) ??
             this.moduleDefaultExportBindings.get(declaration);
         if (!binding) return false;
-        const value = constructorValue ?? (this.classHasDecorators(declaration)
-            ? this.classDecoratorValue(declaration)
-            : this.classConstructorValue(declaration));
+        const value = constructorValue ?? this.classConstructorValue(declaration);
         buf.line(`${binding.cName} = ${this.coerce(value, T_VALUE, declaration)};`);
         buf.line(`${binding.gcRoot} = tsc_value_gc_root(${binding.cName});`);
         buf.line(`${binding.initialized} = true;`);
@@ -22157,9 +22141,7 @@ class Emitter {
         constructorValue?: EmitResult,
     ): boolean {
         if (!this.isTest262ScriptGlobalLexicalDeclaration(declaration)) return false;
-        const value = constructorValue ?? (this.classHasDecorators(declaration)
-            ? this.classDecoratorValue(declaration)
-            : this.classConstructorValue(declaration));
+        const value = constructorValue ?? this.classConstructorValue(declaration);
         buf.line(
             `${this.isTest262EvalSourceFile(declaration.getSourceFile()) ? "tsc_environment_binding_initialize" : "tsc_global_lexical_initialize"}(${this.test262GlobalBindingKey(declaration.name.text)}, ` +
             `${this.coerce(value, T_VALUE, declaration)});`,
@@ -24517,11 +24499,7 @@ class Emitter {
                 const { propertyKey } = this.classMemberPropertyKey(member.name);
                 const type = this.prepareType(mapType(member, this.checker));
                 const initial = this.emitClassFieldInitializer(member);
-                let value = this.coerce(initial, type, member);
-                if (this.classMemberHasDecorators(member)) {
-                    value = this.coerce({ c: `tsc_decorator_apply_field_initializers(${this.classFieldDecoratorInitializersName(cd, member)}, ${this.coerce({ c: value, ty: type }, T_VALUE, member)})`, ty: T_VALUE }, type, member);
-                    this.ensureDecoratorApplyFieldInitializersHelper();
-                }
+                const value = this.coerce(initial, type, member);
                 this.emitClassInstanceFieldDefinition(this.defs, cd, field, type, value, propertyKey);
             }
         } finally {
@@ -24547,32 +24525,6 @@ class Emitter {
             | undefined;
         const ctorParams = this.collectParams(ctor?.parameters ?? []);
 
-        if (ts.canHaveDecorators(cd) && (ts.getDecorators(cd) ?? []).length > 0) {
-            this.agentStorage.declare("tsc_value_t",this.classDecoratorReplacementName(cd));
-        }
-        for (const m of cd.members) {
-            if (ts.isPropertyDeclaration(m) && this.classMemberHasDecorators(m)) {
-                this.agentStorage.declare("tsc_array_t*",this.classFieldDecoratorInitializersName(cd, m));
-            }
-            if (ts.isMethodDeclaration(m) && isStatic(m) && this.classMemberHasDecorators(m)) {
-                this.agentStorage.declare("tsc_value_t",this.classStaticMethodDecoratorReplacementName(cd, m));
-            }
-            if (ts.isMethodDeclaration(m) && !isStatic(m) && this.classMemberHasDecorators(m)) {
-                this.agentStorage.declare("tsc_value_t",this.classInstanceMethodDecoratorReplacementName(cd, m));
-            }
-            if (ts.isGetAccessorDeclaration(m) && isStatic(m) && this.classMemberHasDecorators(m)) {
-                this.agentStorage.declare("tsc_value_t",this.classStaticGetterDecoratorReplacementName(cd, m));
-            }
-            if (ts.isGetAccessorDeclaration(m) && !isStatic(m) && this.classMemberHasDecorators(m)) {
-                this.agentStorage.declare("tsc_value_t",this.classInstanceGetterDecoratorReplacementName(cd, m));
-            }
-            if (ts.isSetAccessorDeclaration(m) && isStatic(m) && this.classMemberHasDecorators(m)) {
-                this.agentStorage.declare("tsc_value_t",this.classStaticSetterDecoratorReplacementName(cd, m));
-            }
-            if (ts.isSetAccessorDeclaration(m) && !isStatic(m) && this.classMemberHasDecorators(m)) {
-                this.agentStorage.declare("tsc_value_t",this.classInstanceSetterDecoratorReplacementName(cd, m));
-            }
-        }
         this.defs.line();
 
         this.emitClassInstanceInitializers(cd);
@@ -24731,314 +24683,6 @@ class Emitter {
 
     private classMemberHasDecorators(member: ts.ClassElement): boolean {
         return ts.canHaveDecorators(member) && (ts.getDecorators(member) ?? []).length > 0;
-    }
-
-    private classDecoratorReplacementName(cd: ts.ClassDeclaration): string {
-        if (!cd.name) unsupported(cd, "decorated classes require a named class");
-        return `${nativeTypeName(cd)}_class_decorator_replacement`;
-    }
-
-    private classFieldDecoratorInitializersName(
-        cd: ts.ClassDeclaration,
-        member: ts.PropertyDeclaration,
-    ): string {
-        if (!cd.name) unsupported(cd, "decorated fields require a named class");
-        const fieldName = this.staticPropertyName(member.name);
-        if (!fieldName) {
-            unsupported(member.name, "decorated field names must resolve to a string or number literal");
-        }
-        const scope = isStatic(member) ? "static" : "instance";
-        return `${nativeTypeName(cd)}_${scope}_${mangleIdent(fieldName)}_decorator_initializers`;
-    }
-
-    private classStaticMethodDecoratorReplacementName(
-        cd: ts.ClassDeclaration,
-        member: ts.MethodDeclaration,
-    ): string {
-        if (!cd.name) unsupported(cd, "decorated static methods require a named class");
-        const methodName = this.staticPropertyName(member.name);
-        if (!methodName) {
-            unsupported(member.name, "decorated static method names must resolve to a string or number literal");
-        }
-        return `${nativeTypeName(cd)}_static_${mangleIdent(methodName)}_decorator_replacement`;
-    }
-
-    private classInstanceMethodDecoratorReplacementName(
-        cd: ts.ClassDeclaration,
-        member: ts.MethodDeclaration,
-    ): string {
-        if (!cd.name) unsupported(cd, "decorated instance methods require a named class");
-        const methodName = this.staticPropertyName(member.name);
-        if (!methodName) {
-            unsupported(member.name, "decorated instance method names must resolve to a string or number literal");
-        }
-        return `${nativeTypeName(cd)}_instance_${mangleIdent(methodName)}_decorator_replacement`;
-    }
-
-    private classStaticGetterDecoratorReplacementName(
-        cd: ts.ClassDeclaration,
-        member: ts.GetAccessorDeclaration,
-    ): string {
-        if (!cd.name) unsupported(cd, "decorated static getters require a named class");
-        const getterName = this.staticPropertyName(member.name);
-        if (!getterName) {
-            unsupported(member.name, "decorated static getter names must resolve to a string or number literal");
-        }
-        return `${nativeTypeName(cd)}_static_get_${mangleIdent(getterName)}_decorator_replacement`;
-    }
-
-    private classInstanceGetterDecoratorReplacementName(
-        cd: ts.ClassDeclaration,
-        member: ts.GetAccessorDeclaration,
-    ): string {
-        if (!cd.name) unsupported(cd, "decorated instance getters require a named class");
-        const getterName = this.staticPropertyName(member.name);
-        if (!getterName) {
-            unsupported(member.name, "decorated instance getter names must resolve to a string or number literal");
-        }
-        return `${nativeTypeName(cd)}_instance_get_${mangleIdent(getterName)}_decorator_replacement`;
-    }
-
-    private classStaticSetterDecoratorReplacementName(
-        cd: ts.ClassDeclaration,
-        member: ts.SetAccessorDeclaration,
-    ): string {
-        if (!cd.name) unsupported(cd, "decorated static setters require a named class");
-        const setterName = this.staticPropertyName(member.name);
-        if (!setterName) {
-            unsupported(member.name, "decorated static setter names must resolve to a string or number literal");
-        }
-        return `${nativeTypeName(cd)}_static_set_${mangleIdent(setterName)}_decorator_replacement`;
-    }
-
-    private classInstanceSetterDecoratorReplacementName(
-        cd: ts.ClassDeclaration,
-        member: ts.SetAccessorDeclaration,
-    ): string {
-        if (!cd.name) unsupported(cd, "decorated instance setters require a named class");
-        const setterName = this.staticPropertyName(member.name);
-        if (!setterName) {
-            unsupported(member.name, "decorated instance setter names must resolve to a string or number literal");
-        }
-        return `${nativeTypeName(cd)}_instance_set_${mangleIdent(setterName)}_decorator_replacement`;
-    }
-
-    private emitClassFieldDecoratorInitializerSetup(buf: CBuf, cd: ts.ClassDeclaration): void {
-        if (ts.canHaveDecorators(cd) && (ts.getDecorators(cd) ?? []).length > 0) {
-            buf.line(`${this.classDecoratorReplacementName(cd)} = tsc_value_undefined();`);
-        }
-        for (const member of cd.members) {
-            if (!this.classMemberHasDecorators(member)) continue;
-            if (ts.isPropertyDeclaration(member)) {
-                buf.line(`${this.classFieldDecoratorInitializersName(cd, member)} = tsc_array_new(sizeof(tsc_value_t), 2);`);
-            } else if (ts.isMethodDeclaration(member) && isStatic(member)) {
-                buf.line(`${this.classStaticMethodDecoratorReplacementName(cd, member)} = tsc_value_undefined();`);
-            } else if (ts.isMethodDeclaration(member) && !isStatic(member)) {
-                buf.line(`${this.classInstanceMethodDecoratorReplacementName(cd, member)} = tsc_value_undefined();`);
-            } else if (ts.isGetAccessorDeclaration(member) && isStatic(member)) {
-                buf.line(`${this.classStaticGetterDecoratorReplacementName(cd, member)} = tsc_value_undefined();`);
-            } else if (ts.isGetAccessorDeclaration(member) && !isStatic(member)) {
-                buf.line(`${this.classInstanceGetterDecoratorReplacementName(cd, member)} = tsc_value_undefined();`);
-            } else if (ts.isSetAccessorDeclaration(member) && isStatic(member)) {
-                buf.line(`${this.classStaticSetterDecoratorReplacementName(cd, member)} = tsc_value_undefined();`);
-            } else if (ts.isSetAccessorDeclaration(member) && !isStatic(member)) {
-                buf.line(`${this.classInstanceSetterDecoratorReplacementName(cd, member)} = tsc_value_undefined();`);
-            }
-        }
-    }
-
-    private emitClassDecorators(
-        buf: CBuf,
-        cd: ts.ClassDeclaration,
-        metadata: string | null,
-        initializers: string | null,
-    ): void {
-        if (!cd.name || !ts.canHaveDecorators(cd)) return;
-        const decorators = ts.getDecorators(cd) ?? [];
-        if (decorators.length === 0) return;
-        const decoratorFns = decorators.length > 1
-            ? this.emitDecoratorFunctionValues(buf, decorators, "class decorator")
-            : null;
-        for (let i = decorators.length - 1; i >= 0; i--) {
-            const decorator = decorators[i]!;
-            const callee = decoratorFns
-                ? { c: decoratorFns[i]!, ty: T_VALUE }
-                : decorator.expression;
-            const call = this.emitDecoratorFunctionCall(
-                callee,
-                [
-                    this.classDecoratorValue(cd),
-                    this.classDecoratorContext(cd, metadata, initializers),
-                ],
-                decoratorFns ? decorator.expression : "class decorator",
-            );
-            const out = this.freshTemp("_class_decorator_result");
-            const replacement = this.classDecoratorReplacementName(cd);
-            buf.line(`{ tsc_value_t ${out} = ${call}; if (!tsc_value_is_undefined(${out})) ${replacement} = ${out}; }`);
-        }
-    }
-
-    private emitClassMemberDecorators(
-        buf: CBuf,
-        cd: ts.ClassDeclaration,
-        metadata: string | null,
-        initializers: string | null,
-    ): void {
-        if (!cd.name) return;
-        for (const member of cd.members) {
-            if (
-                !ts.isMethodDeclaration(member) &&
-                !ts.isPropertyDeclaration(member) &&
-                !ts.isGetAccessorDeclaration(member) &&
-                !ts.isSetAccessorDeclaration(member)
-            ) {
-                continue;
-            }
-            if (!ts.canHaveDecorators(member)) continue;
-            const decorators = ts.getDecorators(member) ?? [];
-            if (decorators.length === 0) continue;
-            const memberName = this.staticPropertyName(member.name);
-            if (!memberName) {
-                unsupported(member.name, "decorated member names must resolve to a string or number literal");
-            }
-            const kind = ts.isMethodDeclaration(member)
-                ? "method"
-                : ts.isPropertyDeclaration(member)
-                    ? "field"
-                    : ts.isGetAccessorDeclaration(member)
-                        ? "getter"
-                        : "setter";
-            const label = `${kind} decorator`;
-            const decoratorFns = decorators.length > 1
-                ? this.emitDecoratorFunctionValues(buf, decorators, label)
-                : null;
-            for (let i = decorators.length - 1; i >= 0; i--) {
-                const decorator = decorators[i]!;
-                const callee = decoratorFns
-                    ? { c: decoratorFns[i]!, ty: T_VALUE }
-                    : decorator.expression;
-                const valueArg = ts.isMethodDeclaration(member) && isStatic(member)
-                    ? this.classStaticMethodDecoratorValue(cd, member)
-                    : ts.isMethodDeclaration(member) && !isStatic(member)
-                        ? this.classInstanceMethodDecoratorValue(cd, member)
-                    : ts.isGetAccessorDeclaration(member) && isStatic(member)
-                        ? this.classStaticGetterDecoratorValue(cd, member)
-                        : ts.isGetAccessorDeclaration(member) && !isStatic(member)
-                            ? this.classInstanceGetterDecoratorValue(cd, member)
-                        : ts.isSetAccessorDeclaration(member) && isStatic(member)
-                            ? this.classStaticSetterDecoratorValue(cd, member)
-                        : ts.isSetAccessorDeclaration(member) && !isStatic(member)
-                            ? this.classInstanceSetterDecoratorValue(cd, member)
-                            : { c: "tsc_value_undefined()", ty: T_VALUE };
-                const args = [
-                    valueArg,
-                    this.classMemberDecoratorContext(member, kind, memberName, metadata, initializers),
-                ];
-                if (ts.isPropertyDeclaration(member)) {
-                    const result = this.emitDecoratorFunctionCallValue(
-                        callee,
-                        args,
-                        decoratorFns ? decorator.expression : label,
-                    );
-                    const out = this.freshTemp("_field_decorator_result");
-                    const list = this.classFieldDecoratorInitializersName(cd, member);
-                    buf.line(`{ tsc_value_t ${out} = ${result}; if (!tsc_value_is_undefined(${out})) tsc_array_unshift_raw(${list}, &${out}); }`);
-                    continue;
-                }
-                const result = this.emitDecoratorFunctionCallValue(
-                    callee,
-                    args,
-                    decoratorFns ? decorator.expression : label,
-                );
-                if (ts.isMethodDeclaration(member) && isStatic(member)) {
-                    const out = this.freshTemp("_method_decorator_result");
-                    const replacement = this.classStaticMethodDecoratorReplacementName(cd, member);
-                    buf.line(`{ tsc_value_t ${out} = ${result}; if (!tsc_value_is_undefined(${out})) ${replacement} = ${out}; }`);
-                } else if (ts.isMethodDeclaration(member) && !isStatic(member)) {
-                    const out = this.freshTemp("_method_decorator_result");
-                    const replacement = this.classInstanceMethodDecoratorReplacementName(cd, member);
-                    buf.line(`{ tsc_value_t ${out} = ${result}; if (!tsc_value_is_undefined(${out})) ${replacement} = ${out}; }`);
-                } else if (ts.isGetAccessorDeclaration(member) && isStatic(member)) {
-                    const out = this.freshTemp("_getter_decorator_result");
-                    const replacement = this.classStaticGetterDecoratorReplacementName(cd, member);
-                    buf.line(`{ tsc_value_t ${out} = ${result}; if (!tsc_value_is_undefined(${out})) ${replacement} = ${out}; }`);
-                } else if (ts.isGetAccessorDeclaration(member) && !isStatic(member)) {
-                    const out = this.freshTemp("_getter_decorator_result");
-                    const replacement = this.classInstanceGetterDecoratorReplacementName(cd, member);
-                    buf.line(`{ tsc_value_t ${out} = ${result}; if (!tsc_value_is_undefined(${out})) ${replacement} = ${out}; }`);
-                } else if (ts.isSetAccessorDeclaration(member) && isStatic(member)) {
-                    const out = this.freshTemp("_setter_decorator_result");
-                    const replacement = this.classStaticSetterDecoratorReplacementName(cd, member);
-                    buf.line(`{ tsc_value_t ${out} = ${result}; if (!tsc_value_is_undefined(${out})) ${replacement} = ${out}; }`);
-                } else if (ts.isSetAccessorDeclaration(member) && !isStatic(member)) {
-                    const out = this.freshTemp("_setter_decorator_result");
-                    const replacement = this.classInstanceSetterDecoratorReplacementName(cd, member);
-                    buf.line(`{ tsc_value_t ${out} = ${result}; if (!tsc_value_is_undefined(${out})) ${replacement} = ${out}; }`);
-                } else {
-                    buf.line(`(void)(${result});`);
-                }
-            }
-            if (isStatic(member) || !ts.isPropertyDeclaration(member)) {
-                const constructor = this.classConstructorValue(cd).c;
-                const target = isStatic(member) ? constructor : `tsc_value_get_prop(${constructor}, ${this.stringLit("prototype")})`;
-                const key = this.stringLit(memberName);
-                if (ts.isPropertyDeclaration(member)) {
-                    const list = this.classFieldDecoratorInitializersName(cd, member);
-                    this.ensureDecoratorApplyFieldInitializersHelper();
-                    buf.line(`if (!tsc_value_define_property_desc(${target}, ${key}, ` +
-                        `tsc_decorator_apply_field_initializers(${list}, tsc_value_get_prop(${target}, ${key})), ` +
-                        `true, true, true, true, true, true, true)) ` +
-                        `tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("class static field definition failed"));`);
-                } else if (ts.isMethodDeclaration(member)) {
-                    const value = isStatic(member) ? this.classStaticMethodDecoratorValue(cd, member) : this.classInstanceMethodDecoratorValue(cd, member);
-                    buf.line(`(void)tsc_value_define_property_desc(${target}, ${key}, ${value.c}, ` +
-                        `true, true, true, false, true, true, true);`);
-                } else {
-                    const getter = ts.isGetAccessorDeclaration(member);
-                    const value = isStatic(member)
-                        ? getter ? this.classStaticGetterDecoratorValue(cd, member).c : this.classStaticSetterDecoratorValue(cd, member as ts.SetAccessorDeclaration).c
-                        : getter ? this.classInstanceGetterDecoratorValue(cd, member).c : this.classInstanceSetterDecoratorValue(cd, member as ts.SetAccessorDeclaration).c;
-                    buf.line(`(void)tsc_value_object_define_${getter ? "getter" : "setter"}(${target}, ${key}, ${value});`);
-                }
-            }
-        }
-    }
-
-    private classDecoratorValue(cd: ts.ClassDeclaration): EmitResult {
-        // Member decorators retain the original constructor. Only a class
-        // decorator owns a constructor replacement cell.
-        if (!ts.canHaveDecorators(cd) || !(ts.getDecorators(cd) ?? []).length) return this.classConstructorValue(cd);
-        const replacement = this.classDecoratorReplacementName(cd);
-        return {
-            c: `({ tsc_value_t _decorator_current = ${replacement}; ` +
-                `tsc_value_is_undefined(_decorator_current) ? ${this.classConstructorValue(cd).c} : _decorator_current; })`,
-            ty: T_VALUE,
-        };
-    }
-
-    private classStaticMethodDecoratorValue(
-        cd: ts.ClassDeclaration,
-        member: ts.MethodDeclaration,
-    ): EmitResult {
-        const replacement = this.classStaticMethodDecoratorReplacementName(cd, member);
-        const key = this.staticPropertyName(member.name);
-        if (key === null) unsupported(member, "class static member key is outside the canonical definition plan");
-        const original = `tsc_value_get_prop(tsc_value_get_own_property_descriptor(${this.classConstructorValue(cd).c}, ${this.stringLit(key)}), ${this.stringLit('value')})`;
-        return {
-            c: `({ tsc_value_t _decorator_current = ${replacement}; tsc_value_is_undefined(_decorator_current) ? ${original} : _decorator_current; })`,
-            ty: T_VALUE,
-        };
-    }
-
-    private classInstanceMethodDecoratorValue(
-        cd: ts.ClassDeclaration,
-        member: ts.MethodDeclaration,
-    ): EmitResult {
-        const replacement = this.classInstanceMethodDecoratorReplacementName(cd, member);
-        const { propertyKey: key } = this.classMemberPropertyKey(member.name);
-        const prototype = `tsc_value_get_prop(${this.classConstructorValue(cd).c}, ${this.stringLit("prototype")})`;
-        const original = `tsc_value_get_prop(tsc_value_get_own_property_descriptor(${prototype}, ${key}), ${this.stringLit("value")})`;
-        return { c: `({ tsc_value_t _decorator_current = ${replacement}; tsc_value_is_undefined(_decorator_current) ? ${original} : _decorator_current; })`, ty: T_VALUE };
     }
 
     private classMemberPublicName(name: ts.PropertyName): string {
@@ -25420,250 +25064,6 @@ class Emitter {
         if (this.anonymousDefaultClassDeclarations.has(cd)) return "default";
         if (!cd.name) unsupported(cd, "class runtime name requires a named class");
         return cd.name.text;
-    }
-
-    private classStaticGetterDecoratorValue(
-        cd: ts.ClassDeclaration,
-        member: ts.GetAccessorDeclaration,
-    ): EmitResult {
-        const replacement = this.classStaticGetterDecoratorReplacementName(cd, member);
-        const key = this.staticPropertyName(member.name);
-        if (key === null) unsupported(member, "class static member key is outside the canonical definition plan");
-        const original = `tsc_value_get_prop(tsc_value_get_own_property_descriptor(${this.classConstructorValue(cd).c}, ${this.stringLit(key)}), ${this.stringLit('get')})`;
-        return {
-            c: `({ tsc_value_t _decorator_current = ${replacement}; tsc_value_is_undefined(_decorator_current) ? ${original} : _decorator_current; })`,
-            ty: T_VALUE,
-        };
-    }
-
-    private classInstanceGetterDecoratorValue(
-        cd: ts.ClassDeclaration,
-        member: ts.GetAccessorDeclaration,
-    ): EmitResult {
-        const replacement = this.classInstanceGetterDecoratorReplacementName(cd, member);
-        const { propertyKey: key } = this.classMemberPropertyKey(member.name);
-        const prototype = `tsc_value_get_prop(${this.classConstructorValue(cd).c}, ${this.stringLit("prototype")})`;
-        const original = `tsc_value_get_prop(tsc_value_get_own_property_descriptor(${prototype}, ${key}), ${this.stringLit("get")})`;
-        return { c: `({ tsc_value_t _decorator_current = ${replacement}; tsc_value_is_undefined(_decorator_current) ? ${original} : _decorator_current; })`, ty: T_VALUE };
-    }
-
-    private classStaticSetterDecoratorValue(
-        cd: ts.ClassDeclaration,
-        member: ts.SetAccessorDeclaration,
-    ): EmitResult {
-        const replacement = this.classStaticSetterDecoratorReplacementName(cd, member);
-        const key = this.staticPropertyName(member.name);
-        if (key === null) unsupported(member, "class static member key is outside the canonical definition plan");
-        const original = `tsc_value_get_prop(tsc_value_get_own_property_descriptor(${this.classConstructorValue(cd).c}, ${this.stringLit(key)}), ${this.stringLit('set')})`;
-        return {
-            c: `({ tsc_value_t _decorator_current = ${replacement}; tsc_value_is_undefined(_decorator_current) ? ${original} : _decorator_current; })`,
-            ty: T_VALUE,
-        };
-    }
-
-    private classInstanceSetterDecoratorValue(
-        cd: ts.ClassDeclaration,
-        member: ts.SetAccessorDeclaration,
-    ): EmitResult {
-        const replacement = this.classInstanceSetterDecoratorReplacementName(cd, member);
-        const { propertyKey: key } = this.classMemberPropertyKey(member.name);
-        const prototype = `tsc_value_get_prop(${this.classConstructorValue(cd).c}, ${this.stringLit("prototype")})`;
-        const original = `tsc_value_get_prop(tsc_value_get_own_property_descriptor(${prototype}, ${key}), ${this.stringLit("set")})`;
-        return { c: `({ tsc_value_t _decorator_current = ${replacement}; tsc_value_is_undefined(_decorator_current) ? ${original} : _decorator_current; })`, ty: T_VALUE };
-    }
-
-    private classDecoratorContext(
-        cd: ts.ClassDeclaration,
-        metadata: string | null,
-        initializers: string | null,
-    ): EmitResult {
-        const name = cd.name?.text ?? "";
-        const obj = this.freshTemp("_class_decorator_ctx");
-        const metadataValue = metadata
-            ? `tsc_value_object(${metadata})`
-            : "tsc_value_object(tsc_object_new())";
-        const initializerLine = initializers
-            ? `tsc_object_set(${obj}, tsc_str_from_lit("addInitializer", 14), tsc_value_function_generic(${this.ensureDecoratorAddInitializerAdapter()}, ${initializers})); `
-            : "";
-        return {
-            c:
-                `({ tsc_object_t* ${obj} = tsc_object_new(); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("kind", 4), tsc_value_string(tsc_str_from_lit("class", 5))); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("name", 4), tsc_value_string(tsc_str_from_lit("${escapeCString(name)}", ${utf8ByteLen(name)}))); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("metadata", 8), ${metadataValue}); ` +
-                initializerLine +
-                `tsc_value_object(${obj}); })`,
-            ty: T_VALUE,
-        };
-    }
-
-    private classMemberDecoratorContext(
-        member: ts.ClassElement,
-        kind: "method" | "field" | "getter" | "setter",
-        name: string,
-        metadata: string | null,
-        initializers: string | null,
-    ): EmitResult {
-        const obj = this.freshTemp("_member_decorator_ctx");
-        const isStaticMember = isStatic(member) ? "true" : "false";
-        const metadataValue = metadata
-            ? `tsc_value_object(${metadata})`
-            : "tsc_value_object(tsc_object_new())";
-        const initializerLine = initializers
-            ? `tsc_object_set(${obj}, tsc_str_from_lit("addInitializer", 14), tsc_value_function_generic(${this.ensureDecoratorAddInitializerAdapter()}, ${initializers})); `
-            : "";
-        return {
-            c:
-                `({ tsc_object_t* ${obj} = tsc_object_new(); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("kind", 4), tsc_value_string(tsc_str_from_lit("${kind}", ${kind.length}))); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("name", 4), tsc_value_string(tsc_str_from_lit("${escapeCString(name)}", ${utf8ByteLen(name)}))); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("static", 6), tsc_value_bool(${isStaticMember})); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("private", 7), tsc_value_bool(false)); ` +
-                `tsc_object_set(${obj}, tsc_str_from_lit("metadata", 8), ${metadataValue}); ` +
-                initializerLine +
-                `tsc_value_object(${obj}); })`,
-            ty: T_VALUE,
-        };
-    }
-
-    private ensureDecoratorAddInitializerAdapter(): string {
-        if (this.decoratorAddInitializerAdapter) return this.decoratorAddInitializerAdapter;
-        const name = "tsc_decorator_add_initializer";
-        this.decoratorAddInitializerAdapter = name;
-        this.defs.open(`static tsc_value_t ${name}(void* env, tsc_value_t this_arg, tsc_array_t* args)`);
-        this.defs.line("(void)this_arg;");
-        this.defs.line("tsc_array_t* list = (tsc_array_t*)env;");
-        this.defs.line("if (!args || args->len < 1) tsc_throw_str(tsc_str_from_cstr(\"Decorator addInitializer expects a function\"));");
-        this.defs.line("tsc_value_t fn = TSC_ARR(tsc_value_t, args, 0);");
-        this.defs.line("if (!tsc_value_is_callable(fn)) tsc_throw_str(tsc_str_from_cstr(\"Decorator addInitializer expects a function\"));");
-        this.defs.line("tsc_array_push_value(list, fn);");
-        this.defs.line("return tsc_value_undefined();");
-        this.defs.close();
-        return name;
-    }
-
-    private emitDecoratorInitializers(buf: CBuf, initializers: string | null): void {
-        if (!initializers) return;
-        const i = this.freshTemp("_decorator_init_i");
-        const fn = this.freshTemp("_decorator_init_fn");
-        const args = this.freshTemp("_decorator_init_args");
-        buf.open(`for (size_t ${i} = 0; ${i} < ${initializers}->len; ${i}++)`);
-        buf.line(`tsc_value_t ${fn} = TSC_ARR(tsc_value_t, ${initializers}, ${i});`);
-        buf.line(`tsc_array_t* ${args} = tsc_array_new(sizeof(tsc_value_t), 1);`);
-        buf.line(`(void)tsc_value_apply_function(${fn}, tsc_value_undefined(), tsc_value_array(${args}));`);
-        buf.close();
-    }
-
-    private ensureDecoratorApplyFieldInitializersHelper(): void {
-        if (this.decoratorApplyFieldInitializersHelper) return;
-        this.decoratorApplyFieldInitializersHelper = true;
-        const signature = "static tsc_value_t tsc_decorator_apply_field_initializers(tsc_array_t* list, tsc_value_t initial)";
-        this.protos.line(signature + ";");
-        const buf = new CBuf();
-        buf.open(signature);
-        buf.line("if (!list || list->len == 0) return initial;");
-        buf.line("tsc_value_t current = initial;");
-        buf.open("for (size_t i = 0; i < list->len; i++)");
-        buf.line("tsc_value_t fn = TSC_ARR(tsc_value_t, list, i);");
-        buf.line("tsc_array_t* args = tsc_array_new(sizeof(tsc_value_t), 1);");
-        buf.line("tsc_array_push_value(args, current);");
-        buf.line("current = tsc_value_apply_function(fn, tsc_value_undefined(), tsc_value_array(args));");
-        buf.close();
-        buf.line("return current;");
-        buf.close();
-        buf.line();
-        this.closureDefs.write(buf.toString());
-    }
-
-    private emitDecoratorFunctionValues(
-        buf: CBuf,
-        decorators: readonly ts.Decorator[],
-        label: string,
-    ): string[] {
-        const names: string[] = [];
-        for (const decorator of decorators) {
-            const name = this.freshTemp("_decorator_fn");
-            const value = this.emitDecoratorFunctionValue(decorator.expression, label);
-            buf.line(`tsc_value_t ${name} = ${value};`);
-            names.push(name);
-        }
-        return names;
-    }
-
-    private emitDecoratorFunctionValue(expr: ts.Expression, label: string): string {
-        if (ts.isIdentifier(expr) && this.isDirectCallableIdentifier(expr)) {
-            return this.emitDirectDecoratorFunctionValue(expr, label);
-        }
-        const callee = this.emitExpr(expr);
-        if (callee.ty.kind === "value") return callee.c;
-        if (callee.ty.kind !== "function" || !callee.ty.ret) {
-            unsupported(expr, `${label} expression must be callable`);
-        }
-        return this.coerce(callee, T_VALUE, expr);
-    }
-
-    private emitDirectDecoratorFunctionValue(expr: ts.Identifier, label: string): string {
-        const sym = this.symbolForIdentifier(expr);
-        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
-        const fnDecl = decl && ts.isVariableDeclaration(decl) && decl.initializer
-            ? decl.initializer
-            : decl;
-        const sig = fnDecl && (
-            ts.isFunctionDeclaration(fnDecl) ||
-            ts.isFunctionExpression(fnDecl) ||
-            ts.isArrowFunction(fnDecl)
-        )
-            ? this.checker.getSignatureFromDeclaration(fnDecl)
-            : null;
-        if (!sig) unsupported(expr, `${label} expression must be callable`);
-        const params = sig.getParameters().map((param) => {
-            const paramDecl = param.valueDeclaration ?? expr;
-            return this.prepareType(mapTsType(
-                paramDecl,
-                this.checker.getTypeOfSymbolAtLocation(param, paramDecl),
-                this.checker,
-            ));
-        });
-        const ret = this.prepareType(mapTsType(expr, sig.getReturnType(), this.checker));
-        const thisType = this.directCallableThisType(expr);
-        const type = this.prepareType(functionType(params, ret, thisType ?? undefined,
-            sig.getParameters().findIndex(parameter => !!parameter.valueDeclaration &&
-                ts.isParameter(parameter.valueDeclaration) && !!parameter.valueDeclaration.dotDotDotToken)));
-        return this.coerce(this.emitFunctionReferenceClosure(expr, type), T_VALUE, expr);
-    }
-
-    private emitDecoratorFunctionCall(
-        expr: ts.Expression | EmitResult,
-        args: EmitResult[],
-        label: string | ts.Expression,
-    ): string {
-        return this.emitDecoratorFunctionCallValue(expr, args, label);
-    }
-
-    private emitDecoratorFunctionCallValue(
-        expr: ts.Expression | EmitResult,
-        args: EmitResult[],
-        label: string | ts.Expression,
-    ): string {
-        if ("ty" in expr) {
-            if (typeof label === "string") {
-                unsupported(this.currentSf!, "prepared decorator call requires a source expression");
-            }
-            return this.emitDynamicDecoratorFunctionCall(expr, args, label);
-        }
-        if (typeof label !== "string") {
-            unsupported(expr, "decorator expression must be callable");
-        }
-        return this.emitDynamicDecoratorFunctionCall(this.emitExpr(expr), args, expr);
-    }
-
-    private emitDynamicDecoratorFunctionCall(
-        callee: EmitResult,
-        args: EmitResult[],
-        node: ts.Expression,
-    ): string {
-        return this.emitSequencedExpr(T_VALUE, [{ value: callee, target: T_VALUE, node }], ([fn]) =>
-            this.emitCallbackApplication(fn!, "tsc_value_undefined()", args, node).c).c;
     }
 
     private collectParams(ps: readonly ts.ParameterDeclaration[]): string[] {
@@ -32092,13 +31492,6 @@ class Emitter {
                     return { c: lexicalBinding ? this.moduleLexicalRead(lexicalBinding)
                         : this.moduleDefaultExportRead(defaultBinding!), ty: T_VALUE };
                 }
-            }
-            if (
-                classDecl &&
-                ts.canHaveDecorators(classDecl) &&
-                (ts.getDecorators(classDecl) ?? []).length > 0
-            ) {
-                return this.classDecoratorValue(classDecl);
             }
             if (classDecl) {
                 return this.classConstructorValue(classDecl);
@@ -40055,69 +39448,6 @@ class Emitter {
         ], ([code]) => `tsc_process_exit(${code})`);
     }
 
-    private emitDecoratedClassNew(
-        node: ts.Node,
-        cd: ts.ClassDeclaration,
-        className: string,
-        specs: readonly SequencedCallArg[],
-    ): EmitResult {
-        const replacement = this.classDecoratorReplacementName(cd);
-        const ret = classType(className);
-        return this.emitSequencedExpr(ret, specs, (args) => {
-            const fn = this.freshTemp("_class_replacement");
-            const out = this.freshTemp("_class_result");
-            const av = this.freshTemp("_class_args");
-            const pieces: string[] = [
-                `tsc_value_t ${fn} = ${replacement}`,
-                `${ret.c} ${out} = NULL`,
-                `if (tsc_value_is_undefined(${fn})) { ${out} = ${className}_new(${args.join(", ")}); } else { tsc_array_t* ${av} = tsc_array_new(sizeof(tsc_value_t), ${Math.max(1, args.length)});`,
-            ];
-            args.forEach((arg, index) => {
-                const spec = specs[index]!;
-                const argType = spec.target ?? spec.value.ty;
-                pieces.push(`tsc_array_push_value(${av}, ${this.coerce({ c: arg, ty: argType }, T_VALUE, spec.node ?? node)})`);
-            });
-            const constructed = {
-                c: `tsc_value_construct(${fn}, tsc_value_array(${av}))`,
-                ty: T_VALUE,
-            };
-            pieces.push(`${out} = ${this.coerce(constructed, ret, node)}`);
-            pieces.push("}");
-            pieces.push(out);
-            return `({ ${pieces.join("; ")}; })`;
-        });
-    }
-
-    private emitDecoratedClassSpreadNew(
-        node: ts.NewExpression,
-        cd: ts.ClassDeclaration,
-        className: string,
-        paramTypes: readonly CType[],
-    ): EmitResult {
-        const argList = this.emitSpreadCallArgumentList(node.arguments ?? []);
-        const replacement = this.classDecoratorReplacementName(cd);
-        const ret = classType(className);
-        return this.emitSequencedExpr(ret, [{ value: argList, node }], ([list]) => {
-            const fn = this.freshTemp("_class_replacement");
-            const out = this.freshTemp("_class_result");
-            const originalArgs = paramTypes.map((paramType, index) =>
-                this.coerce({ c: `TSC_ARR(tsc_value_t, ${list}, ${index})`, ty: T_VALUE }, paramType, node),
-            );
-            const constructed = {
-                c: `tsc_value_construct(${fn}, tsc_value_array(${list}))`,
-                ty: T_VALUE,
-            };
-            const pieces: string[] = [
-                `tsc_value_t ${fn} = ${replacement}`,
-                `${ret.c} ${out} = NULL`,
-                `if (${list}->len != ${paramTypes.length}) tsc_throw_str(tsc_str_from_cstr("spread call argument length mismatch"))`,
-                `if (tsc_value_is_undefined(${fn})) { ${out} = ${className}_new(${originalArgs.join(", ")}); } else { ${out} = ${this.coerce(constructed, ret, node)}; }`,
-                out,
-            ];
-            return `({ ${pieces.join("; ")}; })`;
-        });
-    }
-
     private emitNew(n: ts.NewExpression): EmitResult {
         if (unwrapTransparentExpression(n.expression).flags & ts.NodeFlags.OptionalChain)
             return this.emitOrdinaryExpressionGraph(n);
@@ -40204,8 +39534,9 @@ class Emitter {
         const targetClassDecl = this.classDeclForConstructorIdentifier(ctorExpr);
         const targetClassExpression = this.classExpressionForConstructorIdentifier(ctorExpr);
         const targetClass = targetClassDecl ?? targetClassExpression;
+        // A class definition (generic or not) is constructed as a value.
         if (targetClassDecl && !targetClassDecl.getSourceFile().isDeclarationFile &&
-            !targetClassDecl.typeParameters?.length) {
+            (!targetClassDecl.typeParameters?.length || this.isCanonicalClassDeclaration(targetClassDecl))) {
             const constructor = this.emitExpr(n.expression);
             const constructed = this.emitDynamicValueConstruct(n, {
                 c: this.coerce(constructor, T_VALUE, n.expression), ty: T_VALUE,
@@ -40275,9 +39606,6 @@ class Emitter {
                 if (ctorDecl.parameters.some((param) => !!param.dotDotDotToken)) {
                     unsupported(n, "spread call into generic class rest constructor");
                 }
-                if (classDecl && ts.canHaveDecorators(classDecl) && (ts.getDecorators(classDecl) ?? []).length > 0) {
-                    return this.emitDecoratedClassSpreadNew(n, classDecl, cls, paramTypes);
-                }
                 return this.emitSpreadCallWithParamTypes(n, `${cls}_new`, classType(cls), paramTypes);
             }
             if (argList.length > paramTypes.length) {
@@ -40304,9 +39632,6 @@ class Emitter {
                     paramSymbol,
                 });
             }
-            if (classDecl && ts.canHaveDecorators(classDecl) && (ts.getDecorators(classDecl) ?? []).length > 0) {
-                return this.emitDecoratedClassNew(n, classDecl, cls, specs);
-            }
             return this.emitSequencedCall(`${cls}_new`, classType(cls), specs);
         }
         const sig = this.checker.getResolvedSignature(n);
@@ -40317,26 +39642,9 @@ class Emitter {
             argList.some((arg) => ts.isSpreadElement(arg)) &&
             !this.signatureHasRestParameter(params)
         ) {
-            if (classDecl && ts.canHaveDecorators(classDecl) && (ts.getDecorators(classDecl) ?? []).length > 0) {
-                const paramTypes = params.map((param) => {
-                    const decl = param.valueDeclaration;
-                    if (!decl || !ts.isParameter(decl)) {
-                        unsupported(n, "spread call parameter declaration unavailable");
-                    }
-                    return this.prepareType(mapTsType(
-                        decl,
-                        this.checker.getTypeOfSymbolAtLocation(param, n),
-                        this.checker,
-                    ));
-                });
-                return this.emitDecoratedClassSpreadNew(n, classDecl, cls, paramTypes);
-            }
             return this.emitStaticSpreadCall(n, `${cls}_new`, classType(cls), params);
         }
         const specs = this.callSpecsFromSignature(n, argList, params);
-        if (classDecl && ts.canHaveDecorators(classDecl) && (ts.getDecorators(classDecl) ?? []).length > 0) {
-            return this.emitDecoratedClassNew(n, classDecl, cls, specs);
-        }
         return this.emitSequencedCall(`${cls}_new`, classType(cls), specs);
     }
 

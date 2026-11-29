@@ -16,7 +16,8 @@ import {nodeReferenceSync} from './node-reference';
  * expression with a private field, a generic subclass of Array,
  * constrained type parameters, implements on a derived, a private-name and
  * an expression class, a function whose `this` parameter is typed as such a
- * class (its instance is a dynamic value), and a generic mixin. The compiled program must
+ * class (its instance is a dynamic value), `new` through an alias of a
+ * generic class, and a generic mixin. The compiled program must
  * print what Node prints for the TypeScript transpilation; the stress is a
  * chain of 64 generic subclasses, each with a private field and an
  * implements clause. */
@@ -47,6 +48,8 @@ class Impl extends A implements Sized, Named { name = "b"; size() { return 2; } 
 class Private implements Sized { #n = 3; size() { return this.#n; } }
 const Expr = class extends A implements Named { name = "e"; };
 console.log("implements:" + new Impl().size() + new Impl().name + new Private().size() + new Expr().name);
+const ChildAlias = Child, PrivateAlias = Pair;
+console.log("generic-alias:" + new ChildAlias<number, string>(7, "a").both() + new PrivateAlias<"k", number>("k", 1).entry().join(""));
 function describeThis(this: Impl, suffix: string): string { return this.name + suffix; }
 const describeExpression = function (this: Child<number>, n: number): string { return this.both() + n; };
 console.log("typed-this:" + describeThis.call(new Impl(), "!") + describeExpression.call(new Child(1, "c"), 2));
