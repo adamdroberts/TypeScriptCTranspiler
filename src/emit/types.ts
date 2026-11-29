@@ -308,7 +308,8 @@ export function mapTsType(node: ts.Node, t: ts.Type, checker: ts.TypeChecker): C
     if (t.flags & ts.TypeFlags.BigInt) return T_BIGINT;
     if (t.flags & ts.TypeFlags.ESSymbol) return T_SYMBOL;
     if (t.flags & ts.TypeFlags.Number) return T_NUMBER;
-    if (t.flags & ts.TypeFlags.String) return T_STRING;
+    // A template literal type and a string mapping (Uppercase<T>) are strings.
+    if (t.flags & ts.TypeFlags.StringLike) return T_STRING;
     if (t.flags & ts.TypeFlags.Boolean) return T_BOOLEAN;
     if (t.flags & ts.TypeFlags.EnumLike) return enumLikeTypeIsString(t) ? T_STRING : T_NUMBER;
     if (t.flags & ts.TypeFlags.Void) return T_VOID;
@@ -347,7 +348,7 @@ export function mapTsType(node: ts.Node, t: ts.Type, checker: ts.TypeChecker): C
         );
         if (allBigInt) return T_BIGINT;
         const allString = parts.every(
-            (p) => p.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.String),
+            (p) => p.flags & ts.TypeFlags.StringLike,
         );
         if (allString) return T_STRING;
         const allNumber = parts.every(
