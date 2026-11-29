@@ -25631,13 +25631,22 @@ class Emitter {
         return null;
     }
 
+    /** The declaration an overloaded function's C function is emitted
+     * from: the one with a body (overload signatures have none). */
+    private implementationDeclaration(decl: ts.Declaration | undefined, sym: ts.Symbol | undefined): ts.Declaration | undefined {
+        if (!decl || !ts.isFunctionDeclaration(decl) || decl.body) return decl;
+        return sym?.declarations?.find(candidate => ts.isFunctionDeclaration(candidate) && !!candidate.body) ?? decl;
+    }
+
     private directCallableThisType(id: ts.Identifier): CType | null {
         const sym = this.symbolForIdentifier(id);
-        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
+        const decl = this.implementationDeclaration(sym?.valueDeclaration ?? sym?.declarations?.[0], sym);
         const source = decl && ts.isVariableDeclaration(decl) && decl.initializer ? decl.initializer : decl;
         if (source && this.isJavaScriptSourceFile(source.getSourceFile()))
             return hasImplicitValueThis(source) ? T_VALUE : null;
-        const sig = this.checker.getTypeAtLocation(id).getCallSignatures()[0];
+        const sig = decl && ts.isFunctionDeclaration(decl) && decl.body
+            ? this.checker.getSignatureFromDeclaration(decl) ?? this.checker.getTypeAtLocation(id).getCallSignatures()[0]
+            : this.checker.getTypeAtLocation(id).getCallSignatures()[0];
         if (!sig) return null;
         if (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
             return this.signatureThisType(sig, decl.initializer);

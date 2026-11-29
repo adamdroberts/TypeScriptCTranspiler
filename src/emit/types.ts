@@ -359,6 +359,19 @@ export function mapTsType(node: ts.Node, t: ts.Type, checker: ts.TypeChecker): C
             (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) !== 0)) return T_VALUE;
         if (parts.length > 1) return T_VALUE;
     }
+    // An intersection is one value with every part's members: a branded
+    // primitive (`string & { __brand: "Id" }`) is that primitive at run
+    // time; any other intersection is an object, held as a dynamic value
+    // like an object type literal.
+    if (t.isIntersection()) {
+        const primitive = (flags: ts.TypeFlags): boolean => t.types.some(part => (part.flags & flags) !== 0);
+        const objects = t.types.every(part => (part.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike)) !== 0 || (part.flags & ts.TypeFlags.Object) !== 0);
+        if (objects) {
+            const kinds = [ts.TypeFlags.StringLike, ts.TypeFlags.NumberLike, ts.TypeFlags.BooleanLike, ts.TypeFlags.BigIntLike].filter(primitive);
+            if (kinds.length === 1) return kinds[0] === ts.TypeFlags.StringLike ? T_STRING : kinds[0] === ts.TypeFlags.NumberLike ? T_NUMBER : kinds[0] === ts.TypeFlags.BooleanLike ? T_BOOLEAN : T_BIGINT;
+        }
+        return T_VALUE;
+    }
 
     // A source tuple is an ordinary value List. Its annotations describe
     // positions without selecting a physical pair or limiting cardinality.
