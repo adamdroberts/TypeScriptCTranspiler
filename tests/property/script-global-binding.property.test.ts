@@ -289,6 +289,9 @@ test("Script bindings share one global-object environment model", async () => {
                 entry,
                 output: executable,
                 buildDir: path.join(temporary, `build-${mode}`),
+                // A .js root is a CommonJS candidate under Node's rules; the
+                // Test262 host compiles a Script test as an isolated Script root.
+                isolatedScriptRoots: [entry],
                 initializationEntries: [entry],
                 ignoreCheckJsDirectiveRoots: [entry],
                 test262Observation: {
