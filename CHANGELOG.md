@@ -1,3 +1,4 @@
+- Tests: tests/property/computed-class-field-key's first test's timeout rises to 30 minutes; it passes in about 750 s (5.3 GB), beyond the old 600 s limit.
 - Tests: tests/property/derived-class-constructor's timeout rises to 60 minutes; it passes in about 1700 s (4.2 GB), beyond the old 600 s limit.
 - Compiler (TypeScript): `export =` in a source TypeScript does not treat as a module (a Script-goal .cts or .cjs file) is TS1203, as in any module under this compiler's module esnext (TypeScript 7's default); it crashed TypeScript's checkExportAssignment. `import x = require()` stays TS1202. New test tests/property/ts-commonjs-syntax-diagnostics.
 - Tests: tests/property/resumable-completion's fail-closed partition reads a declared (ambient) host value; its subject `console.log(await 1)` compiles and runs now (it expected the ambient-host diagnostic and ran past bun's 5 s default timeout compiling it), and the test has an explicit timeout.

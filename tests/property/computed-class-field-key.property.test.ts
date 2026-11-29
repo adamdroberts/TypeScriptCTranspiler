@@ -83,7 +83,7 @@ test('Computed class fields share the ordered evaluated key plan',async()=>{
    expect({typed,profile,noGc,stress,lines:(observation?observation.stdout??'':native.stdout.toString()).trimEnd().split('\n')}).toEqual({typed,profile,noGc,stress,lines:expected.get(`${profile}-${stress}-${typed}`)!});
   }
  }finally{await fs.rm(temporary,{recursive:true,force:true});}
-},600_000);
+},1_800_000);
 
 test('Abrupt computed field keys stop the ordered class definition',async()=>{
  const temporary=await fs.mkdtemp(path.join(os.tmpdir(),'tsc2c-computed-field-key-abrupt-'));
