@@ -81,4 +81,4 @@ test('Resumed class definitions retain scope and immutable inner names',async()=
    expect({typed,profile,noGc,stress,lines:(observation?observation.stdout??'':native.stdout.toString()).trimEnd().split('\n')}).toEqual({typed,profile,noGc,stress,lines:expected.get(`${profile}-${stress}-${typed}`)!});
   }
  }finally{await fs.rm(temporary,{recursive:true,force:true});}
-},600_000);
+},3_600_000);
