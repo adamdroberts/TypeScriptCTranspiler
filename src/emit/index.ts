@@ -13289,10 +13289,16 @@ class Emitter {
         if (!parent) {
             const symbol = this.symbolForIdentifier(declaration.name);
             const binding = symbol ? this.moduleVarBindings.get(symbol) : undefined;
-            if (binding) {
+            const scriptTop = ts.isSourceFile(declaration.parent) && this.isTest262ScriptSourceFile(declaration.parent);
+            const merged = scriptTop ? undefined : this.namespaceMergedValueDeclaration(declaration);
+            if (merged) {
+                // The merged class's or function's own value is the namespace object.
+                buf.line(`${plan.slot} = ${this.coerce(this.emitExpr(merged.name), T_VALUE, declaration)};`);
+                buf.line(`${plan.root} = tsc_value_gc_root(${plan.slot});`);
+            } else if (binding) {
                 fresh(binding.cName, binding.gcRoot);
                 buf.line(`${plan.slot} = ${binding.cName};`);
-            } else if (this.isTest262ScriptGlobalTypeScriptDeclaration(declaration)) {
+            } else if (scriptTop && this.namespaceMergesWithClass(declaration) || this.isTest262ScriptGlobalTypeScriptDeclaration(declaration)) {
                 const key = this.test262GlobalBindingKey(declaration.name.text);
                 buf.line(`${plan.slot} = tsc_environment_reference_get(${key});`);
                 buf.line(`${plan.root} = tsc_value_gc_root(${plan.slot});`);
@@ -13379,8 +13385,24 @@ class Emitter {
      * the Script's VarDeclaredNames. */
     private isTest262ScriptGlobalTypeScriptDeclaration(declaration: ts.Node): declaration is ts.EnumDeclaration | (ts.ModuleDeclaration & { name: ts.Identifier }) | ts.ImportEqualsDeclaration {
         return this.isTest262ScriptGlobalEnumDeclaration(declaration) ||
-            (this.isRuntimeNamespaceDeclaration(declaration) || this.isValueImportAlias(declaration)) && ts.isSourceFile(declaration.parent) &&
-            this.isTest262ScriptSourceFile(declaration.parent);
+            (this.isRuntimeNamespaceDeclaration(declaration) && !this.namespaceMergesWithClass(declaration) || this.isValueImportAlias(declaration)) &&
+            ts.isSourceFile(declaration.parent) && this.isTest262ScriptSourceFile(declaration.parent);
+    }
+
+    /** A namespace merged with a class adds its exports to the class's own
+     * binding: TypeScript declares no `var` for it. */
+    private namespaceMergesWithClass(declaration: ts.ModuleDeclaration): boolean {
+        const symbol = ts.isIdentifier(declaration.name) ? this.checker.getSymbolAtLocation(declaration.name) : undefined;
+        return !!symbol?.declarations?.some(ts.isClassDeclaration);
+    }
+
+    /** The class or function a namespace merges with: its value is the
+     * namespace object, and its binding is the namespace's binding. */
+    private namespaceMergedValueDeclaration(declaration: ts.ModuleDeclaration): (ts.ClassDeclaration | ts.FunctionDeclaration) & { readonly name: ts.Identifier } | undefined {
+        const symbol = ts.isIdentifier(declaration.name) ? this.checker.getSymbolAtLocation(declaration.name) : undefined;
+        return symbol?.declarations?.find((candidate): candidate is (ts.ClassDeclaration | ts.FunctionDeclaration) & { readonly name: ts.Identifier } =>
+            (ts.isClassDeclaration(candidate) || ts.isFunctionDeclaration(candidate) && !!candidate.body) && !!candidate.name &&
+            candidate.getSourceFile() === declaration.getSourceFile());
     }
 
     private unsupportedEnumValue(node: ts.Node): never {
@@ -21241,6 +21263,9 @@ class Emitter {
                 this.isValueImportAlias(node) && !this.isExportedNamespaceMember(node)) && node.parent === sf) {
                 const symbol = ts.isImportEqualsDeclaration(node) ? this.checker.getSymbolAtLocation(node.name) : this.symbolForIdentifier(node.name as ts.Identifier);
                 if (!symbol) unsupported(node.name, "Module binding requires a canonical retained cell");
+                // A namespace merged with a class or function shares that
+                // declaration's own binding.
+                if (ts.isModuleDeclaration(node) && this.namespaceMergedValueDeclaration(node)) return;
                 if (ts.isEnumDeclaration(node)) this.enumStorageDeclarations.add(node);
                 if (!this.moduleVarBindings.has(symbol)) {
                     const name = node.name as ts.Identifier;
