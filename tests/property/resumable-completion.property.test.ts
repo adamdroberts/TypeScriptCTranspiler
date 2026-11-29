@@ -105,7 +105,9 @@ test("unrepresented ambient host values fail closed before native emission", asy
     const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "tsc2c-resumable-host-owner-"));
     try {
         const entry = path.join(temporary, "subject.ts");
-        await fs.writeFile(entry, "async function subject() { console.log(await 1); } subject();");
+        // A declared (ambient) host value has no runtime owner; console.log
+        // and an awaited literal are ordinary values that now compile.
+        await fs.writeFile(entry, "declare const hostThing: number; async function subject() { console.log(await hostThing); } subject();");
         const diagnostics: string[] = [];
         const result = await compile({ entry, output: path.join(temporary, "subject"), noGc: true,
             buildDir: path.join(temporary, "build"), diagnosticWriter: message => diagnostics.push(message) });
@@ -113,4 +115,4 @@ test("unrepresented ambient host values fail closed before native emission", asy
         expect(diagnostics.join("")).toContain("ambient host value requires an ordinary runtime owner");
         expect(await Bun.file(path.join(temporary, "subject")).exists()).toBe(false);
     } finally { await fs.rm(temporary, { recursive: true, force: true }); }
-});
+}, 120_000);

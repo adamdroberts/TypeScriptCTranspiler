@@ -54,6 +54,16 @@ export function resilientTypeChecker(checker: ts.TypeChecker, onOverflow: (locat
 
 /** getPreEmitDiagnostics with per-file semantic fallback when the checker overflows. */
 export function preEmitDiagnostics(program: ts.Program, onOverflow: (location: ts.Node | undefined) => void): readonly ts.Diagnostic[] {
+    // `export =` in a source that is not a module (a Script-goal .cts or
+    // .cjs file) crashes TypeScript's checkExportAssignment; under this
+    // compiler's module esnext it is TypeScript's TS1203.
+    const exportAssignments = program.getSourceFiles().flatMap(file =>
+        file.isDeclarationFile || (file as ts.SourceFile & { externalModuleIndicator?: unknown }).externalModuleIndicator ? [] :
+            file.statements.filter((statement): statement is ts.ExportAssignment => ts.isExportAssignment(statement) && !!statement.isExportEquals));
+    if (exportAssignments.length) return exportAssignments.map(node => ({
+        file: node.getSourceFile(), start: node.getStart(), length: node.getWidth(), category: ts.DiagnosticCategory.Error, code: 1203,
+        messageText: "Export assignment cannot be used when targeting ECMAScript modules. Consider using 'export default' or another module format instead.",
+    }));
     try {
         return ts.getPreEmitDiagnostics(program);
     } catch (error) {
