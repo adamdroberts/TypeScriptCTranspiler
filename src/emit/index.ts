@@ -6,7 +6,7 @@ import { classPrivateNames, classPrivateNamesInScope, externalPrivateNames, reso
 import { moduleRequestFromDeclaration, moduleRequestKey, type ModuleRequest } from "../module-request";
 import { exportedModuleNames, moduleNamespaceBinding, resolveModuleExport, type ModuleExportRecord } from "../module-export-resolution";
 import { definitionEvaluationChildren, moduleHasTopLevelAwait } from "./module-evaluation";
-import {classDefinitionPlan, classConstructorMember, isClassConstructor, isTypeOnlyClassElement} from './class-definition';
+import {classDefinitionPlan, classConstructorMember, isAutoAccessorElement, isClassConstructor, isTypeOnlyClassElement} from './class-definition';
 import {annexBBlockFunctions, annexBFunctionVarScope, bindingIdentifiers, declarationContainer, type NamedFunctionDeclaration} from '../annex-b-functions';
 import { directEvalContext } from "../eval-context";
 import ts from "typescript";
@@ -1305,8 +1305,9 @@ class Emitter {
         return this.isJavaScriptSourceFile(declaration.getSourceFile()) ||
             this.sourceHasTopLevelAwait(declaration.getSourceFile()) ||
             classPrivateNames(declaration).length > 0 ||
-            // A struct holds every field; a `declare` field defines none.
-            declaration.members.some(isTypeOnlyClassElement) ||
+            // A struct holds every field as own storage; a `declare` field
+            // defines none, and an auto-accessor's field is private storage.
+            declaration.members.some(member => isTypeOnlyClassElement(member) || isAutoAccessorElement(member)) ||
             this.sourceEnvironmentEnabled(declaration.getSourceFile()) ||
             !!declaration.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword);
     }
@@ -25244,6 +25245,18 @@ class Emitter {
             key = retained ? this.classMemberPropertyKey(name).propertyKey : this.freshTemp("_class_element_key");
             const evaluated = keyOverride ?? this.coerce(this.emitExpr(name.expression), T_VALUE, name.expression);
             pieces.push(`${retained ? "" : "tsc_str_t* const "}${key} = tsc_value_to_internal_property_key(${evaluated})`);
+        }
+        if (isAutoAccessorElement(member)) {
+            if (nativeStorage || this.classMemberHasDecorators(member))
+                unsupported(member, "class element requires the canonical initialization plan");
+            const home = isStatic(member) ? constructor : prototype;
+            const initializer = this.retainClassElementInitializer(member as ts.PropertyDeclaration, pieces, home);
+            const initialValue = (member as ts.PropertyDeclaration).initializer;
+            const source = initialValue && unwrapTransparentExpression(initialValue);
+            const inferred = !!source && (ts.isArrowFunction(source) || ts.isFunctionExpression(source) && !source.name);
+            const display = privateMember || !ts.isComputedPropertyName(name) ? this.stringLit(privateMember ? name.text : publicName) : key;
+            pieces.push(`tsc_value_class_add_auto_accessor(${constructor}, ${home}, ${privateMember ? "NULL" : key}, ${privateMember ? key : "tsc_value_undefined()"}, ${display}, ${initializer}, ${isStatic(member)}, ${inferred})`);
+            return pieces;
         }
         if (ts.isPropertyDeclaration(member)) {
             if (!nativeStorage) {

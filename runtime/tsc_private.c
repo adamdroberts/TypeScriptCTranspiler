@@ -134,3 +134,50 @@ tsc_value_t tsc_value_private_set(tsc_value_t receiver, tsc_value_t name, tsc_va
     }
     return value;
 }
+
+/* An auto-accessor (`accessor a = v`) owns a private storage field holding
+ * its value, under a fresh private name no source text can spell, and a
+ * getter and setter reading and writing that field on their receiver. The
+ * pair is defined like the class's other accessors: a non-enumerable,
+ * configurable property of the prototype (or constructor, when static), or
+ * a private accessor when the auto-accessor's name is private. */
+typedef struct { volatile tsc_value_t storage; void* root; } auto_accessor_storage_t;
+
+static tsc_value_t auto_accessor_get(void* env, tsc_value_t receiver, tsc_array_t* arguments) {
+    (void)arguments;
+    return tsc_value_private_get(receiver, ((auto_accessor_storage_t*)env)->storage);
+}
+
+static tsc_value_t auto_accessor_set(void* env, tsc_value_t receiver, tsc_array_t* arguments) {
+    tsc_value_t value = arguments && arguments->len ? TSC_ARR(tsc_value_t, arguments, 0) : tsc_value_undefined();
+    (void)tsc_value_private_set(receiver, ((auto_accessor_storage_t*)env)->storage, value);
+    return tsc_value_undefined();
+}
+
+void tsc_value_class_add_auto_accessor(tsc_value_t constructor, tsc_value_t home, tsc_str_t* property, tsc_value_t private_name,
+    tsc_str_t* name, tsc_value_t initializer, bool is_static, bool inferred_name) {
+    void* volatile constructor_root = tsc_value_gc_root(constructor);
+    void* volatile home_root = tsc_value_gc_root(home);
+    void* volatile private_root = tsc_value_gc_root(private_name);
+    void* volatile initializer_root = tsc_value_gc_root(initializer);
+    (void)constructor_root; (void)home_root; (void)private_root; (void)initializer_root;
+    auto_accessor_storage_t* storage = TSC_GC_MALLOC(sizeof(*storage));
+    storage->storage = tsc_value_symbol(tsc_symbol_new(name));
+    storage->root = tsc_value_gc_root(storage->storage);
+    tsc_value_class_add_private_field(constructor, storage->storage, initializer, is_static, inferred_name);
+    tsc_value_t getter = tsc_value_function_generic_named(auto_accessor_get, storage, 0.0, tsc_str_concat(tsc_str_from_cstr("get "), name));
+    void* volatile getter_root = tsc_value_gc_root(getter);
+    tsc_value_t setter = tsc_value_function_generic_named(auto_accessor_set, storage, 1.0, tsc_str_concat(tsc_str_from_cstr("set "), name));
+    void* volatile setter_root = tsc_value_gc_root(setter);
+    (void)getter_root; (void)setter_root;
+    if (!property) {
+        tsc_value_class_add_private_callable(constructor, private_name, getter, is_static, true, false);
+        tsc_value_class_add_private_callable(constructor, private_name, setter, is_static, true, true);
+        return;
+    }
+    getter = tsc_value_function_with_property_name(getter, property, tsc_str_from_cstr("get"));
+    setter = tsc_value_function_with_property_name(setter, property, tsc_str_from_cstr("set"));
+    if (!tsc_value_object_define_getter(home, property, getter) || !tsc_value_object_define_setter(home, property, setter) ||
+        !tsc_value_define_property_desc(home, property, tsc_value_undefined(), false, false, false, false, true, true, true))
+        tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("class accessor definition failed"));
+}

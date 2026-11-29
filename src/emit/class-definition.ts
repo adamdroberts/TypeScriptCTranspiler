@@ -23,6 +23,13 @@ export function isTypeOnlyClassElement(member: ts.ClassElement): boolean {
         (ts.getModifiers(member) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword);
 }
 
+/** An auto-accessor (`accessor a = v`): a private storage field with a
+ * getter and setter, not an own field. */
+export function isAutoAccessorElement(member: ts.ClassElement): boolean {
+    return ts.isPropertyDeclaration(member) &&
+        (ts.getModifiers(member) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.AccessorKeyword);
+}
+
 /** Definition-time evaluations are separate from retained constructor,
  * method and initializer bodies. All consumers walk this ordered plan. */
 export function classDefinitionPlan(definition: ts.ClassLikeDeclaration): readonly ClassDefinitionStage[] {
