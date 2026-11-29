@@ -724,8 +724,13 @@ const CAPTURE_ORIGIN_BOUND = 32;
 const PRIMITIVE_CHOICE_PRODUCT_LIMIT = 65_536;
 /** Distinct values one loop counter update may store before it keeps only
  * its Number category (fail closed): a counter whose condition never stops
- * its steps (`i !== 0.5`) would otherwise grow without bound. */
-const LOOP_COUNTER_VALUE_LIMIT = 1024;
+ * its steps (`i !== 0.5`) would otherwise grow without bound. Every exact
+ * value is a separate key and operand downstream, so the cost of a counter
+ * grows faster than its values: a 1024-step fill (Test262's
+ * copyWithin/coerced-values-start-change-target.js) compiled in over an hour
+ * at 1024, in about 13 minutes at 600 and 2 minutes at 256. 512 keeps the
+ * documented 512-value counter (tests/property/loop-counter-source) exact. */
+const LOOP_COUNTER_VALUE_LIMIT = 512;
 /** Constructors whose [[Call]] creates the same instance their
  * [[Construct]] does, NewTarget being the active function (ES2026 20.5.1.1
  * Error, 20.5.6.1.1 NativeError, 20.5.7.1.1 AggregateError). */
