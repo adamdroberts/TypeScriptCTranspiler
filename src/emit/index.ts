@@ -624,6 +624,8 @@ class Emitter {
     private tryDepth = 0;
     private currentClass: string | null = null;
     private functionThisStack: EmitResult[] = [];
+    /** Constructor bodies of classes evaluated as class definitions. */
+    private readonly classDefinitionConstructors = new Set<ts.ConstructorDeclaration>();
     private arrowLexicalBindingsByOwner = new WeakMap<
         ts.ArrowFunction,
         ReadonlyMap<ArrowLexicalCaptureKind, EmitResult>
@@ -25195,14 +25197,16 @@ class Emitter {
             if (!this.isSupportedDynamicConstructor(bodyDeclaration))
                 unsupported(bodyDeclaration, "class element requires the canonical initialization plan");
             const type = this.sourceFunctionValueType(bodyDeclaration);
+            this.classDefinitionConstructors.add(bodyDeclaration);
             const body = this.coerce(this.emitClosureExpression(bodyDeclaration,
                 functionType(type.params ?? [], T_VALUE, T_VALUE, type.restIndex)), T_VALUE, bodyDeclaration);
             const value = this.freshTemp("_class_constructor_body"), root = this.freshTemp("_class_constructor_body_root");
             pieces.push(`tsc_value_t ${value} = ${body}`, `void* volatile ${root} = tsc_value_gc_root(${value})`,
                 `(void)${root}`, `tsc_value_class_set_constructor_body(${constructor}, ${value})`);
             // A parameter property is a field declared ahead of the class's
-            // own fields (TypeScript's `p;`), assigned after super() returns.
-            for (const parameter of this.derivedParameterProperties(bodyDeclaration))
+            // own fields (TypeScript's `p;`), assigned at the start of the
+            // body (a base class) or after super() returns (a derived class).
+            for (const parameter of this.parameterProperties(bodyDeclaration))
                 pieces.push(`tsc_value_class_add_element(${constructor}, ${this.stringLit(parameter.name.text)}, tsc_value_undefined(), false, false, false)`);
         }
         return pieces;
@@ -30770,28 +30774,41 @@ class Emitter {
     private isSupportedDynamicConstructor(constructor: ts.ConstructorDeclaration): boolean {
         if (!constructor.body) return false;
         return !constructor.parameters.some(parameter => ts.isParameterPropertyDeclaration(parameter, constructor)) ||
-            this.derivedParameterPropertyConstructor(constructor);
+            this.parameterPropertyConstructor(constructor);
     }
 
-    /** A derived class constructor whose parameter properties TypeScript
-     * emits as fields declared ahead of the class's own fields, each
-     * assigned `this.p = p` right after super() returns. TypeScript places
-     * those assignments after the super call only when it is a statement of
-     * the constructor body itself (elsewhere they precede it and always
-     * throw), so only that shape is supported. */
-    private derivedParameterPropertyConstructor(constructor: ts.ConstructorDeclaration): boolean {
-        const owner = constructor.parent;
-        if (!ts.isClassLike(owner) || !owner.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)) return false;
-        if (!constructor.body?.statements.some(statement => this.isSuperCallStatement(statement))) return false;
+    private isDerivedClassConstructor(constructor: ts.ConstructorDeclaration): boolean {
+        return !!constructor.parent.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword);
+    }
+
+    /** A constructor whose parameter properties TypeScript emits as fields
+     * declared ahead of the class's own fields, each assigned `this.p = p`
+     * at the start of the body (a base class, once its fields are defined)
+     * or right after super() returns (a derived class). TypeScript places a
+     * derived class's assignments after the super call only when it is a
+     * statement of the constructor body itself (elsewhere they precede it
+     * and always throw), so only that shape is supported. */
+    private parameterPropertyConstructor(constructor: ts.ConstructorDeclaration): boolean {
+        if (this.isDerivedClassConstructor(constructor) &&
+            !constructor.body?.statements.some(statement => this.isSuperCallStatement(statement))) return false;
         const properties = constructor.parameters.filter(parameter => ts.isParameterPropertyDeclaration(parameter, constructor));
         return properties.length > 0 && properties.every(parameter => ts.isIdentifier(parameter.name));
     }
 
-    private derivedParameterProperties(constructor: ts.ConstructorDeclaration): (ts.ParameterDeclaration & { readonly name: ts.Identifier })[] {
-        return this.derivedParameterPropertyConstructor(constructor)
+    private parameterProperties(constructor: ts.ConstructorDeclaration): (ts.ParameterDeclaration & { readonly name: ts.Identifier })[] {
+        return this.parameterPropertyConstructor(constructor)
             ? constructor.parameters.filter((parameter): parameter is ts.ParameterDeclaration & { readonly name: ts.Identifier } =>
                 ts.isParameterPropertyDeclaration(parameter, constructor) && ts.isIdentifier(parameter.name))
             : [];
+    }
+
+    /** `this.p = p` (strict PutValue) for each parameter property. */
+    private parameterPropertyAssignments(constructor: ts.ConstructorDeclaration, receiver: string): string[] {
+        return this.parameterProperties(constructor).map(parameter => {
+            const name = parameter.name.text;
+            const source = this.coerce(this.emitExpr(parameter.name), T_VALUE, parameter);
+            return `if (!tsc_value_set_prop(${receiver}, ${this.stringLit(name)}, ${source})) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("cannot assign parameter property ${escapeCString(name)}"));`;
+        });
     }
 
     private isSuperCallStatement(statement: ts.Statement): boolean {
@@ -32954,7 +32971,7 @@ class Emitter {
                 const environment = this.constructorThisEnvironment(op.node);
                 if (!environment) unsupported(op.node, "super call requires a constructor environment");
                 const constructor = this.superCallConstructor(op.node);
-                if (constructor && this.derivedParameterPropertyConstructor(constructor))
+                if (constructor && this.parameterProperties(constructor).length)
                     unsupported(op.node, "class element requires the canonical initialization plan");
                 evaluated = `tsc_environment_super_constructor(${environment.c})`;
             }
@@ -34346,16 +34363,11 @@ class Emitter {
                 const result = this.emitDynamicValueCall(call,
                     { c: `tsc_environment_super_constructor(${environment.c})`, ty: T_VALUE });
                 const constructor = this.superCallConstructor(call);
-                const properties = constructor ? this.derivedParameterProperties(constructor) : [];
-                if (!properties.length) return result;
-                // `this.p = p` for each parameter property (its field was
-                // defined, undefined, when super() returned), in strict code.
+                if (!constructor || !this.parameterProperties(constructor).length) return result;
+                // Each parameter property's field was defined, undefined,
+                // when super() returned; now it is assigned.
                 const value = this.freshTemp("_super_result"), receiver = this.freshTemp("_super_this");
-                const definitions = properties.map(parameter => {
-                    const name = parameter.name.text;
-                    const source = this.coerce(this.emitExpr(parameter.name), T_VALUE, parameter);
-                    return `if (!tsc_value_set_prop(${receiver}, ${this.stringLit(name)}, ${source})) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("cannot assign parameter property ${escapeCString(name)}"));`;
-                }).join(" ");
+                const definitions = this.parameterPropertyAssignments(constructor, receiver).join(" ");
                 return { c: `({ tsc_value_t ${value} = ${this.coerce(result, T_VALUE, call)}; tsc_value_t ${receiver} = tsc_environment_get_this(${environment.c}); ${definitions} ${value}; })`, ty: T_VALUE };
             }
         }
@@ -35454,6 +35466,14 @@ class Emitter {
                             if (!handledAsyncAwait) {
                                 if (isAsync && this.containsAwaitInFunctionBody(fnBody)) {
                                     unsupported(fnBody, "async suspension graph is not supported by the canonical CFG");
+                                }
+                                if (ts.isConstructorDeclaration(fn) && this.classDefinitionConstructors.has(fn) &&
+                                    !this.isDerivedClassConstructor(fn)) {
+                                    const binding = this.currentFunctionActivationBinding("this") ?? this.functionThisStack.at(-1);
+                                    if (!binding) unsupported(fn, "class element requires the canonical initialization plan");
+                                    const receiver = this.freshTemp("_constructor_this");
+                                    const assignments = this.parameterPropertyAssignments(fn, receiver);
+                                    if (assignments.length) body.line(`{ tsc_value_t ${receiver} = ${this.coerce(this.readThisBinding(binding), T_VALUE, fn)}; ${assignments.join(" ")} }`);
                                 }
                                 this.emitStmtList(body, fnBody.statements);
                                 if (isAsync) body.line("return tsc_promise_resolve(tsc_value_undefined());");

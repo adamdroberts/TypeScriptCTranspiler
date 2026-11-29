@@ -7687,7 +7687,7 @@
           "source_allocation_unknown"
       , "source_completion_normal", "source_completion_unknown", "generator_lazy_multi_yield_conditional_logical_return",
         "source_escape_owner",
-  "source_class_order"], "negativeDiagnostics": ["rest_binding_grammar_diagnostic", "source_value_unknown_merge_diagnostic", "resource_context_syntax_diagnostic", "class_expression_initialization_diagnostic", "lexical_class_initialization_diagnostic", "source_escape_unknown", "source_class_order_unknown"], "declarationSurface": ["stdlib/lib.core.d.ts#eval", "stdlib/lib.core.d.ts#Symbol", "stdlib/lib.core.d.ts#SymbolConstructor"], "implementation": [
+  "source_class_order", "lexical_class_parameter_properties", "class_expression_parameter_properties"], "negativeDiagnostics": ["rest_binding_grammar_diagnostic", "source_value_unknown_merge_diagnostic", "resource_context_syntax_diagnostic", "source_escape_unknown", "source_class_order_unknown"], "declarationSurface": ["stdlib/lib.core.d.ts#eval", "stdlib/lib.core.d.ts#Symbol", "stdlib/lib.core.d.ts#SymbolConstructor"], "implementation": [
         "src/emit/index.ts#emitVariableDeclarationList",
         "src/source-value-flow.ts#restLocations",
         "src/source-value-flow.ts#defineField",

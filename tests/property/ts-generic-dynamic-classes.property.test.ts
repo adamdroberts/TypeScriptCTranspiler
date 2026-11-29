@@ -22,7 +22,7 @@ import {nodeReferenceSync} from './node-reference';
 
 const depth=64;
 const chain=Array.from({length:depth},(_,index)=>index===0
- ?`class L0<T> implements Level { #own = 0; item: T; constructor(item: T) { this.item = item; } level(): number { return this.#own; } }`
+ ?`class L0<T> implements Level { #own = 0; constructor(public item: T) {} level(): number { return this.#own; } }`
  :`class L${index}<T> extends L${index-1}<T> implements Level { #own = ${index}; level(): number { return this.#own + super.level(); } }`).join('\n');
 const source=`
 interface Level { level(): number }
@@ -39,7 +39,7 @@ console.log("generic-expression:" + new Gen<number>().push(1).push(2).count);
 class Stack<T> extends Array<T> { peek(): T | undefined { return this[this.length - 1]; } }
 const stack = new Stack<number>(); stack.push(4, 5);
 console.log("generic-array:" + stack.peek() + ":" + stack.length + ":" + (stack instanceof Array));
-class Pair<K extends string, V> { #k: K; v: V; constructor(k: K, v: V) { this.#k = k; this.v = v; } entry(): [K, V] { return [this.#k, this.v]; } }
+class Pair<K extends string, V> { #k: K; constructor(k: K, private v: V) { this.#k = k; } entry(): [K, V] { return [this.#k, this.v]; } }
 class Tagged<K extends string> extends Pair<K, number> { constructor(k: K) { super(k, k.length); } }
 console.log("constrained:" + new Tagged("abc").entry().join("="));
 class Impl extends A implements Sized, Named { name = "b"; size() { return 2; } }

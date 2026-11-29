@@ -6,19 +6,21 @@ import * as path from 'node:path';
 import {compile} from '../../src/compile';
 import {nodeReferenceSync} from './node-reference';
 
-/* TypeScript parameter properties in a derived class constructor. Each one
- * is a field of the class declared ahead of the class's own fields
- * (TypeScript's `p;`), so it is defined as undefined when super() returns,
- * then assigned the parameter's value right after the super call (`this.p =
- * p`): the base's fields come first in own-key order, a field initializer
- * reading it sees undefined, an inherited setter of the same name is
- * shadowed, the constructor body after super() reads it, and a further
- * derived class adds its own after its base's. TypeScript does so only for a
- * super() statement of the constructor body. Partitions: modifiers (private,
- * public readonly, protected), a plain parameter beside them, a default
- * value, public, private and static fields beside them, a parameter
- * reassigned before super(), a three-level chain, and a later statement
- * after super(). The
+/* TypeScript parameter properties of classes evaluated as class
+ * definitions. Each one is a field of the class declared ahead of the
+ * class's own fields (TypeScript's `p;`), so it is defined as undefined with
+ * the other fields, then assigned the parameter's value (`this.p = p`): in a
+ * base class at the start of the constructor body, in a derived class right
+ * after the super() call. The base's fields come first in own-key order, a
+ * field initializer reading it sees undefined, an inherited setter of the
+ * same name is shadowed, the constructor body reads it, and a further
+ * derived class adds its own after its base's. TypeScript assigns after a
+ * derived class's super() only for a super() statement of the constructor
+ * body. Partitions: modifiers (private, public readonly, protected), a plain
+ * parameter beside them, a default value, public, private and static fields
+ * beside them, a parameter reassigned before super(), a three-level chain, a
+ * later statement after super(), a base class with private names, a local
+ * class and a class expression. The
  * compiled program must print what Node prints for the TypeScript
  * transpilation; the stress is 64 parameter properties. */
 
@@ -33,6 +35,16 @@ class Setter { set s(v: number) { console.log("setter-ran"); } }
 class Fields extends Setter { a = 1; #p = 2; static z = 3; constructor(public s: number, private t = 4) { super(); } b = this.s; read() { return this.#p + this.t; } }
 const f = new Fields(5);
 console.log("fields:" + Object.keys(f).join(",") + ":" + f.s + ":" + f.b + ":" + f.read() + ":" + Fields.z);
+// @ts-ignore: TS2729 (b reads n before its assignment) is the observed behaviour
+class Own { #secret = 1; a = 1; b = this.n; constructor(public n: number, protected readonly m = n * 2) { console.log("own-body:" + this.n + this.m); } sum() { return this.#secret + this.n + this.m; } }
+const own = new Own(3);
+console.log("own:" + Object.keys(own).join(",") + ":" + own.b + ":" + own.sum());
+function local(x: string) { class Local { constructor(public x: string, public y = x + "!") {} } return new Local(x); }
+console.log("local:" + JSON.stringify(local("hi")));
+const Expression = class { #h = 0; constructor(public value = 1, private label = "c") {} describe() { return this.label + this.value + this.#h; } };
+console.log("expression:" + new Expression().value + new Expression(5).describe() + Object.keys(new Expression()).join(","));
+class OwnChild extends Own { constructor(public extra: string) { super(7); } }
+console.log("own-child:" + Object.keys(new OwnChild("e")).join(","));
 class Early extends Base { constructor(public n: number) { n = n + 1; super(); } }
 console.log("reassigned:" + new Early(1).n);
 class Deep extends Sq { constructor(protected d: string) { super(2, "deep", 0); } }
