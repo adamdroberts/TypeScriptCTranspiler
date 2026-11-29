@@ -30762,8 +30762,37 @@ class Emitter {
     }
 
     private isSupportedDynamicConstructor(constructor: ts.ConstructorDeclaration): boolean {
-        return !!constructor.body && !constructor.parameters.some(parameter =>
-            ts.isParameterPropertyDeclaration(parameter, constructor));
+        if (!constructor.body) return false;
+        return !constructor.parameters.some(parameter => ts.isParameterPropertyDeclaration(parameter, constructor)) ||
+            this.derivedParameterPropertyConstructor(constructor);
+    }
+
+    /** A derived class constructor whose parameter properties are defined
+     * right after super() returns, as TypeScript emits them (a field each,
+     * then `this.p = p`). TypeScript places those assignments after the
+     * super call only when it is a statement of the constructor body itself
+     * (elsewhere they precede it and always throw), and only a class with no
+     * other named instance field keeps TypeScript's own-key order this way:
+     * its parameter properties are its only fields. */
+    private derivedParameterPropertyConstructor(constructor: ts.ConstructorDeclaration): boolean {
+        const owner = constructor.parent;
+        if (!ts.isClassLike(owner) || !owner.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)) return false;
+        if (owner.members.some(member => ts.isPropertyDeclaration(member) && !isStatic(member) && !ts.isPrivateIdentifier(member.name))) return false;
+        if (!constructor.body?.statements.some(statement => this.isSuperCallStatement(statement))) return false;
+        const properties = constructor.parameters.filter(parameter => ts.isParameterPropertyDeclaration(parameter, constructor));
+        return properties.length > 0 && properties.every(parameter => ts.isIdentifier(parameter.name));
+    }
+
+    private isSuperCallStatement(statement: ts.Statement): boolean {
+        return ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+            statement.expression.expression.kind === ts.SyntaxKind.SuperKeyword;
+    }
+
+    /** The constructor whose body holds this super call as a statement. */
+    private superCallConstructor(call: ts.CallExpression): ts.ConstructorDeclaration | null {
+        const statement = call.parent;
+        const owner = statement?.parent?.parent;
+        return ts.isExpressionStatement(statement) && ts.isBlock(statement.parent) && owner && ts.isConstructorDeclaration(owner) ? owner : null;
     }
 
     private ensureClassConstructAdapter(): string {
@@ -32913,6 +32942,9 @@ class Emitter {
             else if (op.kind === "super-constructor") {
                 const environment = this.constructorThisEnvironment(op.node);
                 if (!environment) unsupported(op.node, "super call requires a constructor environment");
+                const constructor = this.superCallConstructor(op.node);
+                if (constructor && this.derivedParameterPropertyConstructor(constructor))
+                    unsupported(op.node, "class element requires the canonical initialization plan");
                 evaluated = `tsc_environment_super_constructor(${environment.c})`;
             }
             else if (op.kind === "super-this") evaluated = this.coerce(this.superThisValue(op.node), T_VALUE, op.node);
@@ -34299,8 +34331,23 @@ class Emitter {
         }
         if (call.expression.kind === ts.SyntaxKind.SuperKeyword) {
             const environment = this.constructorThisEnvironment(call);
-            if (environment) return this.emitDynamicValueCall(call,
-                { c: `tsc_environment_super_constructor(${environment.c})`, ty: T_VALUE });
+            if (environment) {
+                const result = this.emitDynamicValueCall(call,
+                    { c: `tsc_environment_super_constructor(${environment.c})`, ty: T_VALUE });
+                const constructor = this.superCallConstructor(call);
+                const properties = constructor && this.derivedParameterPropertyConstructor(constructor)
+                    ? constructor.parameters.filter(parameter => ts.isParameterPropertyDeclaration(parameter, constructor)) : [];
+                if (!properties.length) return result;
+                // Each parameter property is a field of the class, defined
+                // with the parameter's current value once super() returns.
+                const value = this.freshTemp("_super_result"), receiver = this.freshTemp("_super_this");
+                const definitions = properties.map(parameter => {
+                    const name = (parameter.name as ts.Identifier).text;
+                    const source = this.coerce(this.emitExpr(parameter.name as ts.Identifier), T_VALUE, parameter);
+                    return `if (!tsc_value_create_data_property(${receiver}, tsc_value_string(${this.stringLit(name)}), ${source})) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("cannot define parameter property ${escapeCString(name)}"));`;
+                }).join(" ");
+                return { c: `({ tsc_value_t ${value} = ${this.coerce(result, T_VALUE, call)}; tsc_value_t ${receiver} = tsc_environment_get_this(${environment.c}); ${definitions} ${value}; })`, ty: T_VALUE };
+            }
         }
         if (call.expression.kind === ts.SyntaxKind.SuperKeyword)
             unsupported(call, "super() requires the canonical constructor Environment Record");
