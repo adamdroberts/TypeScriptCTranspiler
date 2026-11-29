@@ -42,6 +42,7 @@ import {
     keyKindOf,
     mapType,
     mapTsType,
+    structInterface,
     mapType_,
     promiseType,
     setType,
@@ -12589,7 +12590,7 @@ class Emitter {
                 if (inner && ts.isClassDeclaration(inner) && inner.name && this.shouldEmitClassDeclaration(inner) && !this.isCanonicalClassDeclaration(inner)) {
                     this.nativeTypeForwards.add(nativeTypeName(inner));
                 }
-                if (inner && ts.isInterfaceDeclaration(inner) && inner.name) {
+                if (inner && ts.isInterfaceDeclaration(inner) && inner.name && structInterface(inner, this.checker)) {
                     this.nativeTypeForwards.add(nativeTypeName(inner));
                 }
             }
@@ -12598,7 +12599,7 @@ class Emitter {
                 if (inner && ts.isClassDeclaration(inner) && this.shouldEmitClassDeclaration(inner) && !this.isCanonicalClassDeclaration(inner)) {
                     this.emitClassStruct(inner);
                 }
-                if (inner && ts.isInterfaceDeclaration(inner))
+                if (inner && ts.isInterfaceDeclaration(inner) && structInterface(inner, this.checker))
                     this.emitInterfaceStruct(inner);
             }
             // Pass C: function + class-method + lifted-arrow prototypes.
@@ -23159,7 +23160,8 @@ class Emitter {
     private interfaceDeclarationForType(type: ts.Type): ts.InterfaceDeclaration | null {
         const sym = type.getSymbol();
         const decl = sym?.getDeclarations()?.find(ts.isInterfaceDeclaration);
-        return decl ?? null;
+        // An interface a struct cannot hold is an ordinary dynamic object.
+        return decl && (decl.getSourceFile().isDeclarationFile || structInterface(decl, this.checker)) ? decl : null;
     }
 
     private emitClassStruct(cd: ts.ClassDeclaration): void {

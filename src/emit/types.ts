@@ -293,6 +293,8 @@ export function mapTsType(node: ts.Node, t: ts.Type, checker: ts.TypeChecker): C
         // The constructor value owns static descriptors; an instance alone
         // has the native aggregate layout. Keep typeof SourceClass boxed.
         if (ts.isClassLike(nativeDeclaration) && t.getConstructSignatures().length > 0) return T_VALUE;
+        // An interface a struct cannot hold is an ordinary dynamic object.
+        if (ts.isInterfaceDeclaration(nativeDeclaration) && !structInterface(nativeDeclaration, checker)) return T_VALUE;
         return classType(nativeTypeName(nativeDeclaration));
     }
 
@@ -552,7 +554,12 @@ export function mapTsType(node: ts.Node, t: ts.Type, checker: ts.TypeChecker): C
                     // Skip declarations from .d.ts (lib shims) - those are
                     // handled by runtime intercepts, not user-defined structs.
                     if (!d.getSourceFile().isDeclarationFile) {
-                        return classType(nativeTypeName(d));
+                        // A struct holds exactly the required named data
+                        // properties; an interface with any other member
+                        // (an optional property, a method, an index, call
+                        // or construct signature) describes an ordinary
+                        // object, held as a dynamic value.
+                        return structInterface(d, checker) ? classType(nativeTypeName(d)) : T_VALUE;
                     }
                 }
                 if (ts.isTypeLiteralNode(d)) {
@@ -646,4 +653,21 @@ export function getArrayElementType(t: ts.Type): ts.Type | undefined {
         for (const base of current.getBaseTypes() ?? []) work.push(base);
     }
     return undefined;
+}
+
+/** Whether an interface (and every interface it extends) has only required
+ * properties with identifier names, the members a generated struct holds. */
+export function structInterface(declaration: ts.InterfaceDeclaration, checker: ts.TypeChecker, seen = new Set<ts.InterfaceDeclaration>()): boolean {
+    if (seen.has(declaration)) return true;
+    seen.add(declaration);
+    for (const member of declaration.members) {
+        if (!ts.isPropertySignature(member) || !member.name || !ts.isIdentifier(member.name) || member.questionToken) return false;
+    }
+    for (const clause of declaration.heritageClauses ?? []) for (const heritage of clause.types) {
+        const symbol = checker.getSymbolAtLocation(heritage.expression);
+        for (const base of symbol?.getDeclarations() ?? []) {
+            if (ts.isInterfaceDeclaration(base) && !base.getSourceFile().isDeclarationFile && !structInterface(base, checker, seen)) return false;
+        }
+    }
+    return true;
 }

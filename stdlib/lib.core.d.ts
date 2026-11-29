@@ -382,6 +382,8 @@ interface ReadonlyArray<T> extends Iterable<T> {
 }
 
 interface Object {
+    /** Object.prototype.constructor (20.1.3.1), inherited by every ordinary object. */
+    constructor: Function;
     __defineGetter__(p: string, getter: () => any, ...ignored: any[]): void;
     __defineSetter__(p: string, setter: (value: any) => void, ...ignored: any[]): void;
     __lookupGetter__(p: string, ...ignored: any[]): (() => any) | undefined;
