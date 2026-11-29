@@ -15,6 +15,14 @@ export function classConstructorMember(definition: ts.ClassLikeDeclaration): ts.
     return definition.members.find(isClassConstructor);
 }
 
+/** A `declare` field is a TypeScript type annotation only: it defines no
+ * field (TypeScript emits nothing for it), so no class definition stage,
+ * field initializer or own property comes from it. */
+export function isTypeOnlyClassElement(member: ts.ClassElement): boolean {
+    return ts.isPropertyDeclaration(member) &&
+        (ts.getModifiers(member) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword);
+}
+
 /** Definition-time evaluations are separate from retained constructor,
  * method and initializer bodies. All consumers walk this ordered plan. */
 export function classDefinitionPlan(definition: ts.ClassLikeDeclaration): readonly ClassDefinitionStage[] {
@@ -24,7 +32,7 @@ export function classDefinitionPlan(definition: ts.ClassLikeDeclaration): readon
         for (const heritage of clause.types) stages.push({ kind: "heritage", expression: heritage.expression });
     }
     for (const member of definition.members) {
-        if (isClassConstructor(member) || member.kind === ts.SyntaxKind.SemicolonClassElement) continue;
+        if (isClassConstructor(member) || member.kind === ts.SyntaxKind.SemicolonClassElement || isTypeOnlyClassElement(member)) continue;
         stages.push({ kind: "element", member,
             key: member.name && ts.isComputedPropertyName(member.name) ? member.name.expression : null });
     }

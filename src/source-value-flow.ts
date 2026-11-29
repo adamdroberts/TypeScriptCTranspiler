@@ -7,7 +7,7 @@ import ts from "typescript";
 import { callableSourceText } from "./callable-source-text";
 import {classPrivateNames,classPrivateNamesInScope,resolveClassPrivateName,type ClassPrivateName} from "./emit/private-names";
 import { normalizeAssignmentTarget, unwrapTransparentExpression as unwrap } from "./emit/binding-tree";
-import { classConstructorMember, isClassConstructor } from "./emit/class-definition";
+import { classConstructorMember, isClassConstructor, isTypeOnlyClassElement } from "./emit/class-definition";
 import { isStrictCodeContext, callableNameInput, expectedArgumentCount, functionBodyCompletions, statementBodyCompletions, type StatementBodyCompletions, NAME_EVALUATING_ASSIGNMENTS } from "./function-static-semantics";
 import {consoleOperations} from "./console-operations";
 import {jsonMethods, jsonOperations, type JSONSourceOperation} from "./json-methods";
@@ -8692,7 +8692,7 @@ class SourceValueFlow {
                 else privateInitializers.push({name,template});
             }
             for (const member of node.members) {
-                if (isClassConstructor(member) || ts.isClassStaticBlockDeclaration(member)) continue;
+                if (isClassConstructor(member) || ts.isClassStaticBlockDeclaration(member) || isTypeOnlyClassElement(member)) continue;
                 const isStatic = (ts.canHaveModifiers(member) ? ts.getModifiers(member) ?? [] : []).some(modifier=>modifier.kind===ts.SyntaxKind.StaticKeyword);
                 const target = isStatic ? owner.fields : prototype;
                 if (member.name && ts.isPrivateIdentifier(member.name)) continue;

@@ -6,7 +6,7 @@ import { classPrivateNames, classPrivateNamesInScope, externalPrivateNames, reso
 import { moduleRequestFromDeclaration, moduleRequestKey, type ModuleRequest } from "../module-request";
 import { exportedModuleNames, moduleNamespaceBinding, resolveModuleExport, type ModuleExportRecord } from "../module-export-resolution";
 import { definitionEvaluationChildren, moduleHasTopLevelAwait } from "./module-evaluation";
-import {classDefinitionPlan, classConstructorMember, isClassConstructor} from './class-definition';
+import {classDefinitionPlan, classConstructorMember, isClassConstructor, isTypeOnlyClassElement} from './class-definition';
 import {annexBBlockFunctions, annexBFunctionVarScope, bindingIdentifiers, declarationContainer, type NamedFunctionDeclaration} from '../annex-b-functions';
 import { directEvalContext } from "../eval-context";
 import ts from "typescript";
@@ -1305,6 +1305,8 @@ class Emitter {
         return this.isJavaScriptSourceFile(declaration.getSourceFile()) ||
             this.sourceHasTopLevelAwait(declaration.getSourceFile()) ||
             classPrivateNames(declaration).length > 0 ||
+            // A struct holds every field; a `declare` field defines none.
+            declaration.members.some(isTypeOnlyClassElement) ||
             this.sourceEnvironmentEnabled(declaration.getSourceFile()) ||
             !!declaration.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword);
     }
