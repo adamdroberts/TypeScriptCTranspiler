@@ -11,7 +11,8 @@ import {nodeReferenceSync} from './node-reference';
  * ReturnType, InstanceType, ThisParameterType, OmitThisParameter, ThisType,
  * NoInfer, PropertyKey and the Uppercase, Lowercase, Capitalize and
  * Uncapitalize intrinsics) are types only: each partition annotates values
- * with one and uses them. The compiled program must print what Node prints
+ * with one and uses them. ReadonlyMap and ReadonlySet are read-only views:
+ * a Map or Set, or any object with their members, held as a dynamic value. The compiled program must print what Node prints
  * for the TypeScript transpilation; the stress is a chain of 48 aliases
  * alternating Readonly<Partial<…>> and Required<…> over one interface
  * (TypeScript reports a chain of 64 as excessively deep, TS2589). */
@@ -57,6 +58,26 @@ const bound: OmitThisParameter<typeof method> = method.bind({ n: 10 });
 console.log("omit-this:" + bound(1));
 const config = { get(): number { return this.base * 2; }, base: 21 } as { get(): number; base: number } & ThisType<{ base: number }>;
 console.log("thistype:" + config.get());
+const source = new Map<string, number>([["a", 1], ["b", 2]]);
+const view: ReadonlyMap<string, number> = source;
+let total = 0; view.forEach((value, key) => { total += value; });
+console.log("map:" + view.size + view.get("a") + view.has("z") + [...view.keys()].join("") + total);
+for (const [key, value] of view) console.log("entry:" + key + value);
+function sum(m: ReadonlyMap<string, number>): number { let s = 0; for (const v of m.values()) s += v; return s; }
+console.log("param:" + sum(source));
+const set: ReadonlySet<number> = new Set([1, 2, 3]);
+console.log("set:" + set.size + set.has(2) + [...set].join(",") + [...set.union(new Set([4]))].join(","));
+class Fake implements ReadonlyMap<string, number> {
+  readonly size = 1;
+  get(key: string) { return key === "k" ? 9 : undefined; }
+  has(key: string) { return key === "k"; }
+  keys() { return new Map([["k", 9]]).keys(); }
+  values() { return new Map([["k", 9]]).values(); }
+  entries() { return new Map([["k", 9]]).entries(); }
+  forEach(cb: (value: number, key: string, map: ReadonlyMap<string, number>) => void) { cb(9, "k", this); }
+  [Symbol.iterator]() { return this.entries(); }
+}
+console.log("custom:" + sum(new Fake()) + new Fake().get("k"));
 ${chain}
 const deep: T47 = { x: 11, y: 12 };
 console.log("stress:" + ((deep.x ?? 0) + (deep.y ?? 0)));

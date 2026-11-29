@@ -568,6 +568,17 @@ interface MapConstructor {
     groupBy<K>(items: any, callbackfn: (value: any, index: number) => K, ...ignored: any[]): Map<K, any[]>;
 }
 declare var Map: MapConstructor;
+// A read-only view of a Map (any object with these members).
+interface ReadonlyMap<K, V> extends Iterable<[K, V]> {
+    readonly size: number;
+    get(key: K): V | undefined;
+    has(key: K): boolean;
+    keys(...ignored: any[]): MapIterator<K>;
+    values(...ignored: any[]): MapIterator<V>;
+    entries(...ignored: any[]): MapIterator<[K, V]>;
+    forEach(cb: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: any, ...ignored: any[]): void;
+    [Symbol.iterator](): MapIterator<[K, V]>;
+}
 
 interface ReadonlySetLike<T> {
     readonly size: number;
@@ -594,6 +605,23 @@ interface Set<T> extends Iterable<T> {
     toLocaleString(...ignored: any[]): string;
     toString(...ignored: any[]): string;
     valueOf(...ignored: any[]): Set<T>;
+    [Symbol.iterator](): SetIterator<T>;
+}
+// A read-only view of a Set (any object with these members).
+interface ReadonlySet<T> extends Iterable<T> {
+    readonly size: number;
+    has(value: T): boolean;
+    keys(...ignored: any[]): SetIterator<T>;
+    values(...ignored: any[]): SetIterator<T>;
+    entries(...ignored: any[]): SetIterator<[T, T]>;
+    forEach(cb: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: any, ...ignored: any[]): void;
+    union(other: ReadonlySetLike<T>, ...ignored: any[]): Set<T>;
+    intersection(other: ReadonlySetLike<T>, ...ignored: any[]): Set<T>;
+    difference(other: ReadonlySetLike<T>, ...ignored: any[]): Set<T>;
+    symmetricDifference(other: ReadonlySetLike<T>, ...ignored: any[]): Set<T>;
+    isSubsetOf(other: ReadonlySetLike<T>, ...ignored: any[]): boolean;
+    isSupersetOf(other: ReadonlySetLike<T>, ...ignored: any[]): boolean;
+    isDisjointFrom(other: ReadonlySetLike<T>, ...ignored: any[]): boolean;
     [Symbol.iterator](): SetIterator<T>;
 }
 interface SetConstructor {
