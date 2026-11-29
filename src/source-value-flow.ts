@@ -369,6 +369,31 @@ function escapeRegExpPattern(pattern:string,unicodeSets:boolean):string{
     }
     return out;
 }
+/** The GroupName of every named capture group in a pattern's text, scanned
+ * as EscapeRegExpPattern does (escapes and character classes skipped, a
+ * class nesting only under the v flag). Null where a name is spelled with an
+ * escape, or where the class structure differs between the two flag
+ * readings, so that the caller keeps unknown keys. */
+function regexpGroupNames(pattern:string):ReadonlySet<string>|null{
+    const scan=(unicodeSets:boolean):string[]|null=>{
+        const names:string[]=[];let depth=0;
+        for(let index=0;index<pattern.length;index++){
+            const unit=pattern[index]!;
+            if(unit==="\\"){index++;continue;}
+            if(depth){if(unit==="]")depth--;else if(unit==="["&&unicodeSets)depth++;continue;}
+            if(unit==="["){depth++;continue;}
+            if(unit==="("&&pattern.startsWith("?<",index+1)&&pattern[index+3]!=="="&&pattern[index+3]!=="!"){
+                const end=pattern.indexOf(">",index+3);if(end<0)return null;
+                const name=pattern.slice(index+3,end);if(!name||name.includes("\\"))return null;
+                names.push(name);index=end;
+            }
+        }
+        return names;
+    };
+    const plain=scan(false),sets=scan(true);
+    if(!plain||!sets||plain.join("\u0000")!==sets.join("\u0000"))return null;
+    return new Set(plain);
+}
 const SOURCE_NATIVE_METHODS:ReadonlyMap<Operation,{name:string;length:number;owner:"Array"|"TypedArray"|"Function"|"String"|"Object"|"Reflect"|null;opaque:boolean}>=(()=>{
     const methods=new Map<Operation,{name:string;length:number;owner:"Array"|"TypedArray"|"Function"|"String"|"Object"|"Reflect"|null;opaque:boolean}>();
     const collections=[
@@ -6158,9 +6183,9 @@ class SourceValueFlow {
     /** A match result: an Array of unknown strings (or undefined for an
      * unmatched group) with index, input, groups and indices. */
     private readonly regexpIndexArrays=new Map<ts.Node,Atom>();
-    private regexpMatchResult(context:ts.Node,input:Cell):Cell {
+    private regexpMatchResult(context:ts.Node,input:Cell,names:ReadonlySet<string>|null=null):Cell {
         let calls=this.regexpResults.get(context);if(!calls){calls=new Map();this.regexpResults.set(context,calls);}
-        const signature="match:"+input.id,prior=calls.get(signature);if(prior)return prior;
+        const signature="match:"+input.id+(names?":"+[...names].join("\u0000"):""),prior=calls.get(signature);if(prior)return prior;
         const value=this.newCell();calls.set(signature,value);
         const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell()};this.arrayOwner(context,owner);
         const values=this.newCell(),indices=this.newCell(),length=this.newCell(),index=this.newCell(),groups=this.newCell(),groupValues=this.newCell(),nullPrototype=this.newCell(),indexList=this.newCell();
@@ -6168,17 +6193,26 @@ class SourceValueFlow {
         this.defineField(owner,"length",length,false);this.defineField(owner,null,values,true,indices);this.defineField(owner,"index",index,true);this.defineField(owner,"input",input,true);
         const groupOwner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:nullPrototype,ordinary:true};
         this.publish(nullPrototype,this.primitive(null));this.sourceObjectOwners.add(groupOwner);this.markPropertyAlgorithm(groupOwner,"ordinary");this.ownerCreations.set(groupOwner,context);this.ownerMutation(groupOwner);
-        this.publish(groupValues,this.unknownString);this.publish(groupValues,this.primitive(undefined));this.defineField(groupOwner,null,groupValues,true);
-        this.publish(groups,this.primitive(undefined));this.publish(groups,{tag:"object",owner:groupOwner});this.defineField(owner,"groups",groups,true);
-        this.publish(indexList,this.primitive(undefined));this.publish(indexList,this.regexpMatchIndices(context));this.defineField(owner,"indices",indexList,true);
+        this.publish(groupValues,this.unknownString);this.publish(groupValues,this.primitive(undefined));
+        // RegExpBuiltinExec (22.2.7.2): groups is undefined for a pattern
+        // without named groups, else a null-prototype object owning exactly
+        // its group names. Unknown pattern text keeps unknown names.
+        if(!names)this.defineField(groupOwner,null,groupValues,true);else for(const name of names)this.defineField(groupOwner,name,groupValues,true);
+        if(!names||!names.size)this.publish(groups,this.primitive(undefined));
+        if(!names||names.size)this.publish(groups,{tag:"object",owner:groupOwner});
+        this.defineField(owner,"groups",groups,true);
+        this.publish(indexList,this.primitive(undefined));this.publish(indexList,this.regexpMatchIndices(context,names));this.defineField(owner,"indices",indexList,true);
         this.publish(value,{tag:"object",owner});return value;
     }
     /** MakeMatchIndicesIndexPairArray (ES2026 22.2.7.8): an Array whose
      * elements are undefined or a [start, end] Array of two Numbers, with a
      * groups property that is undefined or a null-prototype object of such
      * pairs. Every match at the site shares the one owner, like its result. */
-    private regexpMatchIndices(context:ts.Node):Atom {
-        let atom=this.regexpIndexArrays.get(context);if(atom)return atom;
+    private readonly regexpNamedIndexArrays=new Map<ts.Node,Map<string,Atom>>();
+    private regexpMatchIndices(context:ts.Node,names:ReadonlySet<string>|null=null):Atom {
+        const namedKey=names?[...names].join("\u0000"):null;
+        let named=namedKey===null?undefined:this.regexpNamedIndexArrays.get(context);
+        let atom=namedKey===null?this.regexpIndexArrays.get(context):named?.get(namedKey);if(atom)return atom;
         const pair=this.newCell(),pairValues=this.newCell(),pairLength=this.newCell(),elements=this.newCell(),keys=this.newCell(),length=this.newCell(),groups=this.newCell(),groupValues=this.newCell(),nullPrototype=this.newCell();
         const pairOwner=this.arrayOwner(context,{fields:new Map(),accessors:new Map(),shape:this.newCell()});
         this.publish(pairValues,this.numberValue());this.publish(pairLength,this.primitive(2));
@@ -6189,9 +6223,15 @@ class SourceValueFlow {
         this.copy(length,this.field(owner,"length"));this.defineField(owner,null,elements,true,keys);
         const groupOwner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:nullPrototype,ordinary:true};
         this.publish(nullPrototype,this.primitive(null));this.sourceObjectOwners.add(groupOwner);this.markPropertyAlgorithm(groupOwner,"ordinary");this.ownerCreations.set(groupOwner,context);this.ownerMutation(groupOwner);
-        this.copy(elements,groupValues);this.defineField(groupOwner,null,groupValues,true);
-        this.publish(groups,this.primitive(undefined));this.publish(groups,{tag:"object",owner:groupOwner});this.defineField(owner,"groups",groups,true);
-        atom={tag:"object",owner};this.regexpIndexArrays.set(context,atom);return atom;
+        this.copy(elements,groupValues);
+        if(!names)this.defineField(groupOwner,null,groupValues,true);else for(const name of names)this.defineField(groupOwner,name,groupValues,true);
+        if(!names||!names.size)this.publish(groups,this.primitive(undefined));
+        if(!names||names.size)this.publish(groups,{tag:"object",owner:groupOwner});
+        this.defineField(owner,"groups",groups,true);
+        atom={tag:"object",owner};
+        if(namedKey===null)this.regexpIndexArrays.set(context,atom);
+        else{if(!named){named=new Map();this.regexpNamedIndexArrays.set(context,named);}named.set(namedKey,atom);}
+        return atom;
     }
     /** An Array of unknown strings (split results, global matches). */
     private regexpStringArray(context:ts.Node,signatureKey:string):Cell {
@@ -6337,7 +6377,22 @@ class SourceValueFlow {
             }
             switch(name){
                 case "test":this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));break;
-                case "exec":case "match":this.publish(result,this.primitive(null));this.copy(this.regexpMatchResult(context,text!),result);if(name==="match")this.copy(this.regexpStringArray(context,"matches"),result);break;
+                case "exec":case "match":{
+                    this.publish(result,this.primitive(null));if(name==="match")this.copy(this.regexpStringArray(context,"matches"),result);
+                    // One result object per pattern text the receiver may have,
+                    // whose groups own exactly that text's group names.
+                    const source=data.source,texts=new Set<string>();let generic=false;
+                    let patterns!:Rule;patterns=this.rule([source],()=>{
+                        const state=this.primitiveState(source,patterns,true);if(state.pending&&!state.unresolved)return;
+                        for(const value of state.proof.values)if(typeof value==="string"&&!texts.has(value)){
+                            texts.add(value);const names=regexpGroupNames(value);
+                            if(names)this.copy(this.regexpMatchResult(context,text!,names),result);
+                            else if(!generic){generic=true;this.copy(this.regexpMatchResult(context,text!),result);}
+                        }
+                        if(!state.proof.primitiveComplete&&!generic){generic=true;this.copy(this.regexpMatchResult(context,text!),result);}
+                    });
+                    break;
+                }
                 case "compile":this.publish(data.source,this.unknownString);this.publish(data.flags,this.unknownString);this.copy(receiver,result);break;
                 case "search":this.publish(result,this.numberValue());break;
                 case "split":this.copy(this.regexpStringArray(context,"split"),result);break;

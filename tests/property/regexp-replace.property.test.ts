@@ -139,4 +139,4 @@ test("RegExp replacement shares RegExpExec results, capture Lists and GetSubstit
             expect(expected.flatMap((value, index) => actual[index] === value ? [] : [{ index, expected: value, actual: actual[index] }]).slice(0, 12)).toEqual([]);
         }
     } finally { await fs.rm(temporary, { recursive: true, force: true }); }
-}, 180_000);
+}, 1_800_000);

@@ -123,6 +123,8 @@ const shapes:Record<string,{source:string;exact:string[]|null}>={
  nativeMemberReceiver:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;var a=[1];var o=print.length>=0?v:a;try{var u=o.map(String)}catch(e){}var t=a[0];${P}`,exact:["print('1')"]},
  nativePrototypeRead:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;var a={toString(){w='2';return ''}};var o=print.length>=0?v:a;var p=Object.getPrototypeOf(o);${P}`,exact:["print('1')"]},
  nativeConstruct:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;try{var o=new v();o.m()}catch(e){}${P}`,exact:["print('1')"]},
+ regexpGroupsAbsent:{source:`var w='1';var m=/a/.exec('a');if(m)w=typeof m.groups;${P}`,exact:["print('1')","print('undefined')"]},
+ regexpGroupKey:{source:`var w='1';var m=/(?<x>a)/.exec('a');if(m)w=Object.keys(m.groups)[0];${P}`,exact:["print('1')","print('x')","print('undefined')"]},
  nativeThrown:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;Function.prototype.valueOf=function(){throw 'q'};try{var t=1/v}catch(e){w=typeof e}${P}`,exact:null},
  nativeConversionError:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;try{var t=1/v;var u=v.zz}catch(e){w=typeof e}${P}`,exact:["print('1')","print('object')"]},
  mixedWrappers:{source:`var w='1';var o=[Number,Boolean];for(var i=0;i<2;i++){var c=o[i];var x=new c(1);x.valueOf();}${P}`,exact:["print('1')"]},
