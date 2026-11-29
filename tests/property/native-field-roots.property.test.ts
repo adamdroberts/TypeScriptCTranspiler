@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { nodePrintProgram } from "./node-reference";
+import { nodePrintProgram, nodeReferenceSync } from "./node-reference";
 import ts from "typescript";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -133,18 +133,32 @@ test("native aggregate fields own boxed referents through construction, writes a
     } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 }, 240_000);
 
-test("unrepresentable native field layouts fail with stable diagnostics", async () => {
+/* A redeclared inherited field whose type differs from its base's needs
+ * other storage than the base struct: a derived class is a class definition
+ * value, and such an interface an ordinary object, so both run like the
+ * TypeScript transpilation. A redeclaration with the same type stays a
+ * struct. The stress is a chain of 64 interfaces alternating number and any. */
+test("inherited field redeclarations with another type run like the transpilation", async () => {
     const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "tsc2c-native-field-layout-"));
+    const chain = Array.from({ length: 64 }, (_, index) => index === 0 ? "interface C0 { value: number; }"
+        : `interface C${index} extends C${index - 1} { value: ${index % 2 ? "any" : "number"}; }`).join(" ");
     const partitions = [
-        { source: 'class Base { value: number = 1; } class Owner extends Base { value: any = "x"; } console.log(new Owner().value);', diagnostic: "native inherited field redeclaration changes physical storage" },
-        { source: 'interface Base { value: number; } interface Owner extends Base { value: any; } const owner: Owner = { value: "x" }; console.log(owner.value);', diagnostic: "native inherited field redeclaration changes physical storage" },
+        'class Base { value: number = 1; } class Owner extends Base { value: any = "x"; } console.log(new Owner().value);',
+        'interface Base { value: number; } interface Owner extends Base { value: any; } const owner: Owner = { value: "x" }; console.log(owner.value);',
+        'interface Base { value: number; } interface Same extends Base { value: number; other: string; } const same: Same = { value: 2, other: "o" }; const base: Base = same; console.log(same.value + base.value + same.other);',
+        `${chain} const deep: C63 = { value: "deep" }; const shallow: C62 = { value: 3 }; console.log(deep.value, shallow.value);`,
     ];
     try {
-        for (const [index, partition] of partitions.entries()) {
-            const entry = path.join(temporary, index + ".ts"); await fs.writeFile(entry, partition.source);
-            const diagnostics: string[] = [];
-            const result = await compile({ entry, output: path.join(temporary, index + "-native"), diagnosticWriter: message => diagnostics.push(message) });
-            expect(result.exitCode).not.toBe(0); expect(diagnostics.join("")).toContain(partition.diagnostic);
+        for (const [index, source] of partitions.entries()) {
+            const entry = path.join(temporary, index + ".ts"); await fs.writeFile(entry, source);
+            const reference = path.join(temporary, index + ".cjs");
+            await fs.writeFile(reference, ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText);
+            const expected = nodeReferenceSync(["node", reference], { stdout: "pipe", stderr: "pipe", timeout: 30_000 }).stdout.toString();
+            const diagnostics: string[] = [], output = path.join(temporary, index + "-native");
+            const result = await compile({ entry, output, diagnosticWriter: message => diagnostics.push(message) });
+            expect({ exitCode: result.exitCode, diagnostics: diagnostics.join("") }).toEqual({ exitCode: 0, diagnostics: "" });
+            const native = Bun.spawnSync([output], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+            expect({ exitCode: native.exitCode, stdout: native.stdout.toString() }).toEqual({ exitCode: 0, stdout: expected });
         }
     } finally { await fs.rm(temporary, { recursive: true, force: true }); }
-});
+}, 600_000);

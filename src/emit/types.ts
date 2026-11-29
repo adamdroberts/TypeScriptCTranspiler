@@ -656,7 +656,8 @@ export function getArrayElementType(t: ts.Type): ts.Type | undefined {
 }
 
 /** Whether an interface (and every interface it extends) has only required
- * properties with identifier names, the members a generated struct holds. */
+ * properties with identifier names, the members a generated struct holds,
+ * and redeclares no inherited property with another type. */
 export function structInterface(declaration: ts.InterfaceDeclaration, checker: ts.TypeChecker, seen = new Set<ts.InterfaceDeclaration>()): boolean {
     if (seen.has(declaration)) return true;
     seen.add(declaration);
@@ -667,6 +668,14 @@ export function structInterface(declaration: ts.InterfaceDeclaration, checker: t
         const symbol = checker.getSymbolAtLocation(heritage.expression);
         for (const base of symbol?.getDeclarations() ?? []) {
             if (ts.isInterfaceDeclaration(base) && !base.getSourceFile().isDeclarationFile && !structInterface(base, checker, seen)) return false;
+        }
+        // A struct extends its base's storage: a member redeclared with
+        // another type (`value: number` then `value: any`) needs other storage.
+        const baseType = checker.getTypeAtLocation(heritage);
+        for (const member of declaration.members) {
+            const own = member.name && checker.getSymbolAtLocation(member.name);
+            const inherited = own && checker.getPropertyOfType(baseType, own.getName());
+            if (own && inherited && checker.getTypeOfSymbolAtLocation(own, member) !== checker.getTypeOfSymbolAtLocation(inherited, heritage)) return false;
         }
     }
     return true;
