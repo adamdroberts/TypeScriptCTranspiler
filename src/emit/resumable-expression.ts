@@ -22,8 +22,8 @@ type ValueOperation =
     | { readonly kind: "binding-receiver"; readonly reference: Extract<ResumableReference, {kind: "binding"}> }
     | {readonly kind:'class-start';readonly definition:ts.ClassLikeDeclaration}
     | {readonly kind:'class-heritage';readonly definition:ts.ClassLikeDeclaration;readonly owner:ResumableValueSlot;readonly superclass:ResumableValueSlot}
-    | {readonly kind:'class-element';readonly definition:ts.ClassLikeDeclaration;readonly owner:ResumableValueSlot;readonly member:ts.ClassElement;readonly key:ResumableValueSlot|null}
-    | {readonly kind:'class-complete';readonly definition:ts.ClassLikeDeclaration;readonly owner:ResumableValueSlot}
+    | {readonly kind:'class-element';readonly definition:ts.ClassLikeDeclaration;readonly owner:ResumableValueSlot;readonly member:ts.ClassElement;readonly key:ResumableValueSlot|null;readonly decorators:ResumableValueSlot|null}
+    | {readonly kind:'class-complete';readonly definition:ts.ClassLikeDeclaration;readonly owner:ResumableValueSlot;readonly decorators:ResumableValueSlot|null}
     | { readonly kind: "evaluate"; readonly expression: ts.Expression;
         readonly inputs: readonly { readonly expression: ts.Expression; readonly slot: ResumableValueSlot }[] }
     | { readonly kind: "super-constructor"; readonly node: ts.CallExpression }
@@ -285,23 +285,41 @@ export function planResumableExpression(expression: ts.Expression, options: { as
                 const definition=sourceClassDefinition(node);
                 classDefinitions.push({definition,owner:output});
                 let entry=next;
+                // A decorator list is evaluated in source order into one
+                // array: the class's before its definition starts, an
+                // element's before its key.
+                const decoratorsOf=(element:ts.Node):readonly ts.Decorator[]=>ts.canHaveDecorators(element)?ts.getDecorators(element)??[]:[];
+                const decoratorList=(decorators:readonly ts.Decorator[]):number|null=>decorators.length?value(decorators[0]!.expression):null;
+                const buildDecorators=(decorators:readonly ts.Decorator[],list:number|null,after:number):number=>{
+                    if(list===null)return after;
+                    let chain=after;
+                    for(let position=decorators.length-1;position>=0;--position){
+                        const expression=decorators[position]!.expression,slot=value(expression);
+                        chain=build(expression,slot,put({kind:"append",id:reserve(),target:list,source:slot,spread:false,container:"array",next:chain}));
+                    }
+                    return operation({kind:"array"},list,chain);
+                };
+                const original=ts.getOriginalNode(node);
+                const classDecorators=decoratorsOf(ts.isClassDeclaration(original)?original:node),classList=decoratorList(classDecorators);
                 const stages=classDefinitionPlan(definition);
                 for(let index=stages.length-1;index>=0;--index){
                     const stage=stages[index]!;
-                    if(stage.kind==='complete')entry=operation({kind:'class-complete',definition,owner:output},output,entry);
+                    if(stage.kind==='complete')entry=operation({kind:'class-complete',definition,owner:output,decorators:classList},output,entry);
                     else if(stage.kind==='element'){
                         const key=stage.key?value(stage.key):null;
-                        const defined=operation({kind:'class-element',definition,owner:output,member:stage.member,key},output,entry);
+                        const memberDecorators=decoratorsOf(stage.member),memberList=decoratorList(memberDecorators);
+                        const defined=operation({kind:'class-element',definition,owner:output,member:stage.member,key,decorators:memberList},output,entry);
                         if(stage.key&&key!==null){
                             const raw=value(stage.key);
                             const normalized=operation({kind:'property-key',source:raw},key,defined);
                             entry=build(stage.key,raw,normalized);
                         }else entry=defined;
+                        entry=buildDecorators(memberDecorators,memberList,entry);
                     }else if(stage.kind==='heritage'){
                         const superclass=value(stage.expression);
                         const inherited=operation({kind:'class-heritage',definition,owner:output,superclass},output,entry);
                         entry=build(stage.expression,superclass,inherited);
-                    }else entry=operation({kind:'class-start',definition},output,entry);
+                    }else entry=buildDecorators(classDecorators,classList,operation({kind:'class-start',definition},output,entry));
                 }
                 jump(anchor,entry);return;
             }

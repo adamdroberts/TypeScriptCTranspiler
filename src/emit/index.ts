@@ -24973,7 +24973,7 @@ class Emitter {
      * evaluated (in source order, before its key), the element is defined,
      * and the decoration is recorded for tsc_value_class_apply_decorations. */
     private emitDecoratedClassElementDefinition(
-        member: ts.ClassElement, constructor: string, prototype: string, keyOverride?: string,
+        member: ts.ClassElement, constructor: string, prototype: string, keyOverride?: string, evaluatedList?: string,
     ): string[] {
         const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) ?? [] : [];
         const kind = ts.isMethodDeclaration(member) ? "TSC_DECORATE_METHOD" : ts.isGetAccessorDeclaration(member) ? "TSC_DECORATE_GETTER"
@@ -24981,9 +24981,10 @@ class Emitter {
             : ts.isPropertyDeclaration(member) ? "TSC_DECORATE_FIELD" : null;
         if (!kind || !member.name) unsupported(member, "decorators apply to methods, accessors and fields");
         const array = this.freshTemp("_decorators"), list = this.freshTemp("_decorator_list"), root = this.freshTemp("_decorator_list_root");
-        const pieces: string[] = [`tsc_array_t* ${array} = tsc_array_new(sizeof(tsc_value_t), ${decorators.length})`,
+        // The resumable class operations evaluate the list beforehand.
+        const pieces: string[] = evaluatedList ? [`tsc_value_t ${list} = ${evaluatedList}`] : [`tsc_array_t* ${array} = tsc_array_new(sizeof(tsc_value_t), ${decorators.length})`,
             `tsc_value_t ${list} = tsc_value_array(${array})`, `void* volatile ${root} = tsc_value_gc_root(${list})`, `(void)${root}`];
-        for (const decorator of decorators)
+        if (!evaluatedList) for (const decorator of decorators)
             pieces.push(`tsc_array_push_value(${array}, ${this.coerce(this.emitExpr(decorator.expression), T_VALUE, decorator)})`);
         const name = member.name;
         let property = "NULL", privateName = "tsc_value_undefined()", key = keyOverride;
@@ -32449,25 +32450,27 @@ class Emitter {
                 if (captured) buf.line(`${bindingReference(operation.output)} = ${captured.capture};`);
                 evaluated = "tsc_value_undefined()";
             }
-            else if(op.kind==='class-start'){
-                // Decorators are applied by the ordinary class definition;
-                // a definition that suspends cannot hold them yet.
-                if(this.classHasDecorators(op.definition))unsupported(op.definition,"a decorated class definition that suspends is not supported");
-                evaluated=this.emitClassDefinitionBegin(op.definition).c;
-            }
+            else if(op.kind==='class-start')evaluated=this.emitClassDefinitionBegin(op.definition).c;
             else if(op.kind==='class-heritage'){
                 buf.line(`tsc_value_class_set_heritage(${read(op.owner)}, ${read(op.superclass)});`);
                 evaluated=read(op.owner);
             }else if(op.kind==='class-element'){
-                for(const piece of this.emitClassElementDefinition(op.member,read(op.owner),
-                    `tsc_value_get_prop(${read(op.owner)}, ${this.stringLit("prototype")})`,false,
-                    op.key===null?undefined:read(op.key)))buf.line(piece+';');
+                const prototype=`tsc_value_get_prop(${read(op.owner)}, ${this.stringLit("prototype")})`,key=op.key===null?undefined:read(op.key);
+                const pieces=op.decorators===null
+                    ? this.emitClassElementDefinition(op.member,read(op.owner),prototype,false,key)
+                    : this.emitDecoratedClassElementDefinition(op.member,read(op.owner),prototype,key,read(op.decorators));
+                for(const piece of pieces)buf.line(piece+';');
                 evaluated=read(op.owner);
             }else if(op.kind==='class-complete'){
-                const inner=this.createClassNameEnvironment(op.definition,read(op.owner));
-                for(const piece of this.initializeClassNameEnvironment(inner,read(op.owner)))buf.line(piece+';');
-                buf.line(`tsc_value_class_initialize_elements(${read(op.owner)}, ${read(op.owner)}, true);`);
-                evaluated=read(op.owner);
+                // A decorated class's value is the result of its decorators.
+                const owner=read(op.owner),value=this.freshTemp("_resumable_class_value");
+                buf.line(`tsc_value_t ${value} = ${this.classHasDecorators(op.definition)
+                    ? `tsc_value_class_apply_decorations(${owner}, tsc_value_get_prop(${owner}, ${this.stringLit("prototype")}), ${op.decorators===null?"tsc_value_undefined()":read(op.decorators)})`
+                    : owner};`);
+                const inner=this.createClassNameEnvironment(op.definition,owner);
+                for(const piece of this.initializeClassNameEnvironment(inner,value))buf.line(piece+';');
+                buf.line(`tsc_value_class_initialize_elements(${owner}, ${owner}, true);`);
+                evaluated=value;
             }else if (op.kind === "copy") evaluated = read(op.source);
             else if (op.kind === "undefined") evaluated = "tsc_value_undefined()";
             else if (op.kind === "binding-receiver") evaluated = this.sourceReferencePlan(op.reference.identifier)
