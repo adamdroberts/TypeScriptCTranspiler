@@ -17,6 +17,7 @@ import { sourceUnitBodyIncluded, sourceUnitFileName } from "./program";
 import {sourceChoiceTuples} from "./source-choice-tuples";
 import {moduleVarDeclaredNames} from "./module-static-semantics";
 import { ecmaParseGoal, literalPropertyKey } from "./ecmascript-source";
+import { sourceUnitFormat } from "./source-unit-format";
 import { annexBBlockFunctions, annexBFunctionVarScope } from "./annex-b-functions";
 import { functionBindingScope, functionVarBinding, type FunctionBindingScope } from "./function-binding-scopes";
 import * as path from "node:path";
@@ -4946,7 +4947,19 @@ class SourceValueFlow {
         const result=this.newCell();this.thisBindings.set(node,result);
         let parent: ts.Node | undefined = node.parent;
         let member: ts.Node = node;
-        while (parent && !ts.isClassLike(parent) && (!functionNode(parent) || ts.isArrowFunction(parent))) {member=parent;parent = parent.parent;}
+        const within=(inner:ts.Node,outer:ts.Node|undefined):boolean=>!!outer&&inner.pos>=outer.pos&&inner.end<=outer.end;
+        for(;;){
+            while (parent && !ts.isClassLike(parent) && (!functionNode(parent) || ts.isArrowFunction(parent))) {member=parent;parent = parent.parent;}
+            if(!parent)break;
+            // A computed key, a decorator and a class's heritage are evaluated
+            // in the code around the function or class, with its `this`.
+            const element=ts.isClassLike(parent)?member:parent;
+            const outside=ts.isHeritageClause(member)||ts.isDecorator(member)||
+                (ts.canHaveDecorators(element)&&(ts.getDecorators(element)??[]).some(decorator=>within(node,decorator)))||
+                ("name" in element&&!!(element as ts.NamedDeclaration).name&&ts.isComputedPropertyName((element as ts.NamedDeclaration).name!)&&within(node,(element as ts.NamedDeclaration).name));
+            if(!outside)break;
+            member=parent;parent=parent.parent;
+        }
         if (parent && functionNode(parent)) this.copy(this.function(parent).receiver, result);
         else if (parent && ts.isClassLike(parent)) {
             const isStatic = ts.isClassStaticBlockDeclaration(member) || (ts.canHaveModifiers(member) ? ts.getModifiers(member) ?? [] : []).some(modifier=>modifier.kind===ts.SyntaxKind.StaticKeyword);
@@ -4955,6 +4968,9 @@ class SourceValueFlow {
         }
         else {const environment=this.evaluationEnvironments.get(this.sourceFile(node));
             if(environment?.direct)this.copy(this.evaluationThis(environment),result);
+            // A CommonJS module body's `this` is its exports object, which
+            // this graph does not model.
+            else if(sourceUnitFormat(node.getSourceFile())==="commonjs")this.publish(result,this.unknown);
             else this.publish(result,ecmaParseGoal(node.getSourceFile())==="module"?this.primitive(undefined):this.global);
         }
         return result;
