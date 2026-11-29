@@ -5906,6 +5906,12 @@ class SourceValueFlow {
                     for(const name of runtimeMathMethods.keys()){const value=this.newCell();this.publish(value,this.operation(`math-member:${name}`));this.defineField(fields,name,value,false);}
                     const value=this.newCell();this.publish(value,this.primitive("Math"));this.defineField(fields,this.wellKnownSymbols.get("toStringTag")!,value,false);
                 }
+                // Reflect (28.1) is an ordinary object whose prototype is
+                // %Object.prototype% and whose @@toStringTag is "Reflect".
+                if(key==="Reflect") {
+                    fields.ordinary=true;fields.prototype=this.objectPrototype();
+                    const value=this.newCell();this.publish(value,this.primitive("Reflect"));this.defineField(fields,this.wellKnownSymbols.get("toStringTag")!,value,false);
+                }
                 if(key==="Atomics") {
                     fields.ordinary=true;fields.prototype=this.objectPrototype();
                     for(const name of runtimeAtomicsMethods.keys()){const value=this.newCell();this.publish(value,this.operation(`atomics-member:${name}`));this.defineField(fields,name,value,false);}

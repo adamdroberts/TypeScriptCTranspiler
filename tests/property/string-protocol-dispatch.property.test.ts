@@ -138,6 +138,7 @@ const shapes:Record<string,{source:string;exact:string[]|null}>={
  reviverGrownChild:{source:`var w='1';var a=JSON.parse('[[1]]',function(k,v){if(k==='0'&&Array.isArray(v)&&v.length===1)v.push(2);return this[k]});var t=JSON.stringify(a);${P}`,exact:["print('1')"]},
  pushPrimitiveReceiver:{source:`var w='1';var a=[];var x=print.length>=0?a:1;try{x.push(2)}catch(e){}${P}`,exact:["print('1')"]},
  pushStringReceiver:{source:`var w='1';var a=[];var x=print.length>=0?a:'s';try{x.push(2)}catch(e){}${P}`,exact:["print('1')"]},
+ reflectTag:{source:`var w=String(Reflect)+Object.prototype.toString.call(Reflect);${P}`,exact:["print('[object Reflect][object Reflect]')"]},
  stress:{source:`var w='1';var m={[Symbol.match](s){return null}};${Array.from({length:256},(_,k)=>['"ab".match(m);','"ab".search({[Symbol.search](){return 0}});','"ab".padStart(4);','"ab".split({[Symbol.split](){return []}});'][k%4]).join('')}${P}`,exact:["print('1')"]},
 };
 
