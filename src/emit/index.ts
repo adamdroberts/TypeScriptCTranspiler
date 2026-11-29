@@ -22902,10 +22902,16 @@ class Emitter {
         return false;
     }
 
-    private nearestEnclosingNewTargetOwner(node: ts.Node): ts.FunctionLikeDeclaration | null {
-        for (let current = node.parent; current; current = current.parent)
-            if (ts.isFunctionLike(current) && !ts.isArrowFunction(current) && "body" in current)
-                return current as ts.FunctionLikeDeclaration;
+    /** The nearest enclosing code with its own `this` and NewTarget: a
+     * non-arrow function, or a class static block or field initializer,
+     * each evaluated as a method of the class (its NewTarget undefined).
+     * A computed key is evaluated in the enclosing code. */
+    private nearestEnclosingNewTargetOwner(node: ts.Node): ts.Node | null {
+        for (let child = node, current = node.parent; current; child = current, current = current.parent) {
+            if (ts.isFunctionLike(current) && !ts.isArrowFunction(current) && "body" in current) return current;
+            if (ts.isClassStaticBlockDeclaration(current)) return current;
+            if (ts.isPropertyDeclaration(current) && current.initializer === child) return current;
+        }
         return null;
     }
 
