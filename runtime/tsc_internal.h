@@ -273,6 +273,8 @@ typedef struct tsc_function_identity {
     tsc_object_t* props;
     tsc_array_t* class_elements;
     tsc_array_t* class_private_names;
+    /* Decorations of a class (tsc_class_decorations_t*), or NULL. */
+    void* class_decorations;
     volatile tsc_value_t class_name_value;
     void* class_name_gc_root;
     bool class_name_initialized;

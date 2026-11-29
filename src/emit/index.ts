@@ -25248,8 +25248,10 @@ class Emitter {
 
     private emitClassElementDefinition(
         member: ts.ClassElement, constructor: string, prototype: string, nativeStorage: boolean,
-        keyOverride?: string,
+        keyOverride?: string, storageTemp?: string,
     ): string[] {
+        if (!nativeStorage && storageTemp === undefined && this.classMemberHasDecorators(member))
+            return this.emitDecoratedClassElementDefinition(member, constructor, prototype, keyOverride);
         const pieces: string[] = [];
         const callable = (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) ||
             ts.isSetAccessorDeclaration(member)) && !!member.body;
@@ -25278,15 +25280,14 @@ class Emitter {
             pieces.push(`${retained ? "" : "tsc_str_t* const "}${key} = tsc_value_to_internal_property_key(${evaluated})`);
         }
         if (isAutoAccessorElement(member)) {
-            if (nativeStorage || this.classMemberHasDecorators(member))
-                unsupported(member, "class element requires the canonical initialization plan");
+            if (nativeStorage) unsupported(member, "class element requires the canonical initialization plan");
             const home = isStatic(member) ? constructor : prototype;
             const initializer = this.retainClassElementInitializer(member as ts.PropertyDeclaration, pieces, home);
             const initialValue = (member as ts.PropertyDeclaration).initializer;
             const source = initialValue && unwrapTransparentExpression(initialValue);
             const inferred = !!source && (ts.isArrowFunction(source) || ts.isFunctionExpression(source) && !source.name);
             const display = privateMember || !ts.isComputedPropertyName(name) ? this.stringLit(privateMember ? name.text : publicName) : key;
-            pieces.push(`tsc_value_class_add_auto_accessor(${constructor}, ${home}, ${privateMember ? "NULL" : key}, ${privateMember ? key : "tsc_value_undefined()"}, ${display}, ${initializer}, ${isStatic(member)}, ${inferred})`);
+            pieces.push(`${storageTemp ? `${storageTemp} = ` : ""}tsc_value_class_add_auto_accessor(${constructor}, ${home}, ${privateMember ? "NULL" : key}, ${privateMember ? key : "tsc_value_undefined()"}, ${display}, ${initializer}, ${isStatic(member)}, ${inferred})`);
             return pieces;
         }
         if (ts.isPropertyDeclaration(member)) {
@@ -25320,6 +25321,44 @@ class Emitter {
             pieces.push(`if (!tsc_value_object_define_${kind}(${target}, ${key}, ${value})) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("class accessor definition failed"))`);
             pieces.push(`if (!tsc_value_define_property_desc(${target}, ${key}, tsc_value_undefined(), false, false, false, false, true, true, true)) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("class accessor definition failed"))`);
         }
+        return pieces;
+    }
+
+    /** A decorated element of a class definition: its decorators are
+     * evaluated (in source order, before its key), the element is defined,
+     * and the decoration is recorded for tsc_value_class_apply_decorations. */
+    private emitDecoratedClassElementDefinition(
+        member: ts.ClassElement, constructor: string, prototype: string, keyOverride?: string,
+    ): string[] {
+        const decorators = ts.canHaveDecorators(member) ? ts.getDecorators(member) ?? [] : [];
+        const kind = ts.isMethodDeclaration(member) ? "TSC_DECORATE_METHOD" : ts.isGetAccessorDeclaration(member) ? "TSC_DECORATE_GETTER"
+            : ts.isSetAccessorDeclaration(member) ? "TSC_DECORATE_SETTER" : isAutoAccessorElement(member) ? "TSC_DECORATE_ACCESSOR"
+            : ts.isPropertyDeclaration(member) ? "TSC_DECORATE_FIELD" : null;
+        if (!kind || !member.name) unsupported(member, "decorators apply to methods, accessors and fields");
+        const array = this.freshTemp("_decorators"), list = this.freshTemp("_decorator_list"), root = this.freshTemp("_decorator_list_root");
+        const pieces: string[] = [`tsc_array_t* ${array} = tsc_array_new(sizeof(tsc_value_t), ${decorators.length})`,
+            `tsc_value_t ${list} = tsc_value_array(${array})`, `void* volatile ${root} = tsc_value_gc_root(${list})`, `(void)${root}`];
+        for (const decorator of decorators)
+            pieces.push(`tsc_array_push_value(${array}, ${this.coerce(this.emitExpr(decorator.expression), T_VALUE, decorator)})`);
+        const name = member.name;
+        let property = "NULL", privateName = "tsc_value_undefined()", key = keyOverride;
+        if (ts.isPrivateIdentifier(name)) privateName = this.emitPrivateNameValue(name).c;
+        else if (ts.isComputedPropertyName(name)) {
+            const evaluated = this.freshTemp("_decorated_key"), keyRoot = this.freshTemp("_decorated_key_root");
+            pieces.push(`tsc_value_t ${evaluated} = tsc_value_to_property_key(${keyOverride ?? this.coerce(this.emitExpr(name.expression), T_VALUE, name.expression)})`,
+                `void* volatile ${keyRoot} = tsc_value_gc_root(${evaluated})`, `(void)${keyRoot}`);
+            key = evaluated;
+            property = `tsc_value_to_internal_property_key(${evaluated})`;
+        } else property = this.stringLit(this.classMemberPublicName(name));
+        let storage = "";
+        if (kind === "TSC_DECORATE_ACCESSOR") {
+            storage = this.freshTemp("_accessor_storage");
+            const storageRoot = this.freshTemp("_accessor_storage_root");
+            pieces.push(`tsc_value_t ${storage} = tsc_value_undefined()`, `void* volatile ${storageRoot} = NULL`, `(void)${storageRoot}`);
+            pieces.push(...this.emitClassElementDefinition(member, constructor, prototype, false, key, storage));
+            pieces.push(`${storageRoot} = tsc_value_gc_root(${storage})`);
+        } else pieces.push(...this.emitClassElementDefinition(member, constructor, prototype, false, key, ""));
+        pieces.push(`tsc_value_class_add_decoration(${constructor}, ${kind}, ${isStatic(member)}, ${property}, ${privateName}, ${list}, ${storage || "tsc_value_undefined()"})`);
         return pieces;
     }
 
@@ -30808,7 +30847,7 @@ class Emitter {
         // TypeScript; ClassHeritage is the one extends expression.
         return (definition.heritageClauses ?? []).every(clause =>
             clause.token === ts.SyntaxKind.ImplementsKeyword || clause.types.length === 1) &&
-            !this.classHasDecorators(definition) && definition.members.every((member) =>
+            definition.members.every((member) =>
                 member.kind === ts.SyntaxKind.SemicolonClassElement ||
                 ts.isClassStaticBlockDeclaration(member) ||
                 ts.isConstructorDeclaration(member) && this.isSupportedDynamicConstructor(member) ||
@@ -31041,6 +31080,20 @@ class Emitter {
         const constructor = this.freshTemp("_class_definition_constructor");
         const root = this.freshTemp("_class_definition_root");
         const pieces: string[] = [];
+        // A decorated class's value is the result of its class decorators.
+        const decorated = this.classHasDecorators(expression);
+        const value = decorated ? this.freshTemp("_class_definition_value") : constructor;
+        const classDecorators = ts.canHaveDecorators(expression) ? ts.getDecorators(expression) ?? [] : [];
+        let classDecoratorList = "tsc_value_undefined()";
+        if (classDecorators.length) {
+            const array = this.freshTemp("_class_decorators"), listRoot = this.freshTemp("_class_decorators_root");
+            classDecoratorList = this.freshTemp("_class_decorator_list");
+            pieces.push(`tsc_array_t* ${array} = tsc_array_new(sizeof(tsc_value_t), ${classDecorators.length})`,
+                `tsc_value_t ${classDecoratorList} = tsc_value_array(${array})`,
+                `void* volatile ${listRoot} = tsc_value_gc_root(${classDecoratorList})`, `(void)${listRoot}`);
+            for (const decorator of classDecorators)
+                pieces.push(`tsc_array_push_value(${array}, ${this.coerce(this.emitExpr(decorator.expression), T_VALUE, decorator)})`);
+        }
         const inner = this.createClassNameEnvironment(expression, constructor);
         this.closureEnvScopes.push(inner);
         try {
@@ -31055,12 +31108,17 @@ class Emitter {
                     pieces.push(...this.emitClassElementDefinition(stage.member, constructor,
                         `tsc_value_get_prop(${constructor}, ${this.stringLit("prototype")})`, false));
                 } else {
-                    pieces.push(...this.initializeClassNameEnvironment(inner, constructor));
+                    if (decorated) {
+                        const valueRoot = this.freshTemp("_class_definition_value_root");
+                        pieces.push(`tsc_value_t ${value} = tsc_value_class_apply_decorations(${constructor}, tsc_value_get_prop(${constructor}, ${this.stringLit("prototype")}), ${classDecoratorList})`,
+                            `void* volatile ${valueRoot} = tsc_value_gc_root(${value})`, `(void)${valueRoot}`);
+                    }
+                    pieces.push(...this.initializeClassNameEnvironment(inner, value));
                     pieces.push(`tsc_value_class_initialize_elements(${constructor}, ${constructor}, true)`);
                 }
             }
         } finally { this.closureEnvScopes.pop(); }
-        pieces.push(constructor);
+        pieces.push(value);
         return { c: `({ ${pieces.join("; ")}; })`, ty: T_VALUE };
     }
 
@@ -32989,7 +33047,12 @@ class Emitter {
                 if (captured) buf.line(`${bindingReference(operation.output)} = ${captured.capture};`);
                 evaluated = "tsc_value_undefined()";
             }
-            else if(op.kind==='class-start')evaluated=this.emitClassDefinitionBegin(op.definition).c;
+            else if(op.kind==='class-start'){
+                // Decorators are applied by the ordinary class definition;
+                // a definition that suspends cannot hold them yet.
+                if(this.classHasDecorators(op.definition))unsupported(op.definition,"a decorated class definition that suspends is not supported");
+                evaluated=this.emitClassDefinitionBegin(op.definition).c;
+            }
             else if(op.kind==='class-heritage'){
                 buf.line(`tsc_value_class_set_heritage(${read(op.owner)}, ${read(op.superclass)});`);
                 evaluated=read(op.owner);

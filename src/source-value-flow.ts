@@ -8677,6 +8677,22 @@ class SourceValueFlow {
             } else this.copy(this.objectPrototype(),prototype.prototype!);
             const initializers: {keys:Cell;value:Cell}[]=[];
             const privateInitializers:{name:ClassPrivateName;template:SourcePrivateSlot}[]=[];
+            // A decorator is called with its element's value (a method or
+            // accessor function, or the class) and may replace that value or
+            // a field's initial value: each decorator and each decorated
+            // function escapes, and a decorated element's value is unknown.
+            const decoratorsOf=(element:ts.Node):readonly ts.Decorator[]=>ts.canHaveDecorators(element)?ts.getDecorators(element)??[]:[];
+            const decoratedValue=(element:ts.Node,value:Cell):Cell=>{
+                if(!decoratorsOf(element).length)return value;
+                const decorated=this.newCell();this.copy(value,decorated);this.publish(decorated,this.unknown);return decorated;
+            };
+            for(const element of [node,...node.members]){
+                const decorators=decoratorsOf(element);if(!decorators.length)continue;
+                for(const decorator of decorators)this.escapeCallableArgument(this.cell(decorator.expression),decorator);
+                if(element===node||ts.isMethodDeclaration(element)||ts.isGetAccessorDeclaration(element)||ts.isSetAccessorDeclaration(element))
+                    this.escapeCallableArgument(this.cell(element),element);
+            }
+            if(decoratorsOf(node).length)this.publish(this.cell(node),this.unknown);
             for(const name of classPrivateNames(node)){
                 const first=name.declarations[0]!,isStatic=(ts.canHaveModifiers(first)?ts.getModifiers(first)??[]:[]).some(modifier=>modifier.kind===ts.SyntaxKind.StaticKeyword);
                 const kind:SourcePrivateSlot["kind"]=ts.isPropertyDeclaration(first)?"field":ts.isMethodDeclaration(first)?"method":"accessor";
@@ -8687,6 +8703,7 @@ class SourceValueFlow {
                     }else if(ts.isMethodDeclaration(declaration))this.copy(this.cell(declaration),template.value);
                     else if(ts.isGetAccessorDeclaration(declaration))this.copy(this.cell(declaration),template.get);
                     else if(ts.isSetAccessorDeclaration(declaration))this.copy(this.cell(declaration),template.set);
+                    if(decoratorsOf(declaration).length)for(const part of ["value","get","set"]as const)this.publish(template[part],this.unknown);
                 }
                 if(isStatic){const slot=this.privateSlot(owner.fields,name,kind);for(const part of ["value","get","set"]as const)this.copy(template[part],slot[part]);}
                 else privateInitializers.push({name,template});
@@ -8697,20 +8714,21 @@ class SourceValueFlow {
                 const target = isStatic ? owner.fields : prototype;
                 if (member.name && ts.isPrivateIdentifier(member.name)) continue;
                 if (!isStatic && ts.isPropertyDeclaration(member)) {
-                    const value=member.initializer?this.cell(member.initializer):this.newCell(),keys=this.newCell();
-                    if (!member.initializer)this.publish(value,this.primitive(undefined));
+                    const initial=member.initializer?this.cell(member.initializer):this.newCell(),keys=this.newCell();
+                    if (!member.initializer)this.publish(initial,this.primitive(undefined));
+                    const value=decoratedValue(member,initial);
                     this.projectMemberKeys(member.name,member,key=>this.publish(keys,key===null?this.unknown:this.primitive(key)));
                     initializers.push({keys,value});continue;
                 }
                 if (!member.name) continue;
                 this.projectMemberKeys(member.name,member,key=>{
-                    if(ts.isGetAccessorDeclaration(member)||ts.isSetAccessorDeclaration(member))this.defineAccessor(target,key,ts.isGetAccessorDeclaration(member)?"get":"set",this.cell(member),member);
+                    if(ts.isGetAccessorDeclaration(member)||ts.isSetAccessorDeclaration(member))this.defineAccessor(target,key,ts.isGetAccessorDeclaration(member)?"get":"set",decoratedValue(member,this.cell(member)),member);
                     else {
-                        if(ts.isMethodDeclaration(member))this.defineField(target,key,this.cell(member));
+                        if(ts.isMethodDeclaration(member))this.defineField(target,key,decoratedValue(member,this.cell(member)));
                         if(isStatic&&ts.isPropertyDeclaration(member)){
                             const value=member.initializer?this.cell(member.initializer):this.newCell();
                             if(!member.initializer)this.publish(value,this.primitive(undefined));
-                            this.defineField(target,key,value);
+                            this.defineField(target,key,decoratedValue(member,value));
                         }
                     }
                 },target);

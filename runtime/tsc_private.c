@@ -154,7 +154,7 @@ static tsc_value_t auto_accessor_set(void* env, tsc_value_t receiver, tsc_array_
     return tsc_value_undefined();
 }
 
-void tsc_value_class_add_auto_accessor(tsc_value_t constructor, tsc_value_t home, tsc_str_t* property, tsc_value_t private_name,
+tsc_value_t tsc_value_class_add_auto_accessor(tsc_value_t constructor, tsc_value_t home, tsc_str_t* property, tsc_value_t private_name,
     tsc_str_t* name, tsc_value_t initializer, bool is_static, bool inferred_name) {
     void* volatile constructor_root = tsc_value_gc_root(constructor);
     void* volatile home_root = tsc_value_gc_root(home);
@@ -173,11 +173,12 @@ void tsc_value_class_add_auto_accessor(tsc_value_t constructor, tsc_value_t home
     if (!property) {
         tsc_value_class_add_private_callable(constructor, private_name, getter, is_static, true, false);
         tsc_value_class_add_private_callable(constructor, private_name, setter, is_static, true, true);
-        return;
+        return storage->storage;
     }
     getter = tsc_value_function_with_property_name(getter, property, tsc_str_from_cstr("get"));
     setter = tsc_value_function_with_property_name(setter, property, tsc_str_from_cstr("set"));
     if (!tsc_value_object_define_getter(home, property, getter) || !tsc_value_object_define_setter(home, property, setter) ||
         !tsc_value_define_property_desc(home, property, tsc_value_undefined(), false, false, false, false, true, true, true))
         tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("class accessor definition failed"));
+    return storage->storage;
 }

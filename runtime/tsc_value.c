@@ -727,6 +727,11 @@ typedef struct {
     void* setter_root;
     bool is_static, is_block, inferred_name;
     int private_kind;
+    /* A decorated field's (or auto-accessor storage's) initializer chain
+     * and extra initializers (array values, or undefined). */
+    tsc_value_t decorator_initializers, decorator_extras;
+    void* decorator_initializers_root;
+    void* decorator_extras_root;
 } tsc_class_element_t;
 
 static tsc_array_t* class_element_list(tsc_value_t constructor) {
@@ -745,7 +750,8 @@ static void class_append_field(tsc_value_t constructor, tsc_str_t* key, tsc_valu
     tsc_class_element_t element = { .key = key, .key_root = symbol ? (void*)symbol : (void*)key,
         .initializer = initializer, .initializer_root = tsc_value_gc_root(initializer),
         .getter = tsc_value_undefined(), .setter = tsc_value_undefined(),
-        .is_static = is_static, .is_block = is_block, .inferred_name = inferred_name, .private_kind = private_kind };
+        .is_static = is_static, .is_block = is_block, .inferred_name = inferred_name, .private_kind = private_kind,
+        .decorator_initializers = tsc_value_undefined(), .decorator_extras = tsc_value_undefined() };
     tsc_array_push_raw(class_element_list(constructor), &element);
 }
 void tsc_value_class_add_element(tsc_value_t constructor, tsc_str_t* key, tsc_value_t initializer,
@@ -782,8 +788,358 @@ void tsc_value_class_add_private_callable(tsc_value_t constructor, tsc_value_t n
         .getter_root = is_accessor && !is_setter ? tsc_value_gc_root(value) : NULL,
         .setter = is_accessor && is_setter ? value : tsc_value_undefined(),
         .setter_root = is_accessor && is_setter ? tsc_value_gc_root(value) : NULL,
-        .is_static = is_static, .private_kind = is_accessor ? TSC_PRIVATE_ACCESSOR : TSC_PRIVATE_METHOD };
+        .is_static = is_static, .private_kind = is_accessor ? TSC_PRIVATE_ACCESSOR : TSC_PRIVATE_METHOD,
+        .decorator_initializers = tsc_value_undefined(), .decorator_extras = tsc_value_undefined() };
     tsc_array_push_raw(elements, &element);
+}
+
+/* ---- Decorators (TypeScript's standard decorators) ----------------------
+ * Each decorated element is recorded while the class is defined, with its
+ * evaluated decorators. tsc_value_class_apply_decorations then decorates
+ * them in TypeScript's order (static methods and accessors, instance ones,
+ * static fields, instance fields, then the class), calling each element's
+ * decorators from last to first with the current value and a context
+ * object, and writes the results back: a replaced method or accessor, a
+ * field's initializer chain, extra initializers. Field initializer chains
+ * and extra initializers run in tsc_value_class_initialize_elements. */
+typedef struct {
+    int kind;
+    bool is_static;
+    tsc_str_t* property;
+    void* property_root;
+    tsc_value_t private_name, decorators, storage;
+    void* private_root;
+    void* decorators_root;
+    void* storage_root;
+} class_decoration_t;
+
+typedef struct {
+    tsc_array_t* elements;
+    tsc_value_t metadata, replacement, instance_extras, static_extras, class_extras;
+    void* metadata_root;
+    void* replacement_root;
+    void* instance_extras_root;
+    void* static_extras_root;
+    void* class_extras_root;
+} tsc_class_decorations_t;
+
+static tsc_value_t decoration_accept(tsc_value_t value);
+
+static tsc_class_decorations_t* class_decorations(tsc_value_t constructor, bool create) {
+    tsc_function_identity_t* identity = value_ptr(constructor);
+    if (!identity->class_decorations && create) {
+        tsc_class_decorations_t* record = TSC_GC_MALLOC(sizeof(*record));
+        record->elements = tsc_array_new(sizeof(class_decoration_t), 0);
+        record->metadata = record->replacement = tsc_value_undefined();
+        record->instance_extras = tsc_value_array(tsc_array_new(sizeof(tsc_value_t), 0));
+        record->instance_extras_root = tsc_value_gc_root(record->instance_extras);
+        record->static_extras = tsc_value_array(tsc_array_new(sizeof(tsc_value_t), 0));
+        record->static_extras_root = tsc_value_gc_root(record->static_extras);
+        record->class_extras = tsc_value_array(tsc_array_new(sizeof(tsc_value_t), 0));
+        record->class_extras_root = tsc_value_gc_root(record->class_extras);
+        identity->class_decorations = record;
+    }
+    return identity->class_decorations;
+}
+
+void tsc_value_class_add_decoration(tsc_value_t constructor, tsc_decorate_kind_t kind, bool is_static, tsc_str_t* property,
+    tsc_value_t private_name, tsc_value_t decorators, tsc_value_t storage) {
+    if (!value_is_box(constructor) || value_tag(constructor) != TSC_VALUE_TAG_FUNCTION)
+        tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("decorated element owner is not a constructor"));
+    tsc_symbol_t* symbol = property ? tsc_property_key_symbol(property) : NULL;
+    class_decoration_t decoration = { .kind = kind, .is_static = is_static, .property = property,
+        .property_root = symbol ? (void*)symbol : (void*)property,
+        .private_name = private_name, .decorators = decorators, .storage = storage,
+        .private_root = tsc_value_gc_root(private_name), .decorators_root = tsc_value_gc_root(decorators),
+        .storage_root = tsc_value_gc_root(storage) };
+    tsc_array_push_raw(class_decorations(constructor, true)->elements, &decoration);
+}
+
+static tsc_class_element_t* class_element_by_key(tsc_value_t constructor, tsc_str_t* key, bool is_static, bool field) {
+    tsc_array_t* elements = class_element_list(constructor);
+    tsc_symbol_t* symbol = tsc_property_key_symbol(key);
+    for (size_t index = 0; index < elements->len; index++) {
+        tsc_class_element_t* element = &TSC_ARR(tsc_class_element_t, elements, index);
+        if (element->is_block || element->is_static != is_static) continue;
+        if (field != (element->private_kind <= TSC_PRIVATE_FIELD)) continue;
+        if (symbol ? tsc_property_key_symbol(element->key) == symbol : !tsc_property_key_symbol(element->key) && tsc_str_eq(element->key, key))
+            return element;
+    }
+    return NULL;
+}
+
+/* access.has / access.get / access.set of one element. */
+typedef struct { tsc_str_t* property; void* property_root; tsc_value_t private_name; void* private_root; } decoration_access_t;
+static tsc_value_t decoration_access_target(tsc_array_t* arguments) {
+    tsc_value_t target = arguments && arguments->len ? TSC_ARR(tsc_value_t, arguments, 0) : tsc_value_undefined();
+    return target;
+}
+static tsc_value_t decoration_access_has(void* env, tsc_value_t receiver, tsc_array_t* arguments) {
+    (void)receiver;
+    decoration_access_t* access = env;
+    tsc_value_t target = decoration_access_target(arguments);
+    if (!tsc_value_is_object(target)) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("Cannot use 'in' operator to search for a key in a non-object"));
+    return tsc_value_bool(access->property ? tsc_value_has_prop(target, access->property) : tsc_value_private_has(target, access->private_name));
+}
+static tsc_value_t decoration_access_get(void* env, tsc_value_t receiver, tsc_array_t* arguments) {
+    (void)receiver;
+    decoration_access_t* access = env;
+    tsc_value_t target = decoration_access_target(arguments);
+    return access->property ? tsc_value_get_prop(target, access->property) : tsc_value_private_get(target, access->private_name);
+}
+static tsc_value_t decoration_access_set(void* env, tsc_value_t receiver, tsc_array_t* arguments) {
+    (void)receiver;
+    decoration_access_t* access = env;
+    tsc_value_t target = decoration_access_target(arguments);
+    tsc_value_t value = arguments && arguments->len > 1 ? TSC_ARR(tsc_value_t, arguments, 1) : tsc_value_undefined();
+    if (access->property) {
+        if (!tsc_value_set_prop(target, access->property, value))
+            tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("Cannot assign to read only property"));
+    } else (void)tsc_value_private_set(target, access->private_name, value);
+    return tsc_value_undefined();
+}
+
+/* context.addInitializer: appends a function to its list until the
+ * decoration that created the context completes. */
+typedef struct { tsc_value_t list; void* list_root; bool* done; } decoration_add_initializer_t;
+static tsc_value_t decoration_add_initializer(void* env, tsc_value_t receiver, tsc_array_t* arguments) {
+    (void)receiver;
+    decoration_add_initializer_t* record = env;
+    if (*record->done) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("Cannot add initializers after decoration has completed"));
+    tsc_value_t initializer = arguments && arguments->len ? TSC_ARR(tsc_value_t, arguments, 0) : tsc_value_undefined();
+    if (!tsc_value_is_callable(initializer)) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("Function expected"));
+    tsc_array_push_value(value_ptr(record->list), initializer);
+    return tsc_value_undefined();
+}
+
+static void decoration_set(tsc_value_t object, const char* key, tsc_value_t value) {
+    if (!tsc_value_set_prop(object, tsc_str_from_cstr(key), value))
+        tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("decorator context definition failed"));
+}
+
+/* The context object passed to a decorator, its properties in TypeScript's
+ * order: kind, name, static, private, access (members only), metadata,
+ * addInitializer. */
+static tsc_value_t decoration_context(const char* kind, tsc_value_t name, bool member, bool is_static, bool is_private,
+    tsc_value_t access, tsc_value_t metadata, tsc_value_t extras, bool* done) {
+    tsc_value_t context = tsc_value_object(tsc_object_new());
+    void* volatile context_root = tsc_value_gc_root(context);
+    (void)context_root;
+    decoration_set(context, "kind", tsc_value_string(tsc_str_from_cstr(kind)));
+    decoration_set(context, "name", name);
+    if (member) {
+        decoration_set(context, "static", tsc_value_bool(is_static));
+        decoration_set(context, "private", tsc_value_bool(is_private));
+        decoration_set(context, "access", access);
+    }
+    decoration_set(context, "metadata", metadata);
+    decoration_add_initializer_t* record = TSC_GC_MALLOC(sizeof(*record));
+    record->list = extras;
+    record->list_root = tsc_value_gc_root(extras);
+    record->done = done;
+    decoration_set(context, "addInitializer",
+        tsc_value_function_generic_named(decoration_add_initializer, record, 1.0, tsc_str_from_cstr("addInitializer")));
+    return context;
+}
+
+static tsc_value_t decoration_call(tsc_value_t decorator, tsc_value_t value, tsc_value_t context) {
+    tsc_array_t* arguments = tsc_array_new(sizeof(tsc_value_t), 2);
+    tsc_array_push_value(arguments, value);
+    tsc_array_push_value(arguments, context);
+    return tsc_value_apply_function(decorator, tsc_value_undefined(), tsc_value_array(arguments));
+}
+
+static const char* const decoration_kind_names[] = { "method", "getter", "setter", "field", "accessor" };
+
+/* Decorates one element (TypeScript's __esDecorate). */
+static void decorate_element(tsc_value_t constructor, tsc_value_t prototype, tsc_class_decorations_t* record,
+    class_decoration_t* decoration) {
+    const int kind = decoration->kind;
+    tsc_value_t home = decoration->is_static ? constructor : prototype;
+    const bool is_private = !decoration->property;
+    tsc_str_t* private_key = is_private ? tsc_value_to_internal_property_key(decoration->private_name) : NULL;
+    tsc_class_element_t* private_element = is_private && kind != TSC_DECORATE_FIELD
+        ? class_element_by_key(constructor, private_key, decoration->is_static, false) : NULL;
+    if (is_private && kind != TSC_DECORATE_FIELD && !private_element)
+        tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("decorated private element is not defined"));
+    /* The current value: a method, getter or setter, an accessor's pair. */
+    tsc_value_t value = tsc_value_undefined(), getter = tsc_value_undefined(), setter = tsc_value_undefined();
+    if (is_private && private_element) {
+        value = private_element->initializer; getter = private_element->getter; setter = private_element->setter;
+    } else if (!is_private && kind != TSC_DECORATE_FIELD) {
+        tsc_value_t descriptor = tsc_value_get_own_property_descriptor(home, decoration->property);
+        if (tsc_value_is_object(descriptor)) {
+            value = tsc_value_get_prop(descriptor, tsc_str_from_cstr("value"));
+            getter = tsc_value_get_prop(descriptor, tsc_str_from_cstr("get"));
+            setter = tsc_value_get_prop(descriptor, tsc_str_from_cstr("set"));
+        }
+    }
+    void* volatile value_root = tsc_value_gc_root(value);
+    void* volatile getter_root = tsc_value_gc_root(getter);
+    void* volatile setter_root = tsc_value_gc_root(setter);
+    (void)value_root; (void)getter_root; (void)setter_root;
+    tsc_value_t name = is_private ? tsc_value_string(tsc_symbol_description(tsc_property_key_symbol(private_key)))
+        : tsc_property_key_symbol(decoration->property) ? tsc_value_symbol(tsc_property_key_symbol(decoration->property))
+        : tsc_value_string(decoration->property);
+    void* volatile name_root = tsc_value_gc_root(name);
+    (void)name_root;
+    decoration_access_t* access_record = TSC_GC_MALLOC(sizeof(*access_record));
+    access_record->property = decoration->property;
+    access_record->property_root = decoration->property_root;
+    access_record->private_name = decoration->private_name;
+    access_record->private_root = tsc_value_gc_root(decoration->private_name);
+    const bool fieldlike = kind == TSC_DECORATE_FIELD || kind == TSC_DECORATE_ACCESSOR;
+    tsc_value_t initializers = tsc_value_array(tsc_array_new(sizeof(tsc_value_t), 0));
+    void* volatile initializers_root = tsc_value_gc_root(initializers);
+    tsc_value_t extras = fieldlike ? tsc_value_array(tsc_array_new(sizeof(tsc_value_t), 0))
+        : decoration->is_static ? record->static_extras : record->instance_extras;
+    void* volatile extras_root = tsc_value_gc_root(extras);
+    (void)initializers_root; (void)extras_root;
+    bool* done = TSC_GC_MALLOC(sizeof(bool));
+    *done = false;
+    tsc_array_t* decorators = value_ptr(decoration->decorators);
+    for (size_t position = decorators->len; position-- > 0;) {
+        tsc_value_t access = tsc_value_object(tsc_object_new());
+        void* volatile access_root = tsc_value_gc_root(access);
+        (void)access_root;
+        decoration_set(access, "has", tsc_value_function_generic_named(decoration_access_has, access_record, 1.0, tsc_str_from_cstr("has")));
+        if (kind != TSC_DECORATE_SETTER)
+            decoration_set(access, "get", tsc_value_function_generic_named(decoration_access_get, access_record, 1.0, tsc_str_from_cstr("get")));
+        if (kind == TSC_DECORATE_SETTER || fieldlike)
+            decoration_set(access, "set", tsc_value_function_generic_named(decoration_access_set, access_record, 2.0, tsc_str_from_cstr("set")));
+        tsc_value_t context = decoration_context(decoration_kind_names[kind], name, true, decoration->is_static, is_private,
+            access, record->metadata, extras, done);
+        void* volatile context_root = tsc_value_gc_root(context);
+        (void)context_root;
+        tsc_value_t argument = value;
+        if (kind == TSC_DECORATE_GETTER) argument = getter;
+        else if (kind == TSC_DECORATE_SETTER) argument = setter;
+        else if (kind == TSC_DECORATE_FIELD) argument = tsc_value_undefined();
+        else if (kind == TSC_DECORATE_ACCESSOR) {
+            argument = tsc_value_object(tsc_object_new());
+            decoration_set(argument, "get", getter);
+            decoration_set(argument, "set", setter);
+        }
+        void* volatile argument_root = tsc_value_gc_root(argument);
+        (void)argument_root;
+        tsc_value_t result = decoration_call(TSC_ARR(tsc_value_t, decorators, position), argument, context);
+        void* volatile result_root = tsc_value_gc_root(result);
+        (void)result_root;
+        if (kind == TSC_DECORATE_ACCESSOR) {
+            if (tsc_value_is_undefined(result)) continue;
+            if (!tsc_value_is_object(result)) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("Object expected"));
+            tsc_value_t next_get = decoration_accept(tsc_value_get_prop(result, tsc_str_from_cstr("get")));
+            tsc_value_t next_set = decoration_accept(tsc_value_get_prop(result, tsc_str_from_cstr("set")));
+            tsc_value_t init = decoration_accept(tsc_value_get_prop(result, tsc_str_from_cstr("init")));
+            if (!tsc_value_is_undefined(next_get)) { getter = next_get; getter_root = tsc_value_gc_root(getter); }
+            if (!tsc_value_is_undefined(next_set)) { setter = next_set; setter_root = tsc_value_gc_root(setter); }
+            if (!tsc_value_is_undefined(init)) tsc_array_unshift_raw(value_ptr(initializers), &init);
+            continue;
+        }
+        result = decoration_accept(result);
+        if (tsc_value_is_undefined(result)) continue;
+        if (kind == TSC_DECORATE_FIELD) tsc_array_unshift_raw(value_ptr(initializers), &result);
+        else if (kind == TSC_DECORATE_GETTER) { getter = result; getter_root = tsc_value_gc_root(getter); }
+        else if (kind == TSC_DECORATE_SETTER) { setter = result; setter_root = tsc_value_gc_root(setter); }
+        else { value = result; value_root = tsc_value_gc_root(value); }
+    }
+    /* Write the decorated element back. */
+    if (kind == TSC_DECORATE_FIELD || kind == TSC_DECORATE_ACCESSOR) {
+        tsc_str_t* storage_key = kind == TSC_DECORATE_ACCESSOR ? tsc_value_to_internal_property_key(decoration->storage)
+            : is_private ? private_key : decoration->property;
+        tsc_class_element_t* storage = class_element_by_key(constructor, storage_key, decoration->is_static, true);
+        if (!storage) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("decorated field is not defined"));
+        storage->decorator_initializers = initializers;
+        storage->decorator_initializers_root = tsc_value_gc_root(initializers);
+        storage->decorator_extras = extras;
+        storage->decorator_extras_root = tsc_value_gc_root(extras);
+    }
+    if (kind != TSC_DECORATE_FIELD) {
+        if (is_private) {
+            if (kind == TSC_DECORATE_METHOD) { private_element->initializer = value; private_element->initializer_root = tsc_value_gc_root(value); }
+            if (kind == TSC_DECORATE_GETTER || kind == TSC_DECORATE_ACCESSOR) { private_element->getter = getter; private_element->getter_root = tsc_value_gc_root(getter); }
+            if (kind == TSC_DECORATE_SETTER || kind == TSC_DECORATE_ACCESSOR) { private_element->setter = setter; private_element->setter_root = tsc_value_gc_root(setter); }
+        } else {
+            tsc_value_t descriptor = tsc_value_object(tsc_object_new());
+            void* volatile descriptor_root = tsc_value_gc_root(descriptor);
+            (void)descriptor_root;
+            if (kind == TSC_DECORATE_METHOD) decoration_set(descriptor, "value", value);
+            if (kind == TSC_DECORATE_GETTER || kind == TSC_DECORATE_ACCESSOR) decoration_set(descriptor, "get", getter);
+            if (kind == TSC_DECORATE_SETTER || kind == TSC_DECORATE_ACCESSOR) decoration_set(descriptor, "set", setter);
+            if (!tsc_value_define_property_descriptor(home, decoration->property, descriptor))
+                tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("decorated element definition failed"));
+        }
+    }
+    *done = true;
+}
+
+/* The metadata object of a decorated class: an object whose prototype is
+ * the nearest decorated superclass's metadata, or null. */
+static tsc_value_t decoration_metadata(tsc_value_t constructor) {
+    tsc_value_t parent = tsc_value_get_prototype_of(constructor);
+    while (value_is_box(parent) && value_tag(parent) == TSC_VALUE_TAG_FUNCTION) {
+        tsc_class_decorations_t* inherited = ((tsc_function_identity_t*)value_ptr(parent))->class_decorations;
+        if (inherited && tsc_value_is_object(inherited->metadata)) return tsc_value_object_create(inherited->metadata);
+        parent = tsc_value_get_prototype_of(parent);
+    }
+    return tsc_value_object_create(tsc_value_null());
+}
+
+tsc_value_t tsc_value_class_apply_decorations(tsc_value_t constructor, tsc_value_t prototype, tsc_value_t class_decorators) {
+    void* volatile constructor_root = tsc_value_gc_root(constructor);
+    void* volatile prototype_root = tsc_value_gc_root(prototype);
+    void* volatile decorators_root = tsc_value_gc_root(class_decorators);
+    (void)constructor_root; (void)prototype_root; (void)decorators_root;
+    tsc_class_decorations_t* record = class_decorations(constructor, true);
+    record->metadata = decoration_metadata(constructor);
+    record->metadata_root = tsc_value_gc_root(record->metadata);
+    /* Static methods and accessors, instance ones, static fields, instance fields. */
+    for (int pass = 0; pass < 4; pass++) {
+        for (size_t index = 0; index < record->elements->len; index++) {
+            class_decoration_t* decoration = &TSC_ARR(class_decoration_t, record->elements, index);
+            const bool field = decoration->kind == TSC_DECORATE_FIELD;
+            if (field != (pass >= 2) || decoration->is_static != (pass % 2 == 0)) continue;
+            decorate_element(constructor, prototype, record, decoration);
+        }
+    }
+    tsc_value_t value = constructor;
+    void* volatile value_root = tsc_value_gc_root(value);
+    (void)value_root;
+    if (tsc_value_is_array(class_decorators)) {
+        tsc_array_t* decorators = value_ptr(class_decorators);
+        bool* done = TSC_GC_MALLOC(sizeof(bool));
+        *done = false;
+        tsc_value_t name = tsc_value_get_prop(constructor, tsc_str_from_cstr("name"));
+        void* volatile name_root = tsc_value_gc_root(name);
+        (void)name_root;
+        for (size_t position = decorators->len; position-- > 0;) {
+            tsc_value_t context = decoration_context("class", name, false, false, false, tsc_value_undefined(),
+                record->metadata, record->class_extras, done);
+            void* volatile context_root = tsc_value_gc_root(context);
+            (void)context_root;
+            tsc_value_t result = decoration_accept(decoration_call(TSC_ARR(tsc_value_t, decorators, position), value, context));
+            if (!tsc_value_is_undefined(result)) { value = result; value_root = tsc_value_gc_root(value); }
+        }
+        *done = true;
+    }
+    record->replacement = value;
+    record->replacement_root = tsc_value_gc_root(value);
+    return value;
+}
+
+static void decoration_run_initializers(tsc_value_t list, tsc_value_t receiver) {
+    if (!tsc_value_is_array(list)) return;
+    tsc_array_t* initializers = value_ptr(list);
+    for (size_t index = 0; index < initializers->len; index++)
+        (void)tsc_value_apply_function(TSC_ARR(tsc_value_t, initializers, index), receiver,
+            tsc_value_array(tsc_array_new(sizeof(tsc_value_t), 0)));
+}
+
+/* A decorator result must be undefined or a function. */
+static tsc_value_t decoration_accept(tsc_value_t value) {
+    if (!tsc_value_is_undefined(value) && !tsc_value_is_callable(value))
+        tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("Function expected"));
+    return value;
 }
 void tsc_value_class_initialize_elements(tsc_value_t constructor, tsc_value_t receiver, bool is_static) {
     if (!value_is_box(constructor) || value_tag(constructor) != TSC_VALUE_TAG_FUNCTION)
@@ -799,6 +1155,11 @@ void tsc_value_class_initialize_elements(tsc_value_t constructor, tsc_value_t re
         tsc_value_private_add(receiver, tsc_value_symbol(tsc_property_key_symbol(element.key)),
             element.private_kind, element.initializer, element.getter, element.setter);
     }
+    /* Extra initializers of decorated methods and accessors run before the
+     * first field (a static one with the decorated class as receiver). */
+    tsc_class_decorations_t* decorations = ((tsc_function_identity_t*)value_ptr(constructor))->class_decorations;
+    if (decorations) decoration_run_initializers(is_static ? decorations->static_extras : decorations->instance_extras,
+        is_static ? decorations->replacement : receiver);
     for (size_t index = 0; index < elements->len; index++) {
         tsc_class_element_t element = TSC_ARR(tsc_class_element_t, elements, index);
         if (element.is_static != is_static || element.private_kind > TSC_PRIVATE_FIELD) continue;
@@ -819,13 +1180,26 @@ void tsc_value_class_initialize_elements(tsc_value_t constructor, tsc_value_t re
                 ? tsc_symbol_description(tsc_property_key_symbol(element.key)) : element.key;
             value = tsc_value_function_with_property_name(value, name, NULL);
         }
+        /* A decorated field's initializers transform its initial value. */
+        if (tsc_value_is_array(element.decorator_initializers)) {
+            tsc_array_t* initializers = value_ptr(element.decorator_initializers);
+            for (size_t position = 0; position < initializers->len; position++) {
+                tsc_array_t* arguments = tsc_array_new(sizeof(tsc_value_t), 1);
+                tsc_array_push_value(arguments, value);
+                value = tsc_value_apply_function(TSC_ARR(tsc_value_t, initializers, position), receiver, tsc_value_array(arguments));
+                value_root = tsc_value_gc_root(value);
+            }
+        }
         if (element.private_kind == TSC_PRIVATE_FIELD)
             tsc_value_private_add(receiver, tsc_value_symbol(tsc_property_key_symbol(element.key)),
                 TSC_PRIVATE_FIELD, value, tsc_value_undefined(), tsc_value_undefined());
         else if (!tsc_value_define_property_desc(receiver, element.key, value,
                 true, true, true, true, true, true, true))
             tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("class field definition failed"));
+        decoration_run_initializers(element.decorator_extras, receiver);
     }
+    /* A decorated class's extra initializers run once its static elements are. */
+    if (decorations && is_static) decoration_run_initializers(decorations->class_extras, decorations->replacement);
 }
 
 tsc_value_t tsc_value_function_closure_named(tsc_generic_function_t fn, void* env, double length, tsc_str_t* name) {
