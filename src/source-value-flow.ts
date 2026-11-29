@@ -4069,22 +4069,14 @@ class SourceValueFlow {
      * unknown value, a primitive) is kept. Keeping a base whose member is
      * merely unknown would justify itself: the native's receiver write makes
      * the base's shape opaque, and an opaque shape makes its member unknown. */
-    private readonly nativeMemberReceivers=new WeakMap<ts.Node,Map<Cell,Map<string,Cell>>>();
+    private readonly nativeMemberReceivers=new WeakMap<ts.Node,Map<string,{result:Cell;receivers:Set<Cell>;kept:Set<Atom>}>>();
     /** The values of `receiver` whose prototype chain can supply `key`
      * (a field or accessor for it, unknown-key properties or accessors, an
      * opaque shape, or a builtin's unrepresented member); an unknown or
      * native value is kept. */
-    private readonly memberReceivers=new WeakMap<ts.Node,Map<Cell,Map<string,Cell>>>();
+    private readonly memberReceivers=new WeakMap<ts.Node,Map<string,{result:Cell;receivers:Set<Cell>;kept:Set<Atom>}>>();
     private memberReceiver(receiver:Cell,key:string,node:ts.Node):Cell {
-        let cells=this.memberReceivers.get(node);if(!cells){cells=new Map();this.memberReceivers.set(node,cells);}
-        let keys=cells.get(receiver);if(!keys){keys=new Map();cells.set(receiver,keys);}
-        const prior=keys.get(key);if(prior)return prior;
-        const result=this.newCell(),kept=new Set<Atom>();keys.set(key,result);
-        let rule!:Rule;rule=this.rule([receiver],()=>{for(const atom of receiver.values){
-            if(kept.has(atom))continue;
-            if(this.memberMayExist(atom,key,node,rule)){kept.add(atom);this.publish(result,atom);}
-        }});
-        return result;
+        return this.filteredReceiver(this.memberReceivers,receiver,key,node,(atom,rule)=>this.memberMayExist(atom,key,node,rule));
     }
     private memberMayExist(atom:Atom,key:string,context:ts.Node,rule:Rule):boolean {
         if(atom.tag==="abrupt"||atom.tag==="pending-source")return false;
@@ -4111,15 +4103,24 @@ class SourceValueFlow {
         return false;
     }
     private nativeMemberReceiver(receiver:Cell,key:string,node:ts.Node):Cell {
-        let cells=this.nativeMemberReceivers.get(node);if(!cells){cells=new Map();this.nativeMemberReceivers.set(node,cells);}
-        let keys=cells.get(receiver);if(!keys){keys=new Map();cells.set(receiver,keys);}
-        const prior=keys.get(key);if(prior)return prior;
-        const result=this.newCell(),kept=new Set<Atom>();keys.set(key,result);
-        let rule!:Rule;rule=this.rule([receiver],()=>{for(const atom of receiver.values){
-            if(kept.has(atom))continue;
-            if(!this.ordinaryOwner(atom)||this.isNativeValue(atom)||this.memberMayBeNative(atom,key,rule)){kept.add(atom);this.publish(result,atom);}
-        }});
-        return result;
+        return this.filteredReceiver(this.nativeMemberReceivers,receiver,key,node,(atom,rule)=>!this.ordinaryOwner(atom)||this.isNativeValue(atom)||this.memberMayBeNative(atom,key,rule));
+    }
+    /** One filtered receiver per call site and key, fed by every receiver
+     * cell reaching the site. A cell per receiver would feed back: the
+     * native's receiver mutation runs setters with the filtered cell as
+     * their receiver, whose fresh `this` binding reaches the site as yet
+     * another receiver cell, without end. */
+    private filteredReceiver(sites:WeakMap<ts.Node,Map<string,{result:Cell;receivers:Set<Cell>;kept:Set<Atom>}>>,receiver:Cell,key:string,node:ts.Node,keep:(atom:Atom,rule:Rule)=>boolean):Cell {
+        let keys=sites.get(node);if(!keys){keys=new Map();sites.set(node,keys);}
+        let entry=keys.get(key);if(!entry){entry={result:this.newCell(),receivers:new Set(),kept:new Set()};keys.set(key,entry);}
+        if(!entry.receivers.has(receiver)){
+            entry.receivers.add(receiver);const {result,kept}=entry;
+            let rule!:Rule;rule=this.rule([receiver],()=>{for(const atom of receiver.values){
+                if(kept.has(atom))continue;
+                if(keep(atom,rule)){kept.add(atom);this.publish(result,atom);}
+            }});
+        }
+        return entry.result;
     }
     /** Whether `atom[key]` can be a native value, decided on the object graph
      * without performing the read: a read would run the getters it meets
