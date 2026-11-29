@@ -39,7 +39,8 @@ function retained():string {
 }
 test('imported timer source closure matches complete Node through native module execution in both memory modes',async()=>{
  const directory=await mkdtemp(join(tmpdir(),'tsc2c-callback-module-native-'));
- try{for(const [index,source]of [...bindings.map(binding=>subject(binding)),isolated,retained()].entries()){
+ // An ES module has no `require` binding: only the import forms run natively.
+ try{for(const [index,source]of [...bindings.filter(binding=>!binding.includes('require(')).map(binding=>subject(binding)),isolated,retained()].entries()){
   const expected=await reference(directory,source.replace('COLLECT',''));expect(expected.endsWith('module-timer-complete\n')).toBe(true);
   for(const noGc of [false,true]){const entry=join(directory,'subject-'+index+'.mjs'),output=join(directory,'program-'+index+'-'+noGc),diagnostics:string[]=[];await writeFile(entry,source.replace('COLLECT',noGc?'':'$262.gc();'));
    const built=await compile({entry,output,noGc,moduleRoots:[entry],initializationEntries:[entry],buildDir:output+'-build',test262Observation:{kind:'test262-native-observation',scenarioId:'property/callback-module#module',setupEntries:[],testEntry:entry,async:false},diagnosticWriter:message=>diagnostics.push(message)});expect({code:built.exitCode,diagnostics}).toEqual({code:0,diagnostics:[]});

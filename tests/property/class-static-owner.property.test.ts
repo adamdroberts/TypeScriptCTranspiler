@@ -159,16 +159,20 @@ test("native static elements and every later Reference share the retained constr
 },600_000);
 
 
-test("unrepresented static keys fail at the canonical class member boundary",async()=>{
+test("computed and private static members are owned by the class like Node's",async()=>{
     const temporary=await fs.mkdtemp(path.join(os.tmpdir(),"tsc2c-static-key-boundary-"));
     try{
-        for(const member of ["static [key()]() {}", "static #private() {}"]){
-            const entry=path.join(temporary,"main.mjs");
-            await fs.writeFile(entry,`const key=()=>"dynamic"; class Owner { ${member} } console.log(Owner);`);
-            const diagnostics:string[]=[];
-            const result=await compile({entry,output:path.join(temporary,"program"),emitCOnly:true,diagnosticWriter:message=>diagnostics.push(message)});
-            expect(result.exitCode).not.toBe(0);
-            expect(diagnostics.join("")).toContain("class member key is outside the canonical definition plan");
-        }
+        const source=`const key=()=>"dynamic";
+class Owner { static [key()]() { return "computed"; } static #private() { return "private"; } static call() { return Owner.#private(); } static [key() + "Field"] = 3; }
+console.log(typeof Owner.dynamic, Owner.dynamic(), Owner.call(), Owner.dynamicField, Object.getOwnPropertyNames(Owner).join(","));`;
+        const entry=path.join(temporary,"main.mjs");await fs.writeFile(entry,source);
+        const reference=nodeReferenceSync(["node",entry],{stdout:"pipe",stderr:"pipe",timeout:30_000});
+        expect({code:reference.exitCode,stderr:reference.stderr.toString()}).toEqual({code:0,stderr:""});
+        const output=path.join(temporary,"program"),diagnostics:string[]=[];
+        const result=await compile({entry,output,buildDir:path.join(temporary,"build"),diagnosticWriter:message=>diagnostics.push(message)});
+        expect({exitCode:result.exitCode,diagnostics:diagnostics.join("")}).toEqual({exitCode:0,diagnostics:""});
+        const native=Bun.spawnSync([output],{stdout:"pipe",stderr:"pipe"});
+        expect({exitCode:native.exitCode,stderr:native.stderr.toString()}).toEqual({exitCode:0,stderr:""});
+        expect(native.stdout.toString()).toBe(reference.stdout.toString());
     }finally{await fs.rm(temporary,{recursive:true,force:true});}
-});
+},600_000);
