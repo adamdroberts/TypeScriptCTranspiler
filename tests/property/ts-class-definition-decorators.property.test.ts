@@ -20,7 +20,8 @@ import {nodeReferenceSync} from './node-reference';
  * decoration completes it throws a TypeError, as does a non-function
  * result. Private elements are decorated through their access object.
  * Partitions: each element kind, static and private elements, field
- * initializer chains, auto-accessors, class replacement, errors. The
+ * initializer chains, auto-accessors, class replacement, a class whose only
+ * element is a method (its extra initializers still run), errors. The
  * compiled program must print what Node prints for the TypeScript
  * transpilation (the log records evaluation, application and initializer
  * order); the stress is 64 decorators on one method. */
@@ -94,6 +95,10 @@ let saved: ((f: () => void) => void) | undefined;
 class Late extends Base { @((_: any, c: ClassMethodDecoratorContext) => { saved = c.addInitializer; }) m() {} }
 try { saved!(() => {}); } catch (e) { late = (e as Error).constructor.name; }
 console.log("errors:" + failure + late);
+function initClass(_: any, context: ClassDecoratorContext) { context.addInitializer(() => { log.push("fieldless-class:" + String(context.name)); }); }
+function initMethod(_: any, context: ClassMethodDecoratorContext) { context.addInitializer(() => { log.push("fieldless-method:" + String(context.name)); }); }
+@initClass class Fieldless extends Base { @initMethod method() {} }
+new Fieldless();
 const many: any[] = Array.from({ length: 64 }, (_, i) => (value: any) => function (this: any) { return value.call(this) + i; });
 class Stress extends Base { @(many[0]) @(many[1]) @(many[2]) @(many[3]) @(many[4]) @(many[5]) @(many[6]) @(many[7]) @(many[8]) @(many[9]) @(many[10]) @(many[11]) @(many[12]) @(many[13]) @(many[14]) @(many[15]) @(many[16]) @(many[17]) @(many[18]) @(many[19]) @(many[20]) @(many[21]) @(many[22]) @(many[23]) @(many[24]) @(many[25]) @(many[26]) @(many[27]) @(many[28]) @(many[29]) @(many[30]) @(many[31]) @(many[32]) @(many[33]) @(many[34]) @(many[35]) @(many[36]) @(many[37]) @(many[38]) @(many[39]) @(many[40]) @(many[41]) @(many[42]) @(many[43]) @(many[44]) @(many[45]) @(many[46]) @(many[47]) @(many[48]) @(many[49]) @(many[50]) @(many[51]) @(many[52]) @(many[53]) @(many[54]) @(many[55]) @(many[56]) @(many[57]) @(many[58]) @(many[59]) @(many[60]) @(many[61]) @(many[62]) @(many[63]) sum() { return 0; } }
 console.log("stress:" + new Stress().sum());

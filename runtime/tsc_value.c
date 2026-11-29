@@ -1148,8 +1148,10 @@ void tsc_value_class_initialize_elements(tsc_value_t constructor, tsc_value_t re
     void* volatile receiver_root = tsc_value_gc_root(receiver);
     (void)constructor_root; (void)receiver_root;
     tsc_array_t* elements = ((tsc_function_identity_t*)value_ptr(constructor))->class_elements;
-    if (!elements) return;
-    for (size_t index = 0; index < elements->len; index++) {
+    tsc_class_decorations_t* decorations = ((tsc_function_identity_t*)value_ptr(constructor))->class_decorations;
+    if (!elements && !decorations) return;
+    const size_t count = elements ? elements->len : 0;
+    for (size_t index = 0; index < count; index++) {
         tsc_class_element_t element = TSC_ARR(tsc_class_element_t, elements, index);
         if (element.is_static != is_static || element.private_kind <= TSC_PRIVATE_FIELD) continue;
         tsc_value_private_add(receiver, tsc_value_symbol(tsc_property_key_symbol(element.key)),
@@ -1157,10 +1159,9 @@ void tsc_value_class_initialize_elements(tsc_value_t constructor, tsc_value_t re
     }
     /* Extra initializers of decorated methods and accessors run before the
      * first field (a static one with the decorated class as receiver). */
-    tsc_class_decorations_t* decorations = ((tsc_function_identity_t*)value_ptr(constructor))->class_decorations;
     if (decorations) decoration_run_initializers(is_static ? decorations->static_extras : decorations->instance_extras,
         is_static ? decorations->replacement : receiver);
-    for (size_t index = 0; index < elements->len; index++) {
+    for (size_t index = 0; index < count; index++) {
         tsc_class_element_t element = TSC_ARR(tsc_class_element_t, elements, index);
         if (element.is_static != is_static || element.private_kind > TSC_PRIVATE_FIELD) continue;
         tsc_value_t value = tsc_value_undefined();
