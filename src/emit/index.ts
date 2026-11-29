@@ -25200,6 +25200,10 @@ class Emitter {
             const value = this.freshTemp("_class_constructor_body"), root = this.freshTemp("_class_constructor_body_root");
             pieces.push(`tsc_value_t ${value} = ${body}`, `void* volatile ${root} = tsc_value_gc_root(${value})`,
                 `(void)${root}`, `tsc_value_class_set_constructor_body(${constructor}, ${value})`);
+            // A parameter property is a field declared ahead of the class's
+            // own fields (TypeScript's `p;`), assigned after super() returns.
+            for (const parameter of this.derivedParameterProperties(bodyDeclaration))
+                pieces.push(`tsc_value_class_add_element(${constructor}, ${this.stringLit(parameter.name.text)}, tsc_value_undefined(), false, false, false)`);
         }
         return pieces;
     }
@@ -30767,20 +30771,25 @@ class Emitter {
             this.derivedParameterPropertyConstructor(constructor);
     }
 
-    /** A derived class constructor whose parameter properties are defined
-     * right after super() returns, as TypeScript emits them (a field each,
-     * then `this.p = p`). TypeScript places those assignments after the
-     * super call only when it is a statement of the constructor body itself
-     * (elsewhere they precede it and always throw), and only a class with no
-     * other named instance field keeps TypeScript's own-key order this way:
-     * its parameter properties are its only fields. */
+    /** A derived class constructor whose parameter properties TypeScript
+     * emits as fields declared ahead of the class's own fields, each
+     * assigned `this.p = p` right after super() returns. TypeScript places
+     * those assignments after the super call only when it is a statement of
+     * the constructor body itself (elsewhere they precede it and always
+     * throw), so only that shape is supported. */
     private derivedParameterPropertyConstructor(constructor: ts.ConstructorDeclaration): boolean {
         const owner = constructor.parent;
         if (!ts.isClassLike(owner) || !owner.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)) return false;
-        if (owner.members.some(member => ts.isPropertyDeclaration(member) && !isStatic(member) && !ts.isPrivateIdentifier(member.name))) return false;
         if (!constructor.body?.statements.some(statement => this.isSuperCallStatement(statement))) return false;
         const properties = constructor.parameters.filter(parameter => ts.isParameterPropertyDeclaration(parameter, constructor));
         return properties.length > 0 && properties.every(parameter => ts.isIdentifier(parameter.name));
+    }
+
+    private derivedParameterProperties(constructor: ts.ConstructorDeclaration): (ts.ParameterDeclaration & { readonly name: ts.Identifier })[] {
+        return this.derivedParameterPropertyConstructor(constructor)
+            ? constructor.parameters.filter((parameter): parameter is ts.ParameterDeclaration & { readonly name: ts.Identifier } =>
+                ts.isParameterPropertyDeclaration(parameter, constructor) && ts.isIdentifier(parameter.name))
+            : [];
     }
 
     private isSuperCallStatement(statement: ts.Statement): boolean {
@@ -34335,16 +34344,15 @@ class Emitter {
                 const result = this.emitDynamicValueCall(call,
                     { c: `tsc_environment_super_constructor(${environment.c})`, ty: T_VALUE });
                 const constructor = this.superCallConstructor(call);
-                const properties = constructor && this.derivedParameterPropertyConstructor(constructor)
-                    ? constructor.parameters.filter(parameter => ts.isParameterPropertyDeclaration(parameter, constructor)) : [];
+                const properties = constructor ? this.derivedParameterProperties(constructor) : [];
                 if (!properties.length) return result;
-                // Each parameter property is a field of the class, defined
-                // with the parameter's current value once super() returns.
+                // `this.p = p` for each parameter property (its field was
+                // defined, undefined, when super() returned), in strict code.
                 const value = this.freshTemp("_super_result"), receiver = this.freshTemp("_super_this");
                 const definitions = properties.map(parameter => {
-                    const name = (parameter.name as ts.Identifier).text;
-                    const source = this.coerce(this.emitExpr(parameter.name as ts.Identifier), T_VALUE, parameter);
-                    return `if (!tsc_value_create_data_property(${receiver}, tsc_value_string(${this.stringLit(name)}), ${source})) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("cannot define parameter property ${escapeCString(name)}"));`;
+                    const name = parameter.name.text;
+                    const source = this.coerce(this.emitExpr(parameter.name), T_VALUE, parameter);
+                    return `if (!tsc_value_set_prop(${receiver}, ${this.stringLit(name)}, ${source})) tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("cannot assign parameter property ${escapeCString(name)}"));`;
                 }).join(" ");
                 return { c: `({ tsc_value_t ${value} = ${this.coerce(result, T_VALUE, call)}; tsc_value_t ${receiver} = tsc_environment_get_this(${environment.c}); ${definitions} ${value}; })`, ty: T_VALUE };
             }

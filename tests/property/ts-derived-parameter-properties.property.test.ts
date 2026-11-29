@@ -7,14 +7,18 @@ import {compile} from '../../src/compile';
 import {nodeReferenceSync} from './node-reference';
 
 /* TypeScript parameter properties in a derived class constructor. Each one
- * is a field of the class defined with the parameter's value as soon as
- * super() returns (TypeScript's emit: `this.p = p` right after the super
- * call), so the base's fields come first in own-key order, the constructor
- * body after super() reads them, and a further derived class adds its own
- * after its base's. TypeScript does so only for a super() statement of the
- * constructor body. Partitions: modifiers (private, public readonly,
- * protected), a plain parameter beside them, a parameter reassigned before
- * super(), a three-level chain, and a later statement after super(). The
+ * is a field of the class declared ahead of the class's own fields
+ * (TypeScript's `p;`), so it is defined as undefined when super() returns,
+ * then assigned the parameter's value right after the super call (`this.p =
+ * p`): the base's fields come first in own-key order, a field initializer
+ * reading it sees undefined, an inherited setter of the same name is
+ * shadowed, the constructor body after super() reads it, and a further
+ * derived class adds its own after its base's. TypeScript does so only for a
+ * super() statement of the constructor body. Partitions: modifiers (private,
+ * public readonly, protected), a plain parameter beside them, a default
+ * value, public, private and static fields beside them, a parameter
+ * reassigned before super(), a three-level chain, and a later statement
+ * after super(). The
  * compiled program must print what Node prints for the TypeScript
  * transpilation; the stress is 64 parameter properties. */
 
@@ -24,6 +28,11 @@ class Base { tag = "base"; describe(): string { return "b"; } }
 class Sq extends Base { constructor(private s: number, public readonly label: string, extra: number) { super(); console.log("in:" + this.s + extra); } area() { return this.s * this.s; } }
 const q = new Sq(3, "sq", 7);
 console.log("modifiers:" + q.area() + ":" + q.label + ":" + Object.keys(q).join(","));
+class Setter { set s(v: number) { console.log("setter-ran"); } }
+// @ts-ignore: TS2610 (a field over an inherited accessor) and TS2729 (b reads s before its assignment) are the observed behaviour
+class Fields extends Setter { a = 1; #p = 2; static z = 3; constructor(public s: number, private t = 4) { super(); } b = this.s; read() { return this.#p + this.t; } }
+const f = new Fields(5);
+console.log("fields:" + Object.keys(f).join(",") + ":" + f.s + ":" + f.b + ":" + f.read() + ":" + Fields.z);
 class Early extends Base { constructor(public n: number) { n = n + 1; super(); } }
 console.log("reassigned:" + new Early(1).n);
 class Deep extends Sq { constructor(protected d: string) { super(2, "deep", 0); } }
