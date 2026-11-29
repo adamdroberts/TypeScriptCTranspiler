@@ -19,11 +19,21 @@ export function classConstructorMember(definition: ts.ClassLikeDeclaration): ts.
 }
 
 /** A `declare` field is a TypeScript type annotation only: it defines no
- * field (TypeScript emits nothing for it), so no class definition stage,
- * field initializer or own property comes from it. */
-export function isTypeOnlyClassElement(member: ts.ClassElement): boolean {
+ * field (TypeScript emits nothing for it). */
+export function isDeclareField(member: ts.ClassElement): boolean {
     return ts.isPropertyDeclaration(member) &&
         (ts.getModifiers(member) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword);
+}
+
+/** A class element TypeScript emits nothing for: a `declare` or abstract
+ * field, a method or accessor without a body (an overload signature or an
+ * abstract member), an index signature. No class definition stage, field
+ * initializer or property comes from it. */
+export function isTypeOnlyClassElement(member: ts.ClassElement): boolean {
+    if (ts.isIndexSignatureDeclaration(member)) return true;
+    if ((ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) && !member.body) return true;
+    return isDeclareField(member) || ts.isPropertyDeclaration(member) &&
+        (ts.getModifiers(member) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.AbstractKeyword);
 }
 
 /** An auto-accessor (`accessor a = v`): a private storage field with a

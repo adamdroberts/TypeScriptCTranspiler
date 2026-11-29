@@ -1303,9 +1303,10 @@ class Emitter {
         return this.isJavaScriptSourceFile(declaration.getSourceFile()) ||
             this.sourceHasTopLevelAwait(declaration.getSourceFile()) ||
             classPrivateNames(declaration).length > 0 ||
-            // A struct holds every field as own storage; a `declare` field
-            // defines none, and an auto-accessor's field is private storage.
-            declaration.members.some(member => isTypeOnlyClassElement(member) || isAutoAccessorElement(member)) ||
+            // A struct holds every field as own storage; a `declare` or
+            // abstract field defines none, and an auto-accessor's field is
+            // private storage.
+            declaration.members.some(member => ts.isPropertyDeclaration(member) && isTypeOnlyClassElement(member) || isAutoAccessorElement(member)) ||
             // Decorators apply to class definitions.
             this.classHasDecorators(declaration) ||
             this.sourceEnvironmentEnabled(declaration.getSourceFile()) ||
@@ -30258,6 +30259,7 @@ class Emitter {
                 ts.isClassStaticBlockDeclaration(member) ||
                 // An overload signature has no body; the implementation is checked.
                 ts.isConstructorDeclaration(member) && (!member.body || this.isSupportedDynamicConstructor(member)) ||
+                isTypeOnlyClassElement(member) ||
                 ts.isPropertyDeclaration(member) ||
                 (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) &&
                     !!member.body);
