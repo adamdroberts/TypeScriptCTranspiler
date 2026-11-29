@@ -11,8 +11,11 @@ export type ClassDefinitionStage =
 export function isClassConstructor(member: ts.Node): member is ts.ConstructorDeclaration {
     return ts.isConstructorDeclaration(member);
 }
+/** The class's constructor: with overload signatures, the implementation
+ * (the declaration with a body). */
 export function classConstructorMember(definition: ts.ClassLikeDeclaration): ts.ConstructorDeclaration | undefined {
-    return definition.members.find(isClassConstructor);
+    return definition.members.find((member): member is ts.ConstructorDeclaration => isClassConstructor(member) && !!member.body) ??
+        definition.members.find(isClassConstructor);
 }
 
 /** A `declare` field is a TypeScript type annotation only: it defines no

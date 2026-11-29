@@ -30256,7 +30256,8 @@ class Emitter {
             definition.members.every((member) =>
                 member.kind === ts.SyntaxKind.SemicolonClassElement ||
                 ts.isClassStaticBlockDeclaration(member) ||
-                ts.isConstructorDeclaration(member) && this.isSupportedDynamicConstructor(member) ||
+                // An overload signature has no body; the implementation is checked.
+                ts.isConstructorDeclaration(member) && (!member.body || this.isSupportedDynamicConstructor(member)) ||
                 ts.isPropertyDeclaration(member) ||
                 (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) &&
                     !!member.body);
