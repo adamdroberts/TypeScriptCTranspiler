@@ -25710,6 +25710,12 @@ class Emitter {
         if (ty.kind !== "value" && ty.kind !== "class" && ty.kind !== "eventemitter" && ty.kind !== "eventtarget") {
             unsupported(node, "function this parameters are currently supported only as any/unknown, class instances, EventEmitter, or EventTarget");
         }
+        // An instance of a class evaluated as a class definition is an
+        // ordinary object, held as a dynamic value (it has no struct).
+        if (ty.kind === "class" && ty.className) {
+            const declaration = this.findClassLikeDecl(ty.className);
+            if (declaration && (!ts.isClassDeclaration(declaration) || this.isCanonicalClassDeclaration(declaration))) return T_VALUE;
+        }
         return ty;
     }
 
