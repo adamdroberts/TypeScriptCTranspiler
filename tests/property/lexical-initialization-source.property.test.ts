@@ -7,7 +7,9 @@ import {nodeReferenceSync} from './node-reference';
  * write, logical assignments that name an anonymous function after the
  * binding, writes in closures, loops and switch cases all start from that
  * undefined. A for-in/of head expression runs where the loop's own bound
- * names exist uninitialized, so naming one there is a ReferenceError. Each generated program evaluates the text of what it read; the
+ * names exist uninitialized, so naming one there is a ReferenceError. A
+ * function that runs once and reads an enclosing binding before writing it
+ * does not see its own write at that read. Each generated program evaluates the text of what it read; the
  * graph must fail closed or contain every source Node evaluates, and the
  * straight-line forms must stay finite. A 256-deep chain of blocks, each
  * declaring a binding without an initializer and writing it from the
@@ -26,6 +28,10 @@ const shapes:Record<string,string>={
  switchCase:'switch(1){case 1:let x;observe(String(x));}',
  typeofRead:'{let x;observe(typeof x);}',
  forOfHead:'for(let item of ["4;"])observe(item);',
+ closureReadThenWrite:'var w="1;";function f(){w=w+"2;";}f();observe(w);',
+ closureLetReadThenWrite:'let w="3;";function f(){w=w+"4;";}f();observe(w);',
+ iifeReadThenWrite:'var w="5;";(function(){w=w+"6;";})();observe(w);',
+ callbackSecondRun:'let w="7;";const f=()=>{const s=w;w="8;";observe(s);};f();[1].forEach(()=>f());',
  forOfHeadSelf:'try{for(let self of self){}}catch(error){observe(error.name+";")}observe("6;");',
  forInHeadSelf:'try{for(let key in key){}}catch(error){observe(error.name+";")}observe("7;");',
  forOfHeadPattern:'try{for(const [a,b=a] of a){}}catch(error){observe(error.name+";")}observe("8;");',
