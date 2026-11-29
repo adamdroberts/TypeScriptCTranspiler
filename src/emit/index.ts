@@ -30754,8 +30754,10 @@ class Emitter {
     }
 
     private isSupportedDynamicClassDefinition(definition: ts.ClassLikeDeclaration): boolean {
-        return !definition.typeParameters?.length &&
-            (definition.heritageClauses ?? []).every(clause => clause.token === ts.SyntaxKind.ExtendsKeyword && clause.types.length === 1) &&
+        // Type parameters and implements clauses are types only, erased by
+        // TypeScript; ClassHeritage is the one extends expression.
+        return (definition.heritageClauses ?? []).every(clause =>
+            clause.token === ts.SyntaxKind.ImplementsKeyword || clause.types.length === 1) &&
             !this.classHasDecorators(definition) && definition.members.every((member) =>
                 member.kind === ts.SyntaxKind.SemicolonClassElement ||
                 ts.isClassStaticBlockDeclaration(member) ||
