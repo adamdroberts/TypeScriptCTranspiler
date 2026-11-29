@@ -4070,6 +4070,46 @@ class SourceValueFlow {
      * merely unknown would justify itself: the native's receiver write makes
      * the base's shape opaque, and an opaque shape makes its member unknown. */
     private readonly nativeMemberReceivers=new WeakMap<ts.Node,Map<Cell,Map<string,Cell>>>();
+    /** The values of `receiver` whose prototype chain can supply `key`
+     * (a field or accessor for it, unknown-key properties or accessors, an
+     * opaque shape, or a builtin's unrepresented member); an unknown or
+     * native value is kept. */
+    private readonly memberReceivers=new WeakMap<ts.Node,Map<Cell,Map<string,Cell>>>();
+    private memberReceiver(receiver:Cell,key:string,node:ts.Node):Cell {
+        let cells=this.memberReceivers.get(node);if(!cells){cells=new Map();this.memberReceivers.set(node,cells);}
+        let keys=cells.get(receiver);if(!keys){keys=new Map();cells.set(receiver,keys);}
+        const prior=keys.get(key);if(prior)return prior;
+        const result=this.newCell(),kept=new Set<Atom>();keys.set(key,result);
+        let rule!:Rule;rule=this.rule([receiver],()=>{for(const atom of receiver.values){
+            if(kept.has(atom))continue;
+            if(this.memberMayExist(atom,key,node,rule)){kept.add(atom);this.publish(result,atom);}
+        }});
+        return result;
+    }
+    private memberMayExist(atom:Atom,key:string,context:ts.Node,rule:Rule):boolean {
+        if(atom.tag==="abrupt"||atom.tag==="pending-source")return false;
+        if(atom.tag==="unknown"||atom.tag==="opaque-object")return true;
+        const pending:Atom[]=[],seen=new Set<ObjectOwner>();
+        const kinds=this.ordinaryOwner(atom)?0:this.primitiveKinds(this.atomCell(atom));
+        if(kinds&(KIND_NULL|KIND_UNDEFINED))return false;
+        if(kinds){for(const prototype of this.kindPrototypes(kinds)){this.watch(rule,prototype);pending.push(...prototype.values);}}
+        else pending.push(atom);
+        while(pending.length){
+            const current=pending.pop()!;
+            if(current.tag==="unknown"||current.tag==="opaque-object")return true;
+            const owner=this.ordinaryOwner(current);if(!owner||seen.has(owner))continue;seen.add(owner);
+            this.watch(rule,owner.shape);
+            if(owner.proxy||owner.nativeInstance!==undefined||this.opaqueShape(owner,context))return true;
+            if(owner.accessors.has(key)||owner.accessors.has(null)||this.unknownPropertyLocations.has(owner))return true;
+            // A field cell is made by any read of the key; only one that holds
+            // a value or may be present supplies it.
+            const field=owner.fields.get(key);
+            if(field){const present=this.presence(owner,key);this.watch(rule,field);this.watch(rule,present);if(field.values.nonempty||present.values.has(this.primitive(true)))return true;}
+            if(current.tag==="builtin"&&!owner.closedOwn)return true;
+            if(owner.prototype){this.watch(rule,owner.prototype);for(const parent of owner.prototype.values)if(parent!==this.primitive(null))pending.push(parent);}
+        }
+        return false;
+    }
     private nativeMemberReceiver(receiver:Cell,key:string,node:ts.Node):Cell {
         let cells=this.nativeMemberReceivers.get(node);if(!cells){cells=new Map();this.nativeMemberReceivers.set(node,cells);}
         let keys=cells.get(receiver);if(!keys){keys=new Map();cells.set(receiver,keys);}
@@ -6070,6 +6110,13 @@ class SourceValueFlow {
     }
     /** One key cell holding every Number, for reads at an unknown index. */
     private anyNumberKeyCell?:Cell;
+    /** ToString of some array index: the key InternalizeJSONProperty passes
+     * for an element at an index the walk cannot name. A computed read keyed
+     * by it reads index keys (a numeric key domain), not every key. */
+    private indexKeyTextAtom?:Atom;
+    private indexKeyText():Atom {
+        return this.indexKeyTextAtom??={tag:"text-operation",operation:"to-string",parts:[this.anyNumberKey()]};
+    }
     private anyNumberKey():Cell {
         if(!this.anyNumberKeyCell){this.anyNumberKeyCell=this.newCell();this.publish(this.anyNumberKeyCell,this.numberValue());}
         return this.anyNumberKeyCell;
@@ -8801,7 +8848,7 @@ class SourceValueFlow {
         const visit=(receiver:Cell,key:string|null,record:SourceJSONRecord|null,ancestors:ReadonlySet<ObjectOwner>):Cell=>{
             if(record&&!records.has(record))records.set(record,nextRecord++);
             const signature=receiver.id+":"+JSON.stringify(key)+":"+(record?records.get(record):"changed")+":"+[...ancestors].map(owner=>owner.shape.id).join(","),prior=entries.get(signature);if(prior)return prior;
-            const result=this.newCell(),read=key===null?this.computedProperty(receiver,this.anyNumberKey(),context):this.property(receiver,key,context),callbackValue=this.newCell(),callbackContext=this.newCell(),name=this.newCell();entries.set(signature,result);this.publish(name,key===null?this.unknownString:this.primitive(key));
+            const result=this.newCell(),read=key===null?this.computedProperty(receiver,this.anyNumberKey(),context):this.property(receiver,key,context),callbackValue=this.newCell(),callbackContext=this.newCell(),name=this.newCell();entries.set(signature,result);this.publish(name,key===null?this.indexKeyText():this.primitive(key));
             this.invoke(context,callee,receiver,[{cell:name,spread:false},{cell:callbackValue,spread:false},{cell:callbackContext,spread:false}],result);
             // An object's context is {} (no source); one serves every object
             // value of this visit. Each chain over an object's keys is built
@@ -10305,7 +10352,13 @@ class SourceValueFlow {
                         // receiver. An ordinary object whose `key` is a program function
                         // or a modelled builtin is not written or escaped by it.
                         const memberKey=this.isNativeValue(atom)&&!invocation.construct&&!proxy&&!arrayEffect?this.staticMemberCallKey(node):undefined;
-                        const nativeReceiver=memberKey===undefined?invocation.receiver:this.nativeMemberReceiver(invocation.receiver,memberKey,node);
+                        // An Array.prototype native called as `base.key(...)` runs
+                        // only on the base values that can supply `key`: on any
+                        // other (a primitive whose prototype chain lacks it) the
+                        // call throws before the native runs.
+                        const arrayKey=arrayEffect&&!invocation.construct&&!proxy&&invocation.target===callee?this.staticMemberCallKey(node):undefined;
+                        const nativeReceiver=memberKey!==undefined?this.nativeMemberReceiver(invocation.receiver,memberKey,node):
+                            arrayKey!==undefined?this.memberReceiver(invocation.receiver,arrayKey,node):invocation.receiver;
                         if (!handled(memberKey===undefined?this.unknown:this.nativeUnknown,signature)) this.onActive(node,()=>{
                             if(!directCallees)this.opaqueEffectFrom(origins);
                             // Unknown code may call anything the global object reaches; a
@@ -10315,7 +10368,7 @@ class SourceValueFlow {
                             }
                             const argumentsEscaping = invocation.args ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : []);
                             const intrinsicCall=atom.tag==="unknown"&&!!atom.intrinsic;
-                            if(arrayEffect)this.nativeArrayReceiverWrites(invocation.receiver,arrayEffect,argumentsEscaping,node);
+                            if(arrayEffect)this.nativeArrayReceiverWrites(nativeReceiver,arrayEffect,argumentsEscaping,node);
                             // [[Construct]] passes no receiver: the callee creates its own
                             // object (the result above), so the caller's placeholder is
                             // not mutated.
@@ -11159,7 +11212,7 @@ class SourceValueFlow {
                         }
                         if(atom.operation==="array-text"){this.copy(this.arrayText(invocation.receiver,node),result);continue;}
                         if(atom.operation.startsWith("array-iteration:")){this.copy(this.arrayIteration(atom.operation.slice("array-iteration:".length) as ArrayIterationMode,invocation.receiver,argument(0)??omittedArgument,argument(1)??null,node),result);continue;}
-                        if(atom.operation==="array-push"){this.copy(this.arrayPush(invocation.receiver,argv,invocation.sequence,node),result);continue;}
+                        if(atom.operation==="array-push"){const pushKey=!invocation.construct&&invocation.target===callee?this.staticMemberCallKey(node):undefined;this.copy(this.arrayPush(pushKey!==undefined?this.memberReceiver(invocation.receiver,pushKey,node):invocation.receiver,argv,invocation.sequence,node),result);continue;}
                         if(atom.operation==="array-join"){
                             const length=this.arrayLikeLength(invocation.receiver,node);
                             const state=this.primitiveState(length,rule,true);

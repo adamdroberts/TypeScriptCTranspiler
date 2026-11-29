@@ -134,6 +134,10 @@ const shapes:Record<string,{source:string;exact:string[]|null}>={
  sequenceProtocol:{source:`var w='1';RegExp.prototype[Symbol.search]=function(){w='5';return 0};var f=[String.prototype.match,String.prototype.search];for(var g of f){var r=g.call("ab","a")}${P}`,exact:null},
  reviverCycle:{source:`var w='1';try{JSON.parse('[1,[]]',function(k,v){if(k==='0')this[1]=this;return v})}catch(e){w=e instanceof RangeError?'R':'o'}${P}`,exact:null},
  reviverUnknownIndex:{source:`var w='1';JSON.parse('[1,[]]',function(k,v){if(v===1)this[1].push({toString(){w='2';return ''}});if(k==='0'&&typeof v==='object')String(v);return v});${P}`,exact:null},
+ reviverForwardPush:{source:`var w='1';var log=[];var o=JSON.parse('[1,[]]',function(k,v){log.push(k+':'+JSON.stringify(v));if(v===1)this[1].push('barf');return this[k]});${P}`,exact:["print('1')"]},
+ reviverGrownChild:{source:`var w='1';var a=JSON.parse('[[1]]',function(k,v){if(k==='0'&&Array.isArray(v)&&v.length===1)v.push(2);return this[k]});var t=JSON.stringify(a);${P}`,exact:["print('1')"]},
+ pushPrimitiveReceiver:{source:`var w='1';var a=[];var x=print.length>=0?a:1;try{x.push(2)}catch(e){}${P}`,exact:["print('1')"]},
+ pushStringReceiver:{source:`var w='1';var a=[];var x=print.length>=0?a:'s';try{x.push(2)}catch(e){}${P}`,exact:["print('1')"]},
  stress:{source:`var w='1';var m={[Symbol.match](s){return null}};${Array.from({length:256},(_,k)=>['"ab".match(m);','"ab".search({[Symbol.search](){return 0}});','"ab".padStart(4);','"ab".split({[Symbol.split](){return []}});'][k%4]).join('')}${P}`,exact:["print('1')"]},
 };
 
