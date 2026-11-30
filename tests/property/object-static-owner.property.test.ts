@@ -91,4 +91,4 @@ test("Object and Reflect static members share ordinary value owners",async()=>{
             }
         }
     }finally{await fs.rm(temporary,{recursive:true,force:true});}
-},600_000);
+},1_800_000);

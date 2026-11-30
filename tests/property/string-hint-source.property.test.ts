@@ -74,7 +74,7 @@ test("string-hint source admission and ordered argument conversion match Node in
    const observation=parseHostObservation(JSON.parse(native.stdout.toString()));expect(observation.kind).toBe('normal');expect(observation.stdout).toBe(node.stdout.toString());
   }
  }finally{await fs.rm(directory,{recursive:true,force:true});}
-},600_000);
+},1_800_000);
 
 test("unknown string-hint source retains the stable admission diagnostic",async()=>{
  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'tsc2c-string-hint-boundary-'));

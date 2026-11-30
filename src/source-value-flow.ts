@@ -4644,6 +4644,20 @@ class SourceValueFlow {
         }
         return primitives;
     }
+    /** A `+` (default conversion) whose operands are all undefined, null,
+     * Boolean, Number or Symbol values adds Numbers (ES2026 13.15.3
+     * ApplyStringOrNumericBinaryOperator: ToPrimitive leaves them unchanged,
+     * neither is a String, ToNumeric gives Numbers or throws), so its key is a
+     * Number's canonical text. BigInt operands stay out: a BigInt's text need
+     * not be a Number's, which the numeric key domain lists. An operand with
+     * no values yet admits the domain as the other numeric forms do: the read
+     * watches the key's text graph, so a later String or object operand
+     * re-runs it with every key. */
+    private numericAddition(atom: Atom): boolean {
+        return atom.tag === "text-operation" && atom.operation === "numeric" && atom.numeric!.conversion === "default" &&
+            atom.numeric!.result !== "boolean" &&
+            atom.parts.every(part => !(this.primitiveKinds(part) & ~(KIND_UNDEFINED | KIND_NULL | KIND_BOOLEAN | KIND_NUMBER | KIND_SYMBOL)));
+    }
     private computedKeyDomain(key: Cell): {numeric: boolean; keys: readonly SourcePropertyKey[]} | null {
         if (!key.values.nonempty) return null;
         let numeric = false;
@@ -4657,7 +4671,8 @@ class SourceValueFlow {
             if (atom.tag === "text-operation" && atom.operation === "to-string" && !(this.primitiveKinds(atom.parts[0]!) & ~KIND_NUMERIC) ||
                 atom.tag === "non-string" && !!atom.kinds && !(atom.kinds & ~KIND_NUMERIC) ||
                 atom.tag === "text-operation" && (atom.operation === "coerce" ||
-                    atom.operation === "numeric" && atom.numeric!.result !== "boolean" && atom.numeric!.conversion !== "default")) numeric = true;
+                    atom.operation === "numeric" && atom.numeric!.result !== "boolean" && atom.numeric!.conversion !== "default") ||
+                this.numericAddition(atom)) numeric = true;
             else return null;
         }
         return {numeric, keys: [...keys]};
@@ -7288,10 +7303,13 @@ class SourceValueFlow {
         }});
         this.copy(this.objectValue(coercible,context),result);return result;
     }
-    /** Ordinary prototype writes have no callback or global-binding effects.
-     * The changed owner retains both prototype alternatives and an opaque shape
-     * origin until prototype history is represented. Proxy/unknown targets use
-     * the shared opaque boundary instead. */
+    /** Ordinary prototype writes have no callback or global-binding effects
+     * (ES2026 10.1.2.1 OrdinarySetPrototypeOf). The changed owner's prototype
+     * location keeps every alternative it has held, and every inherited read,
+     * presence test and prototype read watches that location, so a later
+     * alternative reaches them as a new fact: the write needs no opaque shape
+     * origin, which would make every later read of the owner unknown. Proxy and
+     * unknown targets use the shared opaque boundary instead. */
     private setPrototype(target:Cell,prototype:Cell,context:ts.Node,reflect:boolean):Cell {
         let calls=this.prototypeWrites.get(context);if(!calls){calls=new Map();this.prototypeWrites.set(context,calls);}
         const signature=target.id+":"+prototype.id+":"+reflect,prior=calls.get(signature);if(prior)return prior;
@@ -7307,7 +7325,7 @@ class SourceValueFlow {
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
             const owner=this.ordinaryOwner(atom);
             if(owner&&!owner.proxy){
-                if(!selected.has(atom)){selected.add(atom);this.copy(valid,this.prototypeLocation(owner));this.copy(this.executionOrigins(context),owner.shape);}
+                if(!selected.has(atom)){selected.add(atom);this.copy(valid,this.prototypeLocation(owner));}
                 if(reflect){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}else this.publish(result,atom);
                 // Cycles, immutable prototypes and nonextensible owners may
                 // fail; neither that failure nor ordinary success calls hooks.

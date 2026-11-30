@@ -18,20 +18,22 @@ function reference(source:string):string {
  const node=nodeReferenceSync(['node','-e','const fs=require("node:fs"),vm=require("node:vm");new vm.Script(fs.readFileSync(0,"utf8")).runInNewContext({print:value=>fs.writeSync(1,String(value)+"\\n")});'],{stdin:Buffer.from(source),stdout:'pipe',stderr:'pipe',timeout:30000});
  expect({exitCode:node.exitCode,stderr:node.stderr.toString()}).toEqual({exitCode:0,stderr:''});return node.stdout.toString();
 }
-test('opaque arguments retain source writes and allocated descriptor values',async()=>{
+test('callbacks reached through a changed prototype admit exactly their source writes and run them',async()=>{
  const directory=await mkdtemp(join(tmpdir(),'tsc2c-native-callback-values-source-'));
  try{
   for(const path of paths){
    const source=prelude+path.body+'print("complete");';expect(reference(source)).toBe('17\n19\ncomplete\n');
    const entry=join(directory,path.name+'.js');await writeFile(entry,source);const built=buildProgram({entry,packageRoot:process.cwd(),retainModuleFailures:true,isolatedScriptRoots:[entry],initializationEntries:[entry]});
-   expect({name:path.name,calls:sourceEvaluationInvocations(built.program,{roots:[entry]}).map(call=>call.choices)}).toEqual({name:path.name,calls:[null]});
-   const diagnostics:string[]=[];const result=await compile({entry,output:join(directory,path.name),noGc:true,emitCOnly:true,buildDir:join(directory,path.name+'-build'),isolatedScriptRoots:[entry],initializationEntries:[entry],diagnosticWriter:message=>diagnostics.push(message)});
-   expect(result.exitCode).toBe(3);expect(diagnostics.join('')).toContain('unknown eval() source requires --runtime-code-manifest allow-list');
+   expect({name:path.name,calls:sourceEvaluationInvocations(built.program,{roots:[entry]}).map(call=>call.choices)}).toEqual({name:path.name,calls:[["17;","19;"]]});
+   const output=join(directory,path.name),diagnostics:string[]=[];const result=await compile({entry,output,noGc:true,buildDir:output+'-build',isolatedScriptRoots:[entry],initializationEntries:[entry],test262Observation:{kind:'test262-native-observation',scenarioId:'property/native-callback-values#'+path.name,setupEntries:[],testEntry:entry,scriptEntries:[entry],async:false},diagnosticWriter:message=>diagnostics.push(message)});
+   expect({name:path.name,exitCode:result.exitCode,diagnostics:diagnostics.join('')}).toEqual({name:path.name,exitCode:0,diagnostics:''});
+   const native=Bun.spawnSync([output],{stdout:'pipe',stderr:'pipe',timeout:120000});expect({name:path.name,exitCode:native.exitCode,stderr:native.stderr.toString()}).toEqual({name:path.name,exitCode:0,stderr:''});
+   const observed=parseHostObservation(JSON.parse(native.stdout.toString()));expect({name:path.name,kind:observed.kind,stdout:observed.stdout}).toEqual({name:path.name,kind:'normal',stdout:'17\n19\ncomplete\n'});
   }
   const source=prelude+'Array.prototype.callback=read;const unrelated=function(){};Object.setPrototypeOf(unrelated,{});print("complete");';expect(reference(source)).toBe('17\ncomplete\n');
   const entry=join(directory,'disconnected.js');await writeFile(entry,source);const built=buildProgram({entry,packageRoot:process.cwd(),retainModuleFailures:true,isolatedScriptRoots:[entry],initializationEntries:[entry]});expect(sourceEvaluationInvocations(built.program,{roots:[entry]}).map(call=>call.choices)).toEqual([['17;']]);
  }finally{await rm(directory,{recursive:true,force:true});}
-});
+},600000);
 function retainedRecord():string {
  const depth=512,pieces=['const executeSource=eval;function read(){print(executeSource("17;"));}','const owner0={descriptor:Object.getOwnPropertyDescriptor({callback:read},"callback")};'];
  for(let index=0;index<depth;index++)pieces.push('const owner'+(index+1)+'={next:owner'+index+'};');

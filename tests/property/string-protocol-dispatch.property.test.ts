@@ -141,6 +141,12 @@ const shapes:Record<string,{source:string;exact:string[]|null}>={
  pushPrimitiveReceiver:{source:`var w='1';var a=[];var x=print.length>=0?a:1;try{x.push(2)}catch(e){}${P}`,exact:["print('1')"]},
  pushStringReceiver:{source:`var w='1';var a=[];var x=print.length>=0?a:'s';try{x.push(2)}catch(e){}${P}`,exact:["print('1')"]},
  reflectTag:{source:`var w=String(Reflect)+Object.prototype.toString.call(Reflect);${P}`,exact:["print('[object Reflect][object Reflect]')"]},
+ prototypeWriteMember:{source:`var w='1';var a=[1];Object.setPrototypeOf(a,[2]);var t=a.copyWithin(0,0);${P}`,exact:["print('1')"]},
+ prototypeWriteConversion:{source:`var w='1';var a=[];Object.setPrototypeOf(a,{toString(){w='2';return ''}});var t=''+a;${P}`,exact:["print('1')","print('2')"]},
+ prototypeWriteLater:{source:`var w='1';var o={};var p={};Object.setPrototypeOf(o,p);p.k={toString(){w='2';return ''}};var t=''+o.k;${P}`,exact:["print('1')","print('2')"]},
+ prototypeWriteSameSite:{source:`var w='1';function mk(){return [0,1]}function shorten(){cur.length=20;return 1000}var cur=mk();cur.copyWithin(0,{valueOf:shorten});cur=mk();Object.setPrototypeOf(cur,mk());for(var i=0;i<2;i++){cur[i]=cur[i]}cur.copyWithin(0,1);${P}`,exact:["print('1')"]},
+ numericKeyCounter:{source:`var w='1';var o={k:{toString(){w='2';return ''}}};for(var j=0;j<600;j++){}var t=''+o[j+1];${P}`,exact:["print('1')"]},
+ numericKeyLateString:{source:`var w='1';var o={a1:{toString(){w='2';return ''}},b:{toString(){w='3';return ''}}};for(var j=0;j<600;j++){}function f(v){return ''+o[v+(j*0+1)]}f(2);f(print.length>=0?'a':0);${P}`,exact:null},
  stress:{source:`var w='1';var m={[Symbol.match](s){return null}};${Array.from({length:256},(_,k)=>['"ab".match(m);','"ab".search({[Symbol.search](){return 0}});','"ab".padStart(4);','"ab".split({[Symbol.split](){return []}});'][k%4]).join('')}${P}`,exact:["print('1')"]},
 };
 
@@ -172,6 +178,8 @@ test('String prototype methods dispatch to their argument protocol, sound agains
  expect(observed[names.indexOf('typeofFallthrough')]).toEqual(["print('3')"]);
  expect(observed[names.indexOf('typeofNotExcluded')]).toEqual(["print('3')"]);
  expect(observed[names.indexOf('objectValueOfConversion')]).toEqual(["print('2')"]);
+ expect(observed[names.indexOf('numericKeyLateString')]).toEqual(["print('2')"]);
+ for(const name of ['prototypeWriteConversion','prototypeWriteLater'])expect({name,observed:observed[names.indexOf(name)]}).toEqual({name,observed:["print('2')"]});
  expect(observed[names.indexOf('typeofExcludedRewritten')]).toEqual(["print('3')"]);
  expect(observed[names.indexOf('nativeThrown')]).toEqual(["print('string')"]);
  expect(observed[names.indexOf('nativeConversionError')]).toEqual(["print('1')"]);
