@@ -94,6 +94,10 @@ for (let index = 0; index < values.length; index++) {
     host.print("json:" + index + ":" + JSON.stringify(value) + ":" + JSON.stringify([value]));
     for (let base = 2; base <= 36; base++) host.print("radix:" + index + ":" + base + ":" + value.toString(base));
 }
+// Every power of two has an asymmetric rounding interval (the gap below
+// is half the gap above), where the correctly rounded k-digit decimal can
+// fall outside it while its other neighbour does not (2 ** -24).
+for (let exponent = -1074; exponent <= 1023; exponent++) host.print("power:" + exponent + ":" + String(2 ** exponent));
 const invalid: any[] = [1, 37, NaN, Infinity, -Infinity, null];
 const method: any = Number.prototype.toString;
 for (const radix of invalid) {
@@ -132,6 +136,11 @@ test("Number strings round-trip with minimal positional digits over exact binary
                     const reason = shortestFailure(values[Number(valueIndex)]!, Number(base), text!);
                     if (reason) failures.push({ valueIndex, base, text, reason });
                 } else if (line !== expected[index]) failures.push({ index, expected: expected[index], actual: line });
+                if (line.startsWith("power:")) {
+                    const [_, exponent, text] = line.split(":");
+                    const reason = shortestFailure(2 ** Number(exponent), 10, text!);
+                    if (reason) failures.push({ exponent, text, reason });
+                }
                 if (failures.length >= 12) break;
             }
             expect(failures).toEqual([]);

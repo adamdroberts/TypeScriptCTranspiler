@@ -281,24 +281,45 @@ static tsc_str_t* number_render_digits(number_digit_record_t record, bool negati
     return result;
 }
 
-/* Base-10 shortest digits (Number::toString step 5): the first precision k
- * whose correctly rounded k-digit decimal converts back to the same double is
- * the smallest k, and correct rounding makes it the closest such s. strtod's
- * round-half-even matches ToNumber, so this equals the exact rational search. */
+/* One k-digit decimal candidate mantissa x 10^scale: accepted when it
+ * converts back to the same double (strtod rounds half to even, as
+ * ToNumber does). */
+static bool number_decimal_candidate(uint64_t mantissa, int scale, double magnitude, number_digit_record_t* out) {
+    char text[48];
+    int length = snprintf(text, sizeof(text), "%llue%d", (unsigned long long)mantissa, scale);
+    if (length <= 0 || (size_t)length >= sizeof(text) || strtod(text, NULL) != magnitude) return false;
+    char significand[24];
+    int count = snprintf(significand, sizeof(significand), "%llu", (unsigned long long)mantissa);
+    if (count <= 0 || (size_t)count >= sizeof(significand)) return false;
+    const int point = scale + count;
+    while (count > 1 && significand[count - 1] == '0') count--;
+    char* digits = (char*)TSC_GC_MALLOC_ATOMIC((size_t)count + 1);
+    memcpy(digits, significand, (size_t)count); digits[count] = '\0';
+    *out = (number_digit_record_t){ digits, (size_t)count, point };
+    return true;
+}
+
+/* Base-10 shortest digits (Number::toString step 5): k is the smallest
+ * precision for which some k-digit s converts back to the same double, and
+ * among those s the closest to the value (the even one on a tie). Only the
+ * two k-digit decimals around the value can qualify: the correctly rounded
+ * one (printf rounds half to even), tried first as the closest, and its
+ * neighbour on the value's other side, which qualifies alone when rounding
+ * left the interval (2^-24 = 5.9604644775390625e-8: 16 digits round the tie
+ * to ...062, outside it, while ...063 converts back). */
 static bool number_shortest_decimal(double magnitude, number_digit_record_t* out) {
     char text[40];
     for (int precision = 1; precision <= 17; precision++) {
         int length = snprintf(text, sizeof(text), "%.*e", precision - 1, magnitude);
-        if (length <= 0 || (size_t)length >= sizeof(text) || strtod(text, NULL) != magnitude) continue;
+        if (length <= 0 || (size_t)length >= sizeof(text)) continue;
         char* exponent = strchr(text, 'e');
         if (!exponent) return false;
-        char* digits = (char*)TSC_GC_MALLOC_ATOMIC((size_t)precision + 1);
-        size_t count = 0;
-        for (const char* at = text; at < exponent; at++) if (*at >= '0' && *at <= '9') digits[count++] = *at;
-        while (count > 1 && digits[count - 1] == '0') count--;
-        digits[count] = '\0';
-        *out = (number_digit_record_t){ digits, count, (int)strtol(exponent + 1, NULL, 10) + 1 };
-        return true;
+        uint64_t mantissa = 0;
+        for (const char* at = text; at < exponent; at++) if (*at >= '0' && *at <= '9') mantissa = mantissa * 10u + (uint64_t)(*at - '0');
+        const int scale = (int)strtol(exponent + 1, NULL, 10) - (precision - 1);
+        if (number_decimal_candidate(mantissa, scale, magnitude, out)) return true;
+        const uint64_t neighbour = strtod(text, NULL) < magnitude ? mantissa + 1u : mantissa - 1u;
+        if (neighbour > 0 && number_decimal_candidate(neighbour, scale, magnitude, out)) return true;
     }
     return false;
 }
