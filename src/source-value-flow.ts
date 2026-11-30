@@ -5037,7 +5037,12 @@ class SourceValueFlow {
             // The converted key bounds which accessors, "length" and
             // "__proto__" an unknown-key write may reach.
             if (names === null) this.writeProperty(base,null,value,true,mode,context,receiver,this.primitiveConversion(key,context));
-            else for (const name of names ?? []) this.writeProperty(base,name,value,true,mode,context,receiver);
+            else if (names) {
+                // With several possible keys each one is written only on some
+                // evaluations, so none of them is proven present by this write.
+                if (names.length > 1 && context) this.publish(this.writeUncertainty(context),this.primitive(true));
+                for (const name of names) this.writeProperty(base,name,value,true,mode,context,receiver);
+            }
         });
     }
     private proxyReadEffects(owner:ObjectOwner,key:SourcePropertyKey|null,trap:"get"|"has"|"ownKeys"|"getOwnPropertyDescriptor",context?:ts.Node,receiverInput?:Cell):Cell {
@@ -5194,6 +5199,12 @@ class SourceValueFlow {
         const selected=new Set<string>();let rule!:Rule;
         rule=this.rule([descriptors],()=>{for(const atom of descriptors.values){
             const owner=this.ordinaryOwner(atom);
+            // ObjectDefineProperties (20.1.2.3.1) on a primitive: ToObject
+            // throws for undefined and null; a Boolean, Number, BigInt or
+            // Symbol wrapper owns nothing; a String's own values are Strings,
+            // whose ToPropertyDescriptor throws. None defines a property (the
+            // call site already publishes the TypeError).
+            if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")continue;
             if(!owner){if(atom.tag!=="pending-source")this.writeProperty(base,null,this.empty,true,"define",context);continue;}
             this.watch(rule,owner.shape);
             if(this.opaqueShape(owner,context))this.writeProperty(base,null,this.empty,true,"define",context);
@@ -5760,22 +5771,28 @@ class SourceValueFlow {
                 // never name `index` or `groups`).
                 if(this.opaqueShape(owner,context)||!key&&this.hasUnknownPropertyDefinitions(owner)){if(owner.proxy)incomplete(atom);incomplete();continue;}
                 const names=key?keys!:this.ownerKeys(owner,rule);if(names===undefined)continue;if(names===null){incomplete();continue;}
-                if(key&&names.some(name=>this.unknownDefinitionMayContain(owner,name,rule))){if(owner.proxy)incomplete(atom);incomplete();continue;}
+                // A definition under an unknown key whose domain may contain the
+                // queried key supplies its value (the key's field borrows the
+                // unknown-key location), an accessor defined under an unknown
+                // key, or nothing: the descriptor is built from those, and the
+                // property may be absent. A Proxy's trap stays unknown.
+                const unknownDefinition=!!key&&names.some(name=>this.unknownDefinitionMayContain(owner,name,rule));
+                if(unknownDefinition&&owner.proxy){incomplete(atom);incomplete();continue;}
                 // Intrinsic/function metadata and exotic own-key collections
                 // stay incomplete until represented by the shared owner graph.
                 if(!key && atom.tag!=="object"){if(atom.tag==="builtin"||atom.tag==="intrinsic"||atom.tag==="operation")nativeMembers();else incomplete();}
                 for(const name of names){
                     if(name===null){incomplete();continue;}
                     const presence=this.propertyPresence(owner,name,context);this.watch(rule,presence);
-                    if(!presence.values.nonempty)continue;
+                    if(!presence.values.nonempty&&!unknownDefinition)continue;
                     const data=this.captureRead(this.dataProperty(owner,name),context);this.watch(rule,data);
-                    const accessor=owner.accessors.get(name);
+                    const accessor=owner.accessors.get(name),unknownAccessor=unknownDefinition?owner.accessors.get(null):undefined;
                     const present=presence.values.has(this.primitive(true));
-                    if(!present && !data.values.nonempty && !accessor){
+                    if(!present && !data.values.nonempty && !accessor && !unknownAccessor && !unknownDefinition){
                         if(key && atom.tag==="object")this.publish(result,this.primitive(undefined));
                         continue;
                     }
-                    if(key && presence.values.has(this.primitive(false)))this.publish(result,this.primitive(undefined));
+                    if(key && (presence.values.has(this.primitive(false))||unknownDefinition))this.publish(result,this.primitive(undefined));
                     let entries=records.get(owner);if(!entries){entries=new Map();records.set(owner,entries);}
                     let record=entries.get(name);
                     if(!record){
@@ -5783,10 +5800,10 @@ class SourceValueFlow {
                         const value=this.newCell();this.publish(value,{tag:"object",owner:descriptor});record={value,owner:descriptor};entries.set(name,record);
                         for(const attribute of ["enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
                     }
-                    if(accessor){
-                        for(const kind of ["get","set"] as const){const value=this.captureRead(accessor[kind],context);this.watch(rule,value);this.defineField(record.owner,kind,value);}
+                    for(const slots of [accessor,unknownAccessor])if(slots){
+                        for(const kind of ["get","set"] as const){const value=this.captureRead(slots[kind],context);this.watch(rule,value);this.defineField(record.owner,kind,value);}
                     }
-                    if(data.values.nonempty || !accessor){
+                    if(data.values.nonempty || !accessor&&!unknownAccessor || unknownDefinition){
                         this.defineField(record.owner,"value",data);
                         this.defineBooleanField(record.owner,"writable");
                     }
@@ -10962,9 +10979,14 @@ class SourceValueFlow {
                         const count=descriptor.kind==="RANDOM"?0:descriptor.kind==="UNARY"||descriptor.kind==="BINARY"?descriptor.length:argv.length;
                         const converted=this.convertList(Array.from({length:count},(_,index)=>argument(index)??omittedArgument),node,"number");
                         for(const input of converted)this.watchText(rule,input);
-                        if(converted.some(input=>this.primitiveState(input,rule,true).pending))continue;
-                        if(converted.some(input=>{const proof=this.primitiveChoiceProof(input);return proof.primitiveComplete&&!proof.values.length})){this.publish(result,this.abrupt);continue;}
+                        // The result is a Number whatever the operands' values,
+                        // so it does not wait for them: an operand fed back
+                        // through a loop (`state = Math.imul(state, k) + c`)
+                        // would otherwise never settle. A call whose every
+                        // conversion completes abruptly also completes abruptly.
                         let value=this.numericValues.get(KIND_NUMBER);if(!value){value={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,value);}this.publish(result,value);
+                        if(converted.some(input=>this.primitiveState(input,rule,true).pending))continue;
+                        if(converted.some(input=>{const proof=this.primitiveChoiceProof(input);return proof.primitiveComplete&&!proof.values.length}))this.publish(result,this.abrupt);
                         continue;
                     }
                     if(atom.tag==="operation"&&atom.operation.startsWith("callback-timer:")){
@@ -12002,7 +12024,9 @@ class SourceValueFlow {
                 // Unresolved external bindings are value inputs, rather than
                 // owner absence dependencies. Wake their guarded mutations
                 // before sealing any contextual own-location absence.
-                for(const [node,cell]of this.cells)if(ts.isIdentifier(node)&&!cell.values.nonempty&&this.isAmbientIdentifier(node)){
+                // A property name, label or accessor name is no reference: an
+                // expression query may still have made a cell for it.
+                for(const [node,cell]of this.cells)if(ts.isIdentifier(node)&&!cell.values.nonempty&&!this.propertyNamePosition(node)&&this.isAmbientIdentifier(node)){
                     const absent=this.absentAmbientReference(node,cell);
                     if(absent==="unresolvable")changed=true;
                     else if(absent){this.publish(absent,this.unknown);changed=true;}
@@ -12022,7 +12046,7 @@ class SourceValueFlow {
             // caller after the presence closure (a Function constructor's or
             // eval's source discovered later) follows the same unresolvable
             // name rule before any empty fact is sealed as unknown.
-            for(const [node,cell]of this.cells)if(ts.isIdentifier(node)&&!cell.values.nonempty&&this.isAmbientIdentifier(node)&&this.absentAmbientReference(node,cell)==="unresolvable")changed=true;
+            for(const [node,cell]of this.cells)if(ts.isIdentifier(node)&&!cell.values.nonempty&&!this.propertyNamePosition(node)&&this.isAmbientIdentifier(node)&&this.absentAmbientReference(node,cell)==="unresolvable")changed=true;
             if(changed)continue;
             for (const cell of this.exceptionCells) if (!cell.values.nonempty) {this.publish(cell, this.abrupt); changed = true;}
             for (const cell of this.accessorSlots) if (!cell.values.nonempty) {this.publish(cell, this.primitive(undefined)); changed = true;}
