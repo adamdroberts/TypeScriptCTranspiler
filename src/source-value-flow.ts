@@ -3683,10 +3683,16 @@ class SourceValueFlow {
         for(const[key,field]of owner.fields)if(!this.ownerRealms.has(owner)||typeof key!=="string"||!this.immutableGlobalBinding(key))this.borrowUnknownProperty(record,key,field);
         this.publish(owner.shape,{tag:"descriptor",identity:record});
         const current=record;
-        this.rule([algorithm,owner.shape],()=>{
+        // An Array exotic object (a builtin Array construction or an Array
+        // subclass instance) defines, sets and deletes every key but
+        // "length" by the ordinary algorithms (ES2026 10.4.2.1
+        // [[DefineOwnProperty]]: an array index only also raises "length"),
+        // which run no user code; only ArraySetLength converts the value.
+        let rule!:Rule;rule=this.rule([algorithm,owner.shape,keys],()=>{
             if(!algorithm.values.nonempty)return;
             const ordinary=algorithm.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"));
-            for(const event of current.events.values())if(!ordinary){
+            const array=owner.nativeInstance==="Array"&&!owner.proxy,lengthKey=array&&this.keyMayContain(current.keys,"length",rule);
+            for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))){
                 const context=event.context??this.ownerCreations.get(owner);
                 if(context){
                     this.copy(this.executionOrigins(context),owner.shape);

@@ -77,6 +77,31 @@ test('global object properties share Object Environment locations and retain unk
   expect(opaque.some(call=>call.choices===null)).toBe(true);
  }finally{await rm(directory,{recursive:true,force:true});}
 });
+test('Array exotic constructions take unknown non-length keys by the ordinary algorithms',async()=>{
+ // ES2026 10.4.2.1: an Array's [[DefineOwnProperty]] runs no user code for
+ // any key but "length", so an unknown index write, delete or species
+ // construction leaves an uncalled global function uncalled; a key that may
+ // be "length" converts its value (ArraySetLength) and stays opaque.
+ const run='function run(body){return eval(body);}';
+ const lengthKey='String.fromCharCode(Math.floor(Math.random()*2)+108,101,110,103,116,104)';
+ const exact=[
+  {name:'species',source:run+'var a=[1];a.constructor={};a.constructor[Symbol.species]=function(len){return new Array(0);};var r=a.filter(function(){return true;});print(run("109;"));',value:'109;'},
+  {name:'index',source:run+'var a=new Array(0);a[Math.floor(Math.random())]=1;print(run("89;"));',value:'89;'},
+  {name:'subclass',source:run+'class A extends Array{}var a=new A(0);a[Math.floor(Math.random())]=1;print(run("131;"));',value:'131;'},
+  {name:'delete',source:run+'var a=new Array(0);delete a['+lengthKey+'];print(run("139;"));',value:'139;'},
+ ];
+ const directory=await mkdtemp(join(tmpdir(),'tsc2c-array-exotic-keys-'));
+ try{
+  for(const item of exact){
+   expect({name:item.name,stdout:reference(item.source)}).toEqual({name:item.name,stdout:item.value.slice(0,-1)+'\n'});
+   const calls=await invocations(directory,item.name,item.source);
+   expect({name:item.name,choices:calls.map(call=>call.choices)}).toEqual({name:item.name,choices:[[item.value]]});
+  }
+  const length=run+'var a=new Array(0);a['+lengthKey+']={valueOf(){return 0;}};print(run("137;"));';
+  expect(reference(length)).toBe('137\n');
+  expect((await invocations(directory,'length',length)).map(call=>call.choices)).toEqual([null]);
+ }finally{await rm(directory,{recursive:true,force:true});}
+});
 function program():string {
  const depth=256;
  return prelude+[...cases,...pureCases].map(item=>'{'+item.source+'}').join('\n')+'\n'+
