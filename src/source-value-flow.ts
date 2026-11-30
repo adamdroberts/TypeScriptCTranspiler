@@ -3914,14 +3914,14 @@ class SourceValueFlow {
     private defineBooleanField(owner:ObjectOwner,key:string): void {
         this.publish(this.booleanResult,this.primitive(false));this.publish(this.booleanResult,this.primitive(true));this.defineField(owner,key,this.booleanResult);
     }
-    private defineAccessor(owner:ObjectOwner,key:SourcePropertyKey|null,kind:"get"|"set",value:Cell,context?:ts.Node): void {
+    private defineAccessor(owner:ObjectOwner,key:SourcePropertyKey|null,kind:"get"|"set",value:Cell,context?:ts.Node,keys?:Cell): void {
         if(owner.immutableOwn){const handler=context&&this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context!,"TypeError"));return;}
         let accessor=owner.accessors.get(key);
         if(!accessor){accessor={get:this.newCell(),set:this.newCell()};this.accessorSlots.add(accessor.get);this.accessorSlots.add(accessor.set);owner.accessors.set(key,accessor);this.publish(owner.shape,{tag:"descriptor",identity:accessor});}
         if(context){this.accessorDefinitions.set(accessor.get,context);this.accessorDefinitions.set(accessor.set,context);}
         if(context&&(ts.isGetAccessorDeclaration(context)||ts.isSetAccessorDeclaration(context)))this.copy(value,accessor[kind]);
         else this.copyWrite(value,accessor[kind],context);
-        if(key===null)this.recordUnknownProperty(owner,"define",context);
+        if(key===null)this.recordUnknownProperty(owner,"define",context,keys);
         else {if(context&&(ts.isGetAccessorDeclaration(context)||ts.isSetAccessorDeclaration(context))){const location=this.ownPresence(owner,key);location.initial=true;this.publish(location.enumerable,this.primitive(true));}this.publish(this.presence(owner,key),this.primitive(true));}
         if (typeof key === "symbol" && this.freshSymbols.has(key)) this.publish(this.presence(owner,key),this.primitive(false));
     }
@@ -5172,16 +5172,19 @@ class SourceValueFlow {
             const keys = this.propertyKeys(key, rule, context);
             if (keys === undefined) return;
             const names:readonly(SourcePropertyKey|null)[]=keys ?? [null];
+            // An unknown key keeps its ToPropertyKey domain, as a computed
+            // write's does, so the definition's key set stays bounded.
+            const unknownKeys=keys===null?this.primitiveConversion(key,context):undefined;
             const accessor=getterPresent.values.has(this.primitive(true))||setterPresent.values.has(this.primitive(true));
             const data=getterPresent.values.has(this.primitive(false))&&setterPresent.values.has(this.primitive(false));
             for(const name of names){
                 if(name!==null)for(const atom of base.values){const owner=this.ordinaryOwner(atom);if(owner){this.copy(enumerable.value,this.ownPresence(owner,name).enumerable);if(data&&(writable.present.values.has(this.primitive(false))||writableValue.values.has(this.primitive(false))))this.markReadonly(owner,name);}}
                 if(accessor){for(const atom of base.values){const owner=this.ordinaryOwner(atom);
-                    if(owner){this.defineAccessor(owner,name,"get",getter,context);this.defineAccessor(owner,name,"set",setter,context);if(name!==null){this.recordPropertyWrite(owner,name,context,base,base,"define",getter);this.recordPropertyWrite(owner,name,context,base,base,"define",setter);}}
+                    if(owner){this.defineAccessor(owner,name,"get",getter,context,unknownKeys);this.defineAccessor(owner,name,"set",setter,context,unknownKeys);if(name!==null){this.recordPropertyWrite(owner,name,context,base,base,"define",getter);this.recordPropertyWrite(owner,name,context,base,base,"define",setter);}}
                     else if(atom.tag==="unknown"||atom.tag==="opaque-object") {this.publish(this.globalMutation,this.unknown);this.opaqueEffect(context);}
                     else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source"){const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context!));}
                 }}
-                if(data&&getter.values.nonempty&&setter.values.nonempty)this.writeProperty(base,name,value,true,"define",context);
+                if(data&&getter.values.nonempty&&setter.values.nonempty)this.writeProperty(base,name,value,true,"define",context,base,unknownKeys);
             }
         });
     }

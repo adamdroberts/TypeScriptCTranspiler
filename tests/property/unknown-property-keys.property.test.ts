@@ -89,6 +89,8 @@ test('Array exotic constructions take unknown non-length keys by the ordinary al
   {name:'index',source:run+'var a=new Array(0);a[Math.floor(Math.random())]=1;print(run("89;"));',value:'89;'},
   {name:'subclass',source:run+'class A extends Array{}var a=new A(0);a[Math.floor(Math.random())]=1;print(run("131;"));',value:'131;'},
   {name:'delete',source:run+'var a=new Array(0);delete a['+lengthKey+'];print(run("139;"));',value:'139;'},
+  {name:'define-data',source:run+'var a=new Array(0);Object.defineProperty(a,Math.floor(Math.random()),{value:1});print(run("97;"));',value:'97;'},
+  {name:'define-accessor',source:run+'var a=new Array(0);Object.defineProperty(a,Math.floor(Math.random()),{get:function(){return 1;}});print(run("149;"));',value:'149;'},
  ];
  const directory=await mkdtemp(join(tmpdir(),'tsc2c-array-exotic-keys-'));
  try{
@@ -100,6 +102,9 @@ test('Array exotic constructions take unknown non-length keys by the ordinary al
   const length=run+'var a=new Array(0);a['+lengthKey+']={valueOf(){return 0;}};print(run("137;"));';
   expect(reference(length)).toBe('137\n');
   expect((await invocations(directory,'length',length)).map(call=>call.choices)).toEqual([null]);
+  const defineLength=run+'var a=new Array(0);Object.defineProperty(a,'+lengthKey+',{value:{valueOf(){return 0;}}});print(run("151;"));';
+  expect(reference(defineLength)).toBe('151\n');
+  expect((await invocations(directory,'define-length',defineLength)).map(call=>call.choices)).toEqual([null]);
  }finally{await rm(directory,{recursive:true,force:true});}
 });
 function program():string {
