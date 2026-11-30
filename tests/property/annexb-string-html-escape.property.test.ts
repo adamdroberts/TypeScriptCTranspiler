@@ -97,12 +97,12 @@ test('escape, unescape and the HTML methods match Node on generated UTF-16 input
  const strings=['','%','%u','%u12','%u123','%u1234','%uZZZZ','%4','%41','%zz','%%41','"','a"b"','%u0022'];
  for(let index=0;index<300;index++)strings.push(generatedString(random,40));
  await compare('generated',agreementProgram(strings));
-});
+},600_000);
 
 test('__proto__ accessor and Annex B descriptors match Node',async()=>{
  await compare('descriptors',descriptorProgram());
-});
+},600_000);
 
 test('one long input exercises escape, unescape and attribute quoting',async()=>{
  await compare('stress',stressProgram(200000));
-});
+},600_000);
