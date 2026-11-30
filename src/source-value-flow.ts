@@ -722,6 +722,10 @@ const CAPTURE_ORIGIN_BOUND = 32;
  * list, and a boolean result is either boolean. It also bounds the steps of a
  * search for one normal completion (primitiveCompletions). */
 const PRIMITIVE_CHOICE_PRODUCT_LIMIT = 65_536;
+/** Tuples one text operation evaluates when a pending guard looks for an
+ * already-known satisfying value (a cost bound on an optimistic check:
+ * fewer tuples only defer the branch to its complete proof). */
+const KNOWN_PRIMITIVE_TUPLES = 64;
 /** Distinct values one loop counter update may store before it keeps only
  * its Number category (fail closed): a counter whose condition never stops
  * its steps (`i !== 0.5`) would otherwise grow without bound. Every exact
@@ -735,6 +739,13 @@ const LOOP_COUNTER_VALUE_LIMIT = 512;
  * [[Construct]] does, NewTarget being the active function (ES2026 20.5.1.1
  * Error, 20.5.6.1.1 NativeError, 20.5.7.1.1 AggregateError). */
 const CALL_CONSTRUCTS:ReadonlySet<string>=new Set(["Error","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError","AggregateError"]);
+/** ECMA-262 constructors whose prototype object the analysis leaves native.
+ * Each owns `prototype` as a non-writable, non-configurable data property
+ * (ES2026 21.4.3.3 Date, 25.3.3.1 DataView, 25.1.5.2 ArrayBuffer, 25.2.4.2
+ * SharedArrayBuffer, 24.3.2.1 WeakMap, 24.4.2.1 WeakSet, 26.1.2.1 WeakRef,
+ * 26.2.2.1 FinalizationRegistry), so a read of it never reaches
+ * %Function.prototype%: its value is the native intrinsic. */
+const NATIVE_PROTOTYPE_CONSTRUCTORS:ReadonlySet<string>=new Set(["Date","DataView","ArrayBuffer","SharedArrayBuffer","WeakMap","WeakSet","WeakRef","FinalizationRegistry"]);
 /** The own properties an instance a builtin constructor creates may have
  * natively: an Error's message and cause (ES2026 20.5.1.1, InstallErrorCause)
  * and the host's stack, an AggregateError's errors; the instances of these
@@ -1900,27 +1911,56 @@ class SourceValueFlow {
         this.executionGuards.set(node,guards);return guards;
     }
     private guardSatisfiedByKnownValue(guard: {condition: Cell; truthy: boolean}): boolean {
-        for (const atom of guard.condition.values) {
-            if (atom.tag === "primitive") { if (!!atom.value === guard.truthy) return true; }
-            else if (guard.truthy && (atom.tag === "object" || atom.tag === "function")) return true;
-            else if (atom.tag === "text-operation") {
-                // Part choices combine independently, so a tuple of already
-                // known part values is one of the operation's final results.
-                const known = atom.parts.map(part => [...part.values].flatMap(value => value.tag === "primitive" ? [value.value] : []));
-                if (!known.length || known.some(values => !values.length)) continue;
-                let tuples: Primitive[][] = [[]];
-                for (const values of known) {
-                    tuples = tuples.flatMap(tuple => values.map(value => [...tuple, value]));
-                    if (tuples.length > 64) break;
-                }
-                for (const tuple of tuples) {
-                    if (tuple.length !== known.length) continue;
-                    const outcome = this.evaluatePrimitiveTuple(atom, tuple);
-                    if (outcome.kind === "normal" && !!outcome.value === guard.truthy) return true;
+        if (guard.truthy && [...guard.condition.values].some(atom => atom.tag === "object" || atom.tag === "function")) return true;
+        return this.knownPrimitives(guard.condition).some(value => !!value === guard.truthy);
+    }
+    /** Primitive values a cell already has for certain: its primitive atoms
+     * and each text operation's normal result on a tuple of its parts'
+     * already-known values, through any depth of operations. A cell is open
+     * when it already holds a value the analysis does not pin down (an
+     * unresolved atom, or an operation on such a part); a Boolean-valued
+     * operation over parts that each already have a value, one of them open,
+     * already has both results (the complete proof's `booleanResult`). Facts
+     * only grow, so each is one of the cell's final values. A part met again
+     * on its own operand path (a branch whose result feeds its own guard)
+     * contributes nothing yet, which keeps the set a subset. */
+    private knownPrimitives(root: Cell): readonly Primitive[] {
+        const known = new Map<Cell, {values: readonly Primitive[]; open: boolean}>(), active = new Set<Cell>();
+        const pending = [{cell: root, finish: false}];
+        while (pending.length) {
+            const task = pending.pop()!;
+            if (known.has(task.cell)) continue;
+            if (!task.finish) {
+                if (active.has(task.cell)) continue;
+                active.add(task.cell); pending.push({cell: task.cell, finish: true});
+                for (const atom of task.cell.values) if (atom.tag === "text-operation") for (const part of atom.parts) pending.push({cell: part, finish: false});
+                continue;
+            }
+            active.delete(task.cell);
+            const values = new Map<Atom, Primitive>();
+            let open = false;
+            for (const atom of task.cell.values) {
+                if (atom.tag === "primitive") values.set(atom, atom.value);
+                else if (atom.tag === "non-string" || atom.tag === "unknown-string" || atom.tag === "unknown") open = true;
+                else if (atom.tag === "text-operation") {
+                    const parts = atom.parts.map(part => known.get(part) ?? {values: [], open: false});
+                    if (parts.some(part => !part.values.length && !part.open)) continue;
+                    if (parts.some(part => part.open)) {
+                        if (atom.operation === "numeric" && atom.numeric!.result === "boolean") {values.set(this.primitive(false), false); values.set(this.primitive(true), true);}
+                        else open = true;
+                        continue;
+                    }
+                    const operands = parts.map(part => part.values);
+                    if (operands.reduce((total, choices) => total * choices.length, 1) > KNOWN_PRIMITIVE_TUPLES) continue;
+                    for (const tuple of sourceChoiceTuples(operands)) {
+                        const outcome = this.evaluatePrimitiveTuple(atom, tuple);
+                        if (outcome.kind === "normal") values.set(this.primitive(outcome.value), outcome.value);
+                    }
                 }
             }
+            known.set(task.cell, {values: [...values.values()], open});
         }
-        return false;
+        return known.get(root)?.values ?? [];
     }
     private guardsAllow(guards: readonly {condition: Cell; truthy: boolean}[], rule: Rule): boolean {
         for (const guard of guards) {
@@ -6053,6 +6093,7 @@ class SourceValueFlow {
                     this.publish(value,this.primitive("JSON"));this.defineField(fields,tag,value);
                 }
                 if (descriptor.normalResult !== "not-callable") fields.prototype = this.callablePrototype("ordinary");
+                if(NATIVE_PROTOTYPE_CONSTRUCTORS.has(key)){this.ownPresence(fields,"prototype").initial=true;this.markReadonly(fields,"prototype");}
                 if(runtimeErrorKinds.has(key)){this.defineField(fields,"prototype",this.errorPrototype(key));if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
                 if(key==="Object")this.defineField(fields,"prototype",this.objectPrototype());
                 if(key==="Array"){
@@ -9620,11 +9661,14 @@ class SourceValueFlow {
         }
         return result;
     }
-    /** Inside the taken branch of `x === L` (L a primitive literal), a read of
-     * x yields exactly L when x cannot change between the test and the read:
+    /** Where `x === L` is known true (L a primitive literal), a read of x
+     * yields exactly L when x cannot change between the test and the read:
      * a non-ambient local binding with no write sites (or a const), in a
      * function without direct eval, `with`, or sloppy `arguments` aliasing of
-     * a parameter. `x === 0` also admits -0. */
+     * a parameter. `x === 0` also admits -0. The test is known true in the
+     * taken branch of a condition that implies it, and known false in the
+     * other branch: `if`/`?:` arms, the right operand of `&&` (left true)
+     * and `||` (left false), with `!` and `!==` swapping the sides. */
     private strictEqualityRefinement(node:ts.Identifier):readonly Atom[]|null {
         const symbol=this.bindingSymbol(node),declaration=symbol?.valueDeclaration;
         if(!symbol||!declaration||declaration.getSourceFile()!==node.getSourceFile())return null;
@@ -9642,10 +9686,14 @@ class SourceValueFlow {
             return null;
         };
         const sameBinding=(expression:ts.Expression):boolean=>{const value=unwrap(expression);return ts.isIdentifier(value)&&this.bindingSymbol(value)===symbol;};
-        const proven=(condition:ts.Expression):readonly Atom[]|null=>{
+        // The literal x equals wherever `condition` evaluates to `truthy`.
+        const proven=(condition:ts.Expression,truthy:boolean):readonly Atom[]|null=>{
             const value=unwrap(condition);
-            if(ts.isBinaryExpression(value)&&value.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken)return proven(value.left)??proven(value.right);
-            if(ts.isBinaryExpression(value)&&value.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken){
+            if(ts.isPrefixUnaryExpression(value)&&value.operator===ts.SyntaxKind.ExclamationToken)return proven(value.operand,!truthy);
+            if(!ts.isBinaryExpression(value))return null;
+            const operator=value.operatorToken.kind;
+            if(operator===(truthy?ts.SyntaxKind.AmpersandAmpersandToken:ts.SyntaxKind.BarBarToken))return proven(value.left,truthy)??proven(value.right,truthy);
+            if(operator===(truthy?ts.SyntaxKind.EqualsEqualsEqualsToken:ts.SyntaxKind.ExclamationEqualsEqualsToken)){
                 if(sameBinding(value.left))return literal(value.right);
                 if(sameBinding(value.right))return literal(value.left);
             }
@@ -9654,9 +9702,10 @@ class SourceValueFlow {
         for(let child:ts.Node=node,parent=node.parent;parent;child=parent,parent=parent.parent){
             if(functionNode(parent))break;
             let refined:readonly Atom[]|null=null;
-            if(ts.isIfStatement(parent)&&child===parent.thenStatement)refined=proven(parent.expression);
-            else if(ts.isConditionalExpression(parent)&&child===parent.whenTrue)refined=proven(parent.condition);
-            else if(ts.isBinaryExpression(parent)&&parent.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken&&child===parent.right)refined=proven(parent.left);
+            if(ts.isIfStatement(parent)&&child!==parent.expression)refined=proven(parent.expression,child===parent.thenStatement);
+            else if(ts.isConditionalExpression(parent)&&child!==parent.condition)refined=proven(parent.condition,child===parent.whenTrue);
+            else if(ts.isBinaryExpression(parent)&&child===parent.right&&parent.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken)refined=proven(parent.left,true);
+            else if(ts.isBinaryExpression(parent)&&child===parent.right&&parent.operatorToken.kind===ts.SyntaxKind.BarBarToken)refined=proven(parent.left,false);
             if(refined)return this.refinementBlocked(declaration)?null:refined;
         }
         return null;
