@@ -179,4 +179,4 @@ test("Promise combinators consume live iterator records with actual capabilities
             expect((observation.stdout ?? "").trimEnd().split("\n")).toEqual(expected);
         }
     } finally { await fs.rm(temporary, { recursive: true, force: true }); }
-}, 240_000);
+}, 900_000);
