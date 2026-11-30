@@ -59,6 +59,9 @@ export function sourceBindingTarget(checker: ts.TypeChecker, symbol: ts.Symbol |
         if (seen.has(symbol)) return { symbol: undefined, namespace };
         seen.add(symbol);
         namespace ||= (symbol.declarations ?? []).some(declaration => ts.isNamespaceImport(declaration) || ts.isNamespaceExport(declaration));
+        // An alias with no declaration has no target the checker can resolve
+        // (getImmediateAliasedSymbol asserts on it): no binding is known.
+        if (!symbol.declarations?.length) return { symbol: undefined, namespace };
         symbol = checker.getImmediateAliasedSymbol(symbol);
     }
     return { symbol, namespace };

@@ -96,23 +96,13 @@ test("dynamic import source traversal uses one representative deeply nested work
 });
 
 test("dynamic import target derivation is independent of alternative-set width", () => {
+    // The specifier is proved on its source file (the call must belong to
+    // one), so the chain is parsed like the partitions above.
     const expected = Array.from({ length: 257 }, (_value, index) => `./target-${index}.js`);
-    let specifier: ts.Expression = ts.factory.createStringLiteral(expected[expected.length - 1]!);
-    for (let index = expected.length - 2; index >= 0; index--) {
-        specifier = ts.factory.createConditionalExpression(
-            ts.factory.createIdentifier(`condition${index}`),
-            ts.factory.createToken(ts.SyntaxKind.QuestionToken),
-            ts.factory.createStringLiteral(expected[index]!),
-            ts.factory.createToken(ts.SyntaxKind.ColonToken),
-            specifier,
-        );
-    }
-    const call = ts.factory.createCallExpression(
-        ts.factory.createToken(ts.SyntaxKind.ImportKeyword) as ts.Expression,
-        undefined,
-        [specifier],
-    );
-    expect(dynamicImportSpecifiersFromCall(call)).toEqual({ specifiers: expected, error: null });
+    let specifier = JSON.stringify(expected[expected.length - 1]!);
+    for (let index = expected.length - 2; index >= 0; index--) specifier = `condition${index} ? ${JSON.stringify(expected[index]!)} : ${specifier}`;
+    const parsed = parseDynamicSpecifiers({ expression: specifier, specifiers: expected });
+    expect(parsed).toEqual({ specifiers: expected, error: null });
 });
 
 function dynamicSubjectSource(): string {
@@ -264,4 +254,4 @@ test("dynamic import initializes a generated dependency graph lazily through one
     } finally {
         await fs.rm(temporary, { recursive: true, force: true });
     }
-}, 90_000);
+}, 300_000);

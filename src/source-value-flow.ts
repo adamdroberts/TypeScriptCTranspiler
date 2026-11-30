@@ -3007,6 +3007,11 @@ class SourceValueFlow {
         // A Realm global reference of indirectly evaluated code has no lexical
         // declaration around its caller.
         if(this.evaluationGlobalTargets.has(node))return undefined;
+        // A property, method or accessor name, a label or a qualified name's
+        // member denotes no binding. Asking the checker for its symbol would
+        // resolve the property, inferring its base's type (recursively along
+        // a long `var a1 = a0; var a2 = a1; ...` chain).
+        if(this.propertyNamePosition(node))return undefined;
         // Ordinary checker lookup stops at with. Resolve the declarative
         // fallback separately; object-record candidates remain graph edges.
         return this.functionBindingSymbol(node)??this.parameterScopeSymbol(node,sourceBindingTarget(this.checker, declarativeSourceBindingSymbol(this.checker, node)).symbol);
