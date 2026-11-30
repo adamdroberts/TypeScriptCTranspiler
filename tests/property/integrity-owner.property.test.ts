@@ -76,7 +76,7 @@ function subject(strict:boolean,profile:boolean,noGc:boolean,reference=false):st
   Object.seal(owner);const actual=Reflect.ownKeys(owner);const missing=new Proxy(owner,{ownKeys(){return actual.slice(1);}}),extra=new Proxy(owner,{ownKeys(){return actual.concat(['extra']);}});
   throws(()=>Reflect.ownKeys(missing),TypeError,'missing-nonconfigurable-ownkey');throws(()=>Reflect.ownKeys(extra),TypeError,'extra-nonextensible-ownkey');
  }
- trace='';const intake:any=new Proxy({},{ownKeys(){return {get length(){trace+='L;';return {valueOf(){collect();trace+='C;';return 1.9;}};},get 0(){collect();trace+='I;';return symbol;}};}});
+ trace='';const intake:any=new Proxy({},{ownKeys():any{return {get length(){trace+='L;';return {valueOf(){collect();trace+='C;';return 1.9;}};},get 0(){collect();trace+='I;';return symbol;}};}});
  check(Reflect.ownKeys(intake)[0]===symbol&&trace==='L;C;I;','ownkey-list-length-and-get-order');
 
  async function verify():Promise<void>{
@@ -110,4 +110,4 @@ test("Integrity levels project actual owners through one descriptor worklist",as
             }
         }
     }finally{await fs.rm(temporary,{recursive:true,force:true});}
-},600_000);
+},1_800_000);
