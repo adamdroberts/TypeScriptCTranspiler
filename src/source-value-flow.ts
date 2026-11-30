@@ -5432,15 +5432,25 @@ class SourceValueFlow {
         // With an incomplete key List, an ordinary object's values are still
         // its string-keyed property values read by [[Get]] (accessors run),
         // and its entries fresh [key, value] pairs of them.
-        let ordinaryValues:Cell|undefined;
-        const ordinaryElements=():Cell=>{
-            if(!ordinaryValues){
-                const key=this.newCell();this.publish(key,this.unknownString);
+        // An owner whose only unknown keys are numeric (an array's elements
+        // at unknown indices) lists them as ToString of some Number, so a
+        // later computed read by such a key reads index keys, not every key.
+        const ordinaryValues=new Map<boolean,Cell>();
+        const ordinaryElements=(indexed=false):Cell=>{
+            let elements=ordinaryValues.get(indexed);
+            if(!elements){
+                const key=this.newCell();this.publish(key,indexed?this.indexKeyText():this.unknownString);
                 const read=this.computedProperty(objects,key,context);
-                if(projection==="entries"){const pair=this.newCell();this.copy(key,pair);this.copy(read,pair);ordinaryValues=this.arrayOfValues(context,"entry",pair);}
-                else ordinaryValues=read;
+                if(projection==="entries"){const pair=this.newCell();this.copy(key,pair);this.copy(read,pair);elements=this.arrayOfValues(context,indexed?"index-entry":"entry",pair);}
+                else elements=read;
+                ordinaryValues.set(indexed,elements);
             }
-            return ordinaryValues;
+            return elements;
+        };
+        const indexedIncomplete=():void=>{
+            if(projection==="names"||projection==="keys")this.publish(values,this.indexKeyText());
+            else this.copy(ordinaryElements(true),values);
+            this.publish(length,unknownNumber);
         };
         const incomplete=(effects:boolean,valuesKnown=false,ordinary=false):void=>{
             if((projection==="entries"||projection==="values")&&ordinary&&!effects)this.copy(ordinaryElements(),values);
@@ -5468,9 +5478,9 @@ class SourceValueFlow {
             const represented=algorithm?.values.has(this.primitive("ordinary"))||this.literalLists.has(source)||this.primitiveStringFields.has(source)||!!source.boxed;
             const names=this.ownerKeys(source,rule);if(names===undefined)continue;
             const opaqueAlgorithm=!!source.proxy||!!algorithm?.values.has(this.primitive("opaque"));
-            let uncertain=names===null||!represented||this.opaqueShape(source,context)||opaqueAlgorithm,pending=false,count=0;
+            let uncertain=names===null||!represented||this.opaqueShape(source,context)||opaqueAlgorithm,pending=false,count=0,indexed=false;
             for(const key of names??[]){
-                if(key===null){uncertain=true;continue;}
+                if(key===null){if(!uncertain&&this.numericUnknownKeys(source,rule))indexed=true;else uncertain=true;continue;}
                 if(kind!=="all"&&typeof key!==kind)continue;
                 const present=this.propertyPresence(source,key,context);this.watch(rule,present);
                 if(!present.values.nonempty){pending=true;continue;}
@@ -5517,9 +5527,19 @@ class SourceValueFlow {
                     }
                 }
                 incomplete(nested,valuesKnown);
-            }else if(uncertain)incomplete(false,false,true);else if(!pending)this.publish(length,this.primitive(count));
+            }else if(uncertain)incomplete(false,false,true);else if(indexed)indexedIncomplete();else if(!pending)this.publish(length,this.primitive(count));
         }});
         return result;
+    }
+    /** Whether every unknown-key definition of the owner has a numeric key
+     * domain (canonical numeric Strings only) and no accessor has an unknown
+     * key. */
+    private numericUnknownKeys(owner:ObjectOwner,rule:Rule):boolean {
+        if(owner.accessors.has(null))return false;
+        const record=this.unknownPropertyLocations.get(owner);if(!record)return false;
+        this.watch(rule,record.keys);
+        const domain=this.computedKeyDomain(record.keys);
+        return !!domain&&domain.keys.every(key=>typeof key==="string"&&String(Number(key))===key);
     }
     private reflectiveGet(target:Cell,key:Cell,receiver:Cell,context:ts.Node):Cell {
         let calls=this.reflectiveGets.get(context);if(!calls){calls=new Map();this.reflectiveGets.set(context,calls);}
@@ -6316,6 +6336,61 @@ class SourceValueFlow {
         });
         return output;
     }
+    /** RegExp.prototype[@@match] (ES2026 22.2.6.8) and [@@search]
+     * (22.2.6.12) on an ordinary object without [[RegExpMatcher]], through
+     * RegExpExec (22.2.7.1): the program's own exec is called with the
+     * string (invoked once for every receiver at the call site; its return
+     * is `returned`). Its result must be an Object or null, else TypeError.
+     * @@search saves lastIndex, sets it to +0, and restores the saved value,
+     * then reads the result's "index" (-1 for null). @@match converts
+     * flags; without "g" it returns exec's result, with "g" it sets
+     * lastIndex to +0 and collects ToString of each result's "0", setting
+     * lastIndex past an empty match (ToLength of the current lastIndex, then
+     * a Number), into a fresh Array (null when nothing matched). An exec that
+     * may be the intrinsic one (RegExpBuiltinExec's slot check), a value the
+     * analysis cannot see, or a non-callable keeps the receiver's escape. */
+    private readonly genericRegExpProtocols=new Map<ts.Node,Map<string,{receivers:Cell;result:Cell}>>();
+    private genericRegExpProtocol(name:"match"|"search",receiver:Cell,text:Cell,returned:Cell,context:ts.Node):{receivers:Cell;result:Cell} {
+        let calls=this.genericRegExpProtocols.get(context);if(!calls){calls=new Map();this.genericRegExpProtocols.set(context,calls);}
+        const signature=name+":"+receiver.id+":"+text.id+":"+returned.id,prior=calls.get(signature);if(prior)return prior;
+        const receivers=this.newCell(),result=this.newCell(),entry={receivers,result};calls.set(signature,entry);
+        const handler=this.exceptionHandlers.get(context);
+        const typeError=():void=>{this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));};
+        // RegExpExec's exec: a program callable runs above; anything else
+        // keeps the native escape of these receivers.
+        const exec=this.property(receivers,"exec",context);let escaped=false;
+        this.rule([exec],()=>{for(const atom of exec.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            const callable=atom.tag==="function";
+            if(!callable&&!escaped){escaped=true;this.publish(result,this.nativeUnknown);
+                if(handler){this.publish(handler,this.nativeException(context));this.copy(this.nativeThrown,handler);}
+                this.onActive(context,()=>this.escapeCallableArgument(receivers,context));}
+        }});
+        const results=this.newCell(),matched=this.newCell();
+        this.rule([returned],()=>{for(const atom of returned.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            if(atom===this.primitive(null))this.publish(results,atom);
+            else if(this.ordinaryOwner(atom)||atom.tag==="unknown"||atom.tag==="opaque-object"){this.publish(results,atom);this.publish(matched,atom);}
+            else if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")typeError();
+        }});
+        const zero=this.newCell();this.publish(zero,this.primitive(0));
+        if(name==="search"){
+            const previous=this.property(receivers,"lastIndex",context);
+            this.writeProperty(receivers,"lastIndex",zero,false,"set",context);
+            this.writeProperty(receivers,"lastIndex",previous,false,"set",context);
+            this.rule([results],()=>{if(results.values.has(this.primitive(null)))this.publish(result,this.primitive(-1));});
+            this.copy(this.property(matched,"index",context),result);
+            return entry;
+        }
+        const [flags]=this.convertList([this.property(receivers,"flags",context)],context,"text");this.watchText(this.rule([flags!],()=>{}),flags!);
+        this.copy(results,result);
+        this.writeProperty(receivers,"lastIndex",zero,false,"set",context);
+        const [matchText]=this.convertList([this.property(matched,"0",context)],context,"text");
+        this.coerceCell(this.property(receivers,"lastIndex",context),context,"length");
+        const next=this.newCell();this.publish(next,this.numberValue());this.writeProperty(receivers,"lastIndex",next,false,"set",context);
+        this.copy(this.arrayOfValues(context,"generic-match",matchText!),result);
+        return entry;
+    }
     /** A match result: an Array of unknown strings (or undefined for an
      * unmatched group) with index, input, groups and indices. */
     private readonly regexpIndexArrays=new Map<ts.Node,Atom>();
@@ -6456,10 +6531,11 @@ class SourceValueFlow {
         // unknown receiver's, or one an unknown effect may have replaced) is
         // not run here: reading it after this call's own unknown effect would
         // feed that effect back and widen every source. docs/todo.md records it.
+        let execReturned:Cell|undefined;
         if(name!=="toString"&&name!=="compile"){
             this.coerceCell(this.property(receiver,"lastIndex",context),context,"length");
             if(name!=="exec"&&name!=="split"){
-                const exec=this.property(receiver,"exec",context),callee=this.newCell(),returned=this.newCell();
+                const exec=this.property(receiver,"exec",context),callee=this.newCell(),returned=this.newCell();execReturned=returned;
                 this.rule([exec],()=>{for(const atom of exec.values)
                     if(!(atom.tag==="operation"&&atom.operation==="regexp-member:exec")&&atom.tag!=="primitive"&&atom.tag!=="non-string"&&atom.tag!=="unknown-string"&&atom.tag!=="text-operation"&&atom.tag!=="unknown")this.publish(callee,atom);});
                 this.invoke(context,callee,receiver,[{cell:text??omitted,spread:false}],returned);
@@ -6498,6 +6574,10 @@ class SourceValueFlow {
                 // model cannot see): the method reads the receiver's own and
                 // inherited members, so only code reachable from the receiver
                 // and arguments runs; the result is native.
+                if(owner&&!owner.proxy&&(name==="match"||name==="search")&&execReturned){
+                    const protocol=this.genericRegExpProtocol(name,receiver,text??omitted,execReturned,context);
+                    this.publish(protocol.receivers,atom);this.copy(protocol.result,result);continue;
+                }
                 if(owner||atom.tag==="unknown"||atom.tag==="opaque-object"){
                     // @@matchAll returns CreateRegExpStringIterator's object
                     // whenever it completes normally.
@@ -10771,6 +10851,14 @@ class SourceValueFlow {
                                             if(kind.strings)this.copy(this.regexpStringArray(node,"split"),result);
                                             if(kind.matches){this.publish(result,this.primitive(null));this.copy(this.regexpMatchResult(node,this.stringIndexValues()),result);this.copy(this.regexpStringArray(node,"matches"),result);}
                                             if(kind.iterator)this.copy(this.regexpStringIterator(node),result);
+                                        }else if(regexpMember==="match"||regexpMember==="matchAll"||regexpMember==="search"){
+                                            // No @@-method: S = ToString(O), rx = RegExpCreate(regexp,
+                                            // undefined or "g") and Invoke(rx, @@method, «S»)
+                                            // (22.1.3.13, .14, .23), as for a non-Object argument.
+                                            const [text]=this.convertList([invocation.receiver],node,"text"),flags=this.newCell();
+                                            this.publish(flags,regexpMember==="matchAll"?this.primitive("g"):this.primitive(undefined));
+                                            const rx=this.regexpConstruct(argument,flags,node,false),method=this.property(rx,this.wellKnownSymbols.get(regexpMember)!,node);
+                                            this.invoke(node,method,rx,[{cell:text!,spread:false}],result);
                                         }else this.publish(result,this.unknown);
                                         if(handler)this.publish(handler,this.nativeException(node));
                                         this.onActive(node,()=>{for(const actual of [invocation.receiver,...argv])this.escapeCallableArgument(actual,node);});
@@ -10840,7 +10928,15 @@ class SourceValueFlow {
                             if(kind.strings)this.copy(this.regexpStringArray(node,"split"),result);
                             if(kind.matches){this.publish(result,this.primitive(null));this.copy(this.regexpMatchResult(node,this.stringIndexValues()),result);this.copy(this.regexpStringArray(node,"matches"),result);}
                             if(kind.iterator)this.copy(this.regexpStringIterator(node),result);
-                        }else this.publish(result,this.unknown);
+                        }
+                        // match, matchAll and search return what the argument's
+                        // @@-method (or a new RegExp's) returns: with no unknown
+                        // input that method is a native or a program callable the
+                        // escape below invokes and whose return value it reaches,
+                        // so the result is a native value, as for the escape's own
+                        // receivers; an unknown input may be any code.
+                        else if(regexpMember&&!unknownArgument&&!unknownInput(invocation.receiver))this.publish(result,this.nativeUnknown);
+                        else this.publish(result,this.unknown);
                         // The receiver and arguments escape below: what their
                         // callables throw reaches nativeThrown, and the method
                         // throws native errors. An unknown one may throw anything.
