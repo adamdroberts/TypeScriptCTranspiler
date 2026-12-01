@@ -192,6 +192,21 @@ static tsc_array_t* weak_actuals(tsc_value_t first,tsc_value_t second,size_t cou
     (void)first_root;(void)second_root;return args;
 }
 static tsc_value_t weak_call(tsc_value_t function,tsc_value_t receiver,tsc_array_t* args){return tsc_value_apply_function(function,receiver,tsc_value_array(args));}
+/* An entry's key, value and token are boxed words that only the MARK_END
+ * ephemeron pass may follow. TSC_GC_MALLOC allocates from the traced kind,
+ * whose mark procedure decodes boxed words and would hold every key and value
+ * strongly, so entries come from the ordinary conservative kind: it still
+ * traces the raw next and held_root links, and never a boxed word. */
+static weak_entry_t* weak_entry_new(weak_collection_t* collection) {
+#ifndef TSC_NO_GC
+    weak_entry_t* entry=GC_MALLOC(sizeof(*entry));
+    if(!entry)tsc_panic("out of memory allocating weak collection entry");
+#else
+    weak_entry_t* entry=TSC_GC_MALLOC(sizeof(*entry));
+#endif
+    memset(entry,0,sizeof(*entry));entry->key=tsc_value_undefined();entry->value=tsc_value_undefined();entry->token=tsc_value_undefined();
+    entry->next=collection->entries;collection->entries=entry;return entry;
+}
 static weak_entry_t* weak_find(weak_collection_t* collection,tsc_value_t key) {
     for(weak_entry_t* entry=collection->entries;entry;entry=entry->next)
         if(!tsc_value_is_undefined(entry->key)&&entry->key==key)return entry;
@@ -201,7 +216,7 @@ static void weak_store(weak_collection_t* collection,tsc_value_t key,tsc_value_t
     weak_entry_t* entry=weak_find(collection,key);
     if(!entry) {
         for(entry=collection->entries;entry;entry=entry->next)if(tsc_value_is_undefined(entry->key)&&!entry->pending)break;
-        if(!entry){entry=TSC_GC_MALLOC(sizeof(*entry));memset(entry,0,sizeof(*entry));entry->token=tsc_value_undefined();entry->next=collection->entries;collection->entries=entry;}
+        if(!entry)entry=weak_entry_new(collection);
     }
     entry->key=key;entry->value=value;
 }
@@ -312,7 +327,7 @@ static tsc_value_t weak_member_apply(void* env,tsc_value_t receiver,tsc_array_t*
         void* volatile held_root=tsc_value_gc_root(held);void* volatile target_root=tsc_value_gc_root(target);void* volatile token_root=tsc_value_gc_root(token);
         weak_entry_t* entry=collection->entries;
         while(entry&&(!tsc_value_is_undefined(entry->key)||entry->pending))entry=entry->next;
-        if(!entry){entry=TSC_GC_MALLOC(sizeof(*entry));memset(entry,0,sizeof(*entry));entry->next=collection->entries;collection->entries=entry;}
+        if(!entry)entry=weak_entry_new(collection);
         entry->key=target;entry->value=held;entry->held_root=held_root;entry->token=token;entry->pending=false;
         (void)target_root;(void)token_root;return tsc_value_undefined();
     }
