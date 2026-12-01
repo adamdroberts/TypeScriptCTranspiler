@@ -12313,7 +12313,7 @@ class SourceValueFlow {
     /** Expression cells whose initializer (the rules that give them their
      * values) has not run yet. */
     private readonly uninitializedCells=new Set<Cell>();
-    private sealSourceValue(node:ts.Node,cell:Cell,guardedOnly=false):boolean {
+    private sealSourceValue(node:ts.Node,cell:Cell,guardedOnly=false,decidedGuardsOnly=false):boolean {
         if(cell.values.nonempty)return false;
         // A cell the seal pass itself created (a guard's or a choice proof's
         // operand) has not been initialized: it is empty only because its
@@ -12336,6 +12336,13 @@ class SourceValueFlow {
             this.publish(cell,this.abrupt);return true;
         }
         if(guardedOnly)return false;
+        // An expression whose guard has not settled is sealed only after
+        // every expression with settled guards: sealing those can decide the
+        // guard (the expression never runs) or make it unknown.
+        if(decidedGuardsOnly&&this.guards(node).some(guard=>!this.primitiveChoiceProof(guard.condition).primitiveComplete))return false;
+        // A guard that waits on a source a later solve compiles has not
+        // decided whether the expression runs: it is pending, not unknown.
+        if(this.guards(node).some(guard=>guard.condition.values.has(this.pendingSource))){this.publish(cell,this.pendingSource);return true;}
         this.publish(cell,this.normalResults.get(cell)??(ts.isNewExpression(node)?this.opaqueObject:this.unknown));return true;
     }
     solve(): { constructors: ConstructorSourceFacts[]; evaluations: EvaluationInvocation[] } {
@@ -12413,6 +12420,8 @@ class SourceValueFlow {
             for(const [node,calls]of this.callResults)for(const cell of calls.values())if(this.normalResults.has(cell))changed=this.sealSourceValue(node,cell)||changed;
             if(changed)continue;
             if(!this.keysClosed){this.keysClosed=true;if(this.pendingKeyRules.size){for(const rule of this.pendingKeyRules)this.schedule(rule);continue;}}
+            for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell,false,true)||changed;
+            if(changed)continue;
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell)||changed;
             if (!changed) break;
         }
