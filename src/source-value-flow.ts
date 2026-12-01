@@ -628,9 +628,9 @@ interface OwnPresence {
 }
 interface SourceCollectionRecord {readonly kind:CollectionKind;readonly entries:Map<string,{key:Cell;value:Cell;pair?:Cell}>;readonly changes:Cell;readonly shape:Cell;}
 interface SourceSetLikeRecord {readonly object:Cell;readonly size:Cell;readonly has:Cell;readonly keys:Cell;readonly normal:Cell;}
-interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
+interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node;keys:Cell}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
 interface SourcePrivateSlot {readonly kind:"field"|"method"|"accessor";readonly value:Cell;readonly get:Cell;readonly set:Cell;}
-interface ObjectOwner { nativeInstance?:string; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node}; iterated?:{iterator:Cell;next:Cell}; }
+interface ObjectOwner { nativeInstance?:string; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node}; iterated?:{iterator:Cell;next:Cell}; }
 interface SourceDescriptorRecord {readonly normal:Cell;readonly fields:Map<string,{present:Cell;value:Cell}>;}
 interface SourceJSONRecord {readonly value:Atom;readonly children:Map<string,SourceJSONRecord>;readonly source:string|null;readonly array:boolean;}
 interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly sequence:ArgumentSequence|null;readonly context:ts.Node;}
@@ -3760,8 +3760,13 @@ class SourceValueFlow {
     }
     /** Unknown-key writes keep their actual values in one owner location.
      * Existing and subsequently discovered named locations borrow it. */
-    private markPropertyAlgorithm(owner:ObjectOwner,algorithm:"ordinary"|"opaque"):void {
+    /** An opaque algorithm from a builtin's construction records that
+     * builtin: its instance's [[DefineOwnProperty]], [[Set]] and [[Delete]]
+     * are known (ES2026 10.4). Any other opaque mark (a Proxy, a derived
+     * class whose base may be anything) is exotic. */
+    private markPropertyAlgorithm(owner:ObjectOwner,algorithm:"ordinary"|"opaque",builtin?:string):void {
         owner.propertyAlgorithm??=this.newCell();this.publish(owner.propertyAlgorithm,this.primitive(algorithm));
+        if(algorithm==="opaque"){if(builtin!==undefined&&builtin!=="Proxy")(owner.builtinKinds??=new Set()).add(builtin);else owner.exoticAlgorithm=true;}
     }
     private unknownPropertyRecord(owner:ObjectOwner):UnknownOwnPropertyRecord {
         let record=this.unknownPropertyLocations.get(owner);if(record)return record;
@@ -3778,11 +3783,17 @@ class SourceValueFlow {
         // "length" by the ordinary algorithms (ES2026 10.4.2.1
         // [[DefineOwnProperty]]: an array index only also raises "length"),
         // which run no user code; only ArraySetLength converts the value.
+        // Every other builtin's instance is ordinary there, except that a
+        // TypedArray (10.4.5) converts the value it sets or defines at a
+        // canonical numeric key; no builtin instance's [[Delete]] runs code.
         let rule!:Rule;rule=this.rule([algorithm,owner.shape,keys],()=>{
             if(!algorithm.values.nonempty)return;
             const ordinary=algorithm.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"));
             const array=owner.nativeInstance==="Array"&&!owner.proxy,lengthKey=array&&this.keyMayContain(current.keys,"length",rule);
-            for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))){
+            const kinds=!owner.proxy&&!owner.exoticAlgorithm?owner.builtinKinds:undefined;
+            const converting=(keys:Cell):boolean=>!!kinds&&(kinds.has("Array")&&this.keyMayContain(keys,"length",rule)||
+                [...kinds].some(kind=>runtimeTypedArrayDescriptors.has(kind))&&this.keyMayBeCanonicalNumeric(keys,rule));
+            for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))&&!(kinds&&(event.mode==="delete"||(this.watch(rule,event.keys),!converting(event.keys))))){
                 const context=event.context??this.ownerCreations.get(owner);
                 if(context){
                     this.copy(this.executionOrigins(context),owner.shape);
@@ -3793,6 +3804,19 @@ class SourceValueFlow {
             }
         });
         return record;
+    }
+    /** An Array exotic object (10.4.2): an Array literal or list, or an
+     * instance a construction of the Array builtin may create. */
+    private arrayExotic(owner:ObjectOwner):boolean {return !owner.proxy&&(!!owner.listLength||!!owner.builtinKinds?.has("Array"));}
+    /** An instance a construction of a TypedArray constructor may create
+     * (10.4.5, TypedArray exotic objects). */
+    private typedArrayInstance(owner:ObjectOwner):boolean {return !owner.proxy&&[...owner.builtinKinds??[]].some(kind=>runtimeTypedArrayDescriptors.has(kind));}
+    /** Whether a key set may hold a CanonicalNumericIndexString (ES2026 7.1.21). */
+    private keyMayBeCanonicalNumeric(input:Cell,rule:Rule):boolean {
+        const keys=this.propertyKeys(input,rule);
+        // Pending keys wait, as keyMayContain's do; the rule re-runs.
+        if(keys===undefined)return false;
+        return keys===null||keys.some(key=>typeof key==="string"&&(key==="-0"||String(Number(key))===key));
     }
     private keyMayContain(input:Cell|undefined,key:SourcePropertyKey|null,rule:Rule):boolean {
         if(!input||key===null)return true;
@@ -3817,7 +3841,10 @@ class SourceValueFlow {
     private recordUnknownProperty(owner:ObjectOwner,mode:"set"|"define"|"delete",context?:ts.Node,keys?:Cell):UnknownOwnPropertyRecord {
         const record=this.unknownPropertyRecord(owner);if(keys)this.copy(keys,record.keys);else this.publish(record.keys,this.unknown);
         const key=mode+":"+(context?this.cell(context).id:"initial");
-        if(!record.events.has(key)){const event={mode,context};record.events.set(key,event);this.publish(owner.shape,{tag:"descriptor",identity:event});}
+        // Each event keeps the keys it may write; the record's are their union.
+        let event=record.events.get(key);
+        if(!event){event={mode,context,keys:this.newCell()};record.events.set(key,event);this.publish(owner.shape,{tag:"descriptor",identity:event});}
+        if(keys)this.copy(keys,event.keys);else this.publish(event.keys,this.unknown);
         return record;
     }
     /** Internal prototype writes retain one location per owner; initial
@@ -4113,7 +4140,8 @@ class SourceValueFlow {
                     if(value===this.empty)this.copy(mutation,owner.shape);else this.recordUnknownProperty(owner,mode,context,keys);
                     if(mode!=="delete")this.copyWrite(value,this.unknownPropertyLocation(owner),context);
                     // A value-less (opaque) mutation already marks the shape.
-                    if(mode!=="delete"&&value!==this.empty&&owner.listLength&&this.keyMayContain(keys,"length",rule))this.copyWrite(this.arraySetLength(owner,value,context),this.field(owner,"length"),context);
+                    if(mode!=="delete"&&value!==this.empty&&this.arrayExotic(owner)&&this.keyMayContain(keys,"length",rule))this.copyWrite(this.arraySetLength(owner,value,context),this.field(owner,"length"),context);
+                    if(mode!=="delete"&&value!==this.empty&&context&&this.typedArrayInstance(owner)&&(!keys||this.keyMayBeCanonicalNumeric(keys,rule)))this.copyWrite(this.coerceCell(value,context,"number"),this.unknownPropertyLocation(owner),context);
                     if(mode==="set"&&value!==this.empty&&this.keyMayContain(keys,"__proto__",rule))this.unknownSetPrototype(owner,value);
                     // An ordinary property write never reaches a collection's
                     // [[SetData]] or [[MapData]]; only unknown code (a
@@ -4128,7 +4156,16 @@ class SourceValueFlow {
                     if(mode==="delete")this.publish(presence,this.primitive(false));
                     if (!presence.values.nonempty) this.publish(presence,this.primitive(false));
                     this.publish(presence,this.primitive(true));
-                    this.copyWrite(key==="length"&&owner.listLength&&mode!=="delete"?this.arraySetLength(owner,value,context):value,this.field(owner,key),context);
+                    const arrayLength=key==="length"&&mode!=="delete"&&this.arrayExotic(owner);
+                    this.copyWrite(arrayLength?this.arraySetLength(owner,value,context):value,this.field(owner,key),context);
+                    // A construction site that may also yield another builtin's
+                    // instance keeps the value that one stores as well.
+                    if(arrayLength&&!owner.listLength&&[...owner.builtinKinds??[]].some(kind=>kind!=="Array"))this.copyWrite(value,this.field(owner,key),context);
+                    // TypedArraySetElement (ES2026 10.4.5.16) converts the value at a
+                    // canonical numeric key: ToNumber or ToBigInt, whose ToPrimitive
+                    // (hint Number) may call the value's own methods.
+                    if(mode!=="delete"&&value!==this.empty&&context&&typeof key==="string"&&(key==="-0"||String(Number(key))===key)&&this.typedArrayInstance(owner))
+                        this.copyWrite(this.coerceCell(value,context,"number"),this.field(owner,key),context);
                     const index = typeof key === "string" ? Number(key) : NaN;
                     if (owner.listLength && String(index) === key && Number.isInteger(index) && index >= 0 && index < 0xffffffff) {
                         const length = owner.listLength;
@@ -6785,7 +6822,7 @@ class SourceValueFlow {
     private regexpStringIteratorPrototype():Cell {
         if(!this.regexpStringIteratorPrototypeCell){
             const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};
-            this.regexpStringIteratorPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.publish(value,{tag:"object",owner});
+            this.regexpStringIteratorPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(value,{tag:"object",owner});
             const next=this.newCell();this.publish(next,this.operation("regexp-string-iterator-next"));this.defineField(owner,"next",next,false);
             const tag=this.newCell();this.publish(tag,this.primitive("RegExp String Iterator"));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);
         }
@@ -6817,7 +6854,7 @@ class SourceValueFlow {
     private stringIteratorPrototype():Cell {
         if(!this.stringIteratorPrototypeCell){
             const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};
-            this.stringIteratorPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.publish(value,{tag:"object",owner});
+            this.stringIteratorPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(value,{tag:"object",owner});
             const next=this.newCell();this.publish(next,this.operation("string-iterator-next"));this.defineField(owner,"next",next,false);
             const tag=this.newCell();this.publish(tag,this.primitive("String Iterator"));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);
         }
@@ -7017,7 +7054,7 @@ class SourceValueFlow {
         let contexts=this.collectionIterators.get(receiver);if(!contexts){contexts=new Map();this.collectionIterators.set(receiver,contexts);}
         let methods=contexts.get(context);if(!methods){methods=new Map();contexts.set(context,methods);}const key=kind+":"+operation,prior=methods.get(key);if(prior)return prior;
         let prototype=this.collectionIteratorPrototypes.get(kind);
-        if(!prototype){prototype=this.newCell();this.collectionIteratorPrototypes.set(kind,prototype);const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};this.copy(this.opaqueMutation,owner.shape);this.publish(prototype,{tag:"object",owner});const next=this.newCell();this.publish(next,this.operation(`collection-iterator:${kind}:next`));this.defineField(owner,"next",next);const tag=this.newCell();this.publish(tag,this.primitive(kind+" Iterator"));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);}
+        if(!prototype){prototype=this.newCell();this.collectionIteratorPrototypes.set(kind,prototype);const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(prototype,{tag:"object",owner});const next=this.newCell();this.publish(next,this.operation(`collection-iterator:${kind}:next`));this.defineField(owner,"next",next);const tag=this.newCell();this.publish(tag,this.primitive(kind+" Iterator"));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);}
         const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype,collectionIterator:{kind,...this.collectionView(receiver,kind,operation,context)}};methods.set(key,value);this.copy(this.opaqueMutation,owner.shape);
         const self=this.newCell();this.publish(self,this.operation("collection-iterator:self"));this.defineField(owner,this.wellKnownSymbols.get("iterator")!,self);
         this.publish(value,{tag:"object",owner});return value;
@@ -9674,13 +9711,16 @@ class SourceValueFlow {
         const result=this.newCell();modes.set(operation,result);
         if(!this.ordinaryArrayIteratorPrototype) {
             const value=this.newCell();this.ordinaryArrayIteratorPrototype=value;
+            // %ArrayIteratorPrototype% and the iterators that inherit it are
+            // ordinary objects (ES2026 23.1.5), as are the other iterator
+            // prototypes here.
             const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};
-            this.copy(this.opaqueMutation,owner.shape);this.publish(value,{tag:"object",owner});
+            this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(value,{tag:"object",owner});
             const next=this.newCell();this.publish(next,this.operation("collection-iterator:Array:next"));this.defineField(owner,"next",next);
             const tag=this.newCell();this.publish(tag,this.primitive("Array Iterator"));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag);
         }
         const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.ordinaryArrayIteratorPrototype,collectionIterator:{kind:"Array",source:receiver,operation,elements:this.newCell(),activity:this.newCell()}};
-        this.copy(this.opaqueMutation,owner.shape);const iterator:Atom={tag:"object",owner};
+        this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");const iterator:Atom={tag:"object",owner};
         this.rule([receiver],()=>{for(const atom of receiver.values){
             if(atom===this.primitive(undefined)||atom===this.primitive(null)) {
                 this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context));
@@ -11292,7 +11332,7 @@ class SourceValueFlow {
                     const callConstructs=atom.tag==="builtin"&&CALL_CONSTRUCTS.has(atom.name);
                     if((invocation.construct||callConstructs)&&!(atom.tag==="builtin"&&atom.name==="Promise")){
                         const owner=this.owner(node);
-                        if(atom.tag==="builtin"){this.markPropertyAlgorithm(owner,"opaque");
+                        if(atom.tag==="builtin"){this.markPropertyAlgorithm(owner,"opaque",atom.name);
                             if(runtimeTypedArrayDescriptors.has(atom.name))this.typedArrayInstancePrototype(owner,atom.name,invocation.newTarget??invocation.target,node);
                             // OrdinaryCreateFromConstructor: the instance inherits
                             // NewTarget's prototype (the builtin's own for a call);
