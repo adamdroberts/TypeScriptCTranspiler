@@ -1182,6 +1182,9 @@ class SourceValueFlow {
      * mutation widen its shape. The cost is one edge per write and one link
      * per object, independent of their product. */
     private readonly nativeAliasOwners = new Set<ObjectOwner>();
+    /** Deletions of one known key through a native value: each represented
+     * object a native may hold records the delete event for that key. */
+    private readonly nativeAliasDeletes = new Map<string,{context:ts.Node;keys:Cell}>();
     /** The values a realm gives a global binding when it creates it: its
      * intrinsics under their own names. */
     private readonly initialGlobalValues=new Map<Cell,ReadonlySet<Atom>>();
@@ -1289,6 +1292,14 @@ class SourceValueFlow {
     private readonly captureWriterRelays = new Map<Cell,{cell:Cell;rule:Rule}>();
     private readonly empty = this.newCell();
     private readonly globalMutation = this.newCell();
+    /** Origins of writes through an object the analysis does not represent
+     * (which may be some Realm's global object) whose key is known: such a
+     * write changes that key's binding in each Realm and records a keyed
+     * event on each global object, and changes no other binding. */
+    private readonly globalKeyMutations = new Map<string,Cell>();
+    private readonly globalKeyMutationCells = new Set<Cell>();
+    private readonly globalKeyEvents = new Map<string,{mode:"set"|"define"|"delete";context:ts.Node;keys:Cell}>();
+    private readonly realmOwners:ObjectOwner[] = [];
     private readonly globalReceiver = this.newCell();
     private readonly propertyWriteUncertainty = new Map<ts.Node,Cell>();
     private readonly propertyWrites = new Set<string>();
@@ -1532,7 +1543,12 @@ class SourceValueFlow {
                         const iterable=ts.isForOfStatement(node)&&!node.awaitModifier;
                         if(ts.isForInStatement(node))this.proxyInternalMethod(this.cell(node.expression),["ownKeys","getOwnPropertyDescriptor","getPrototypeOf"],node,true);
                         const value=iterable?this.iteratorElements(this.cell(node.expression),node):this.newCell();
-                        if(!iterable)this.publish(value,this.unknown);
+                        // A for-in key is a String: EnumerateObjectProperties
+                        // never returns a Symbol key (ES2026 14.7.5.9), so an
+                        // array pattern in the head iterates it with
+                        // %String.prototype%[@@iterator]. for await keeps the
+                        // unknown values awaiting a thenable can produce.
+                        if(!iterable)this.publish(value,ts.isForInStatement(node)?this.unknownString:this.unknown);
                         // for await calls the operand's @@asyncIterator (else @@iterator),
                         // the iterator's next and return, and awaits each result (a
                         // thenable's then runs): the operand escapes as an opaque
@@ -1685,7 +1701,7 @@ class SourceValueFlow {
             // the counter's values incomplete (and this rule rerun) first.
             // A property's effect cell carries only effect origins (unknown
             // atoms through origin edges), which do the same.
-            if (source === this.globalMutation || source.values.ownValues().next().done && [...source.values.sources.values()].every(edge => edge === "origin")) continue;
+            if (source === this.globalMutation || this.globalKeyMutationCells.has(source) || source.values.ownValues().next().done && [...source.values.sources.values()].every(edge => edge === "origin")) continue;
             const write = this.knownWriteOrigins.get(source);
             if (kind !== "value" || !write || !write.lexical || !write.event || write.location !== location) return null;
             if (write.origin !== node && (this.sourceActivation(write.origin) !== frame || within(write.origin, loop.statement) || within(write.origin, loop.condition))) return null;
@@ -1728,7 +1744,7 @@ class SourceValueFlow {
         }
         for (const [facts, kind] of location.values.sources) {
             const source = this.sourceCells.get(facts)!;
-            if (source === this.globalMutation || source.values.ownValues().next().done && [...source.values.sources.values()].every(edge => edge === "origin")) continue;
+            if (source === this.globalMutation || this.globalKeyMutationCells.has(source) || source.values.ownValues().next().done && [...source.values.sources.values()].every(edge => edge === "origin")) continue;
             const write = this.knownWriteOrigins.get(source);
             if (kind !== "value" || !write || !write.lexical || write.location !== location) return null;
             if (write.origin === node) continue;
@@ -2360,14 +2376,23 @@ class SourceValueFlow {
     /** Links one represented object to the shared native-alias cells. */
     private nativeAlias(owner:ObjectOwner):void {
         if(this.nativeAliasOwners.has(owner))return;this.nativeAliasOwners.add(owner);
-        this.copy(this.nativeAliasMutation,owner.shape);
-        for(const record of owner.collections?.values()??[])this.copy(this.nativeAliasMutation,record.shape);
+        this.creationOrderedMutation(owner,this.nativeAliasMutation,owner.shape);
+        for(const record of owner.collections?.values()??[])this.creationOrderedMutation(owner,this.nativeAliasMutation,record.shape);
+        for(const{context,keys}of this.nativeAliasDeletes.values())this.recordUnknownProperty(owner,"delete",context,keys);
         let linked=false;
         this.rule([this.nativeAliasKeys],()=>{
             if(linked||!this.nativeAliasKeys.values.nonempty)return;linked=true;
             const record=this.recordUnknownProperty(owner,"set",undefined,this.nativeAliasKeys);
             this.publish(record.value,this.nativeUnknown);
         });
+    }
+    /** A deletion of `key` through a native value deletes it from one of
+     * the represented objects a native may hold (ES2026 10.1.10
+     * [[Delete]]): that key's presence, not the objects' whole shapes. */
+    private nativeAliasDelete(context:ts.Node,key:SourcePropertyKey):void {
+        const identity=this.cell(context).id+":"+this.keyIdentity(key);if(this.nativeAliasDeletes.has(identity))return;
+        const keys=this.newCell();this.publish(keys,this.primitive(key));this.nativeAliasDeletes.set(identity,{context,keys});
+        for(const owner of this.nativeAliasOwners)this.recordUnknownProperty(owner,"delete",context,keys);
     }
     /** The receiver writes of an Array.prototype native the model leaves
      * opaque. On an ordinary object they are its algorithm's: elements it
@@ -3530,12 +3555,20 @@ class SourceValueFlow {
     private ownerMutation(owner:ObjectOwner):void {
         const creation=this.ownerCreations.get(owner);
         if(creation&&this.confinedLiteral(creation))return;
+        this.creationOrderedMutation(owner,this.opaqueMutation,owner.shape);
+    }
+    /** Copies the mutations in `source` (opaque or native-alias) that can
+     * reach `owner` into `target` (its shape or a collection record's):
+     * an effect whose origin strictly precedes the owner's represented
+     * creation ran before the identity existed. */
+    private creationOrderedMutation(owner:ObjectOwner,source:Cell,target:Cell):void {
+        const creation=this.ownerCreations.get(owner);
         const activation=creation?this.enclosingActivation(creation):undefined;
         // These owners have no represented acyclic creation boundary. Every
-        // opaque origin is admissible, so retain the canonical graph directly.
-        if(!creation||this.repeatedActivationContext(creation)){this.copy(this.opaqueMutation,owner.shape);return;}
-        this.rule([this.opaqueMutation,...(activation?[activation.active,this.activationTiming(activation)]:[])],()=>{
-            for(const atom of this.opaqueMutation.values){
+        // origin is admissible, so retain the canonical graph directly.
+        if(!creation||this.repeatedActivationContext(creation)){this.copy(source,target);return;}
+        this.rule([source,...(activation?[activation.active,this.activationTiming(activation)]:[])],()=>{
+            for(const atom of source.values){
                 if(creation&&(!activation||!this.activationTimed(activation))&&atom.tag==="unknown"&&atom.origin&&!this.enclosingActivation(atom.origin)&&!this.repeatedActivationContext(creation)){
                     const points=activation?.kind==="ordinary"?[...activation.active.values].map(origin=>origin.tag==="unknown"?origin.origin:undefined):activation?[undefined]:[creation];
                     if(points.length&&points.every(point=>{
@@ -3547,7 +3580,7 @@ class SourceValueFlow {
                         return this.evaluationOrder.before(atom.origin!,point);
                     }))continue;
                 }
-                this.publish(owner.shape,atom);
+                this.publish(target,atom);
             }
         });
     }
@@ -3920,7 +3953,10 @@ class SourceValueFlow {
             const activation=context?this.enclosingActivation(context):null;
             if(activation)this.watch(rule,this.activationTiming(activation));
             this.watch(rule,owner.shape);
-            const unknownDeletes=[...this.unknownPropertyLocations.get(owner)?.events.values()??[]].filter(event=>event.mode==="delete"&&event.context&&this.effectVisible({tag:"unknown",origin:event.context},context));
+            // An unknown-key record's delete events remove only keys its key
+            // domain may contain.
+            const unknownRecord=this.unknownPropertyLocations.get(owner);if(unknownRecord)this.watch(rule,unknownRecord.keys);
+            const unknownDeletes=unknownRecord&&this.keyMayContain(unknownRecord.keys,key,rule)?[...unknownRecord.events.values()].filter(event=>event.mode==="delete"&&event.context&&this.effectVisible({tag:"unknown",origin:event.context},context)):[];
             const visibleDeletes=[...record.writes].filter(([,event])=>event.mode==="delete"&&this.effectVisible({tag:"unknown",origin:event.context},context));
             const deleted=visibleDeletes.length>0||unknownDeletes.length>0;
             if(record.initial&&!deleted&&!(typeof key==="symbol"&&this.freshSymbols.has(key))){this.publish(result,this.primitive(true));return;}
@@ -4116,11 +4152,28 @@ class SourceValueFlow {
                     if(value!==this.empty&&mode!=="delete"){
                         if(key!==null)this.publish(this.nativeAliasKeys,this.primitive(key));else if(keys)this.copy(keys,this.nativeAliasKeys);else this.publish(this.nativeAliasKeys,this.unknown);
                     }
-                    if(value===this.empty||mode!=="set"||key==="__proto__"||key===null&&(!keys||this.keyMayContain(keys,"__proto__",rule)))
+                    // Deleting "__proto__" can remove Object.prototype's
+                    // accessor, which changes every later `__proto__` write.
+                    if(mode==="delete"&&context&&key!==null&&key!=="__proto__")this.nativeAliasDelete(context,key);
+                    else if(value===this.empty||mode!=="set"||key==="__proto__"||key===null&&(!keys||this.keyMayContain(keys,"__proto__",rule)))
                         this.copy((origins??this.executionOrigins(context)),this.nativeAliasMutation);
                 }
             }
-            if(unknownGlobal&&(atom.tag==="unknown"||atom.tag==="opaque-object")){this.copy((origins??this.executionOrigins(context)),this.globalMutation);if(handler)this.publish(handler,this.unknown);}
+            if(unknownGlobal&&(atom.tag==="unknown"||atom.tag==="opaque-object")){
+                // The object may be a Realm's global object: a known key (or a
+                // finite non-numeric key domain) changes only those bindings
+                // (a Symbol key none) and the global objects' shapes.
+                const from=origins??this.executionOrigins(context),domain=key===null&&keys?this.computedKeyDomain(keys):null;
+                const named=key!==null?[key]:domain&&!domain.numeric?domain.keys:null;
+                if(named&&context){
+                    for(const name of named){
+                        if(typeof name==="string"&&!this.immutableGlobalBinding(name))this.copy(from,this.globalKeyMutation(name));
+                        this.globalKeyEvent(mode,context,name);
+                    }
+                }
+                else this.copy(from,this.globalMutation);
+                if(handler)this.publish(handler,this.unknown);
+            }
         }});
     }
     /** One hint-driven ToPrimitive worklist uses the keyed property and call
@@ -5862,6 +5915,19 @@ class SourceValueFlow {
             }
         });
     }
+    /** A keyed write event (ES2026 10.1.9 [[Set]], 10.1.6
+     * [[DefineOwnProperty]], 10.1.10 [[Delete]]) on every Realm's global
+     * object, present and later created. */
+    private globalKeyEvent(mode:"set"|"define"|"delete",context:ts.Node,key:SourcePropertyKey):void {
+        const identity=mode+":"+this.cell(context).id+":"+this.keyIdentity(key);if(this.globalKeyEvents.has(identity))return;
+        const keys=this.newCell();this.publish(keys,this.primitive(key));this.globalKeyEvents.set(identity,{mode,context,keys});
+        for(const owner of this.realmOwners)this.recordUnknownProperty(owner,mode,context,keys);
+    }
+    private globalKeyMutation(key:string):Cell {
+        let cell=this.globalKeyMutations.get(key);
+        if(!cell){cell=this.newCell();this.globalKeyMutations.set(key,cell);this.globalKeyMutationCells.add(cell);}
+        return cell;
+    }
     private immutableGlobalBinding(key: string): boolean {
         const binding = runtimeGlobalBindings.get(key);
         return binding?.kind === "value" && !binding.writable && !binding.configurable;
@@ -6011,7 +6077,7 @@ class SourceValueFlow {
     private realmBinding(realm:SourceRealmRecord,key:string):Cell {
         if(realm===this.currentRealm)return this.globalBinding(key);
         let cell=realm.bindings.get(key);if(cell){if(realm.owner)this.attachField(realm.owner,key,cell);return cell;}
-        cell=this.newCell();this.propertyLocations.add(cell);realm.bindings.set(key,cell);if(!this.immutableGlobalBinding(key))this.copy(this.globalMutation,cell);
+        cell=this.newCell();this.propertyLocations.add(cell);realm.bindings.set(key,cell);if(!this.immutableGlobalBinding(key)){this.copy(this.globalMutation,cell);this.copy(this.globalKeyMutation(key),cell);}
         if(key==="globalThis")this.publish(cell,realm.global);
         else if(key==="$262")this.publish(cell,realm.record);
         else if(key==="eval")this.publish(cell,this.realmOperation(realm,"eval"));
@@ -6035,7 +6101,7 @@ class SourceValueFlow {
         let cell = this.currentRealm.bindings.get(key);
         if (!cell) {
             cell = this.newCell();this.propertyLocations.add(cell);this.currentRealm.bindings.set(key,cell);
-            if (!this.immutableGlobalBinding(key)) this.copy(this.globalMutation,cell);
+            if (!this.immutableGlobalBinding(key)) {this.copy(this.globalMutation,cell);this.copy(this.globalKeyMutation(key),cell);}
             if(runtimeCallbackTimerDescriptors.has(key))this.publish(cell,this.operation(`callback-timer:${key}`));
             if (key === "fs") this.copy(this.fsModule(false,false),cell);
             if (key === "Function") this.publish(cell,this.intrinsic("constructor","ordinary"));
@@ -6878,7 +6944,7 @@ class SourceValueFlow {
         let calls=this.collectionConstruction.get(context);if(!calls){calls=new Map();this.collectionConstruction.set(context,calls);}
         const signature=kind+":"+input.id+":"+newTarget.id,prior=calls.get(signature);if(prior)return prior;
         const result=this.newCell(),owner=this.owner(context);calls.set(signature,result);owner.collections??=new Map();
-        let record=owner.collections.get(kind);if(!record){record={kind,entries:new Map(),changes:this.newCell(),shape:this.newCell()};owner.collections.set(kind,record);this.copy(this.opaqueMutation,record.shape);if(this.nativeAliasOwners.has(owner))this.copy(this.nativeAliasMutation,record.shape);this.publish(owner.shape,{tag:"descriptor",identity:record});}
+        let record=owner.collections.get(kind);if(!record){record={kind,entries:new Map(),changes:this.newCell(),shape:this.newCell()};owner.collections.set(kind,record);this.copy(this.opaqueMutation,record.shape);if(this.nativeAliasOwners.has(owner))this.creationOrderedMutation(owner,this.nativeAliasMutation,record.shape);this.publish(owner.shape,{tag:"descriptor",identity:record});}
         owner.prototype??=this.newCell();const prototype=this.property(newTarget,"prototype",context),fallback=this.collectionPrototype(kind);
         this.rule([prototype],()=>{for(const atom of prototype.values){if(this.ordinaryOwner(atom)||atom.tag==="unknown"||atom.tag==="opaque-object")this.publish(owner.prototype!,atom);else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.copy(fallback,owner.prototype!);}});
         this.publish(result,{tag:"object",owner});
@@ -8416,6 +8482,8 @@ class SourceValueFlow {
                 this.markPropertyAlgorithm(atom.realm.owner,"ordinary");
                 atom.realm.owner.prototype=this.realmObjectPrototype(atom.realm);
                 this.copy(this.globalMutation,atom.realm.owner.shape);
+                this.realmOwners.push(atom.realm.owner);
+                for(const event of this.globalKeyEvents.values())this.recordUnknownProperty(atom.realm.owner,event.mode,event.context,event.keys);
                 for(const[key,binding]of atom.realm.bindings)this.attachField(atom.realm.owner,key,binding);
                 for(const key of runtimeGlobalBindings.keys())this.ownPresence(atom.realm.owner,key).initial=true;
             }
