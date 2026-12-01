@@ -17,7 +17,9 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  *
  * Native aliases stay sound: an object handed back by a native that is
  * deleted through that native value loses exactly the deleted key, so a
- * getter on its prototype runs only when the key is the shadowing one.
+ * getter on its prototype runs only when the key is the shadowing one; a
+ * data definition through it may change that key's value and enumerability
+ * (the program's own run is the oracle) without escaping the whole object.
  *
  * Creation order: a mutation through a native value cannot reach an object
  * created after it.
@@ -65,6 +67,21 @@ holder.k;`+finish;
   let ran=false;const proto={get k(){ran=true;return 1;}};const holder=Object.create(proto);Object.defineProperty(holder,'k',{value:2,configurable:true});
   Reflect.deleteProperty(holder,key);void holder.k;
   expect({alias,key,result:await choices(source)}).toEqual({alias,key,result:ran?["print('1')","print('proto')"]:["print('1')"]});
+ }
+},600_000);
+
+test('a data definition through a native alias reaches exactly its key',async()=>{
+ const aliases=["[holder].findLast(function () { return true; })","Array.from([holder])[0]"];
+ const definitions=["Reflect.defineProperty","Object.defineProperty"];
+ for(const alias of aliases)for(const define of definitions)for(const key of ['k','other']){
+  const body=`var holder = Object.defineProperty({}, 'k', { value: 1, writable: true, configurable: true });
+var alias = ${alias};
+${define}(alias, '${key}', { value: 'defined', writable: true, enumerable: true, configurable: true });
+setW(typeof holder.k + ':' + holder.propertyIsEnumerable('k') + ':' + holder.propertyIsEnumerable('other'));`;
+  // Oracle: the same program, whose alias is the holder itself.
+  let observed='';new Function('setW',body)((value:string)=>{observed=value;});
+  const result=await choices(prelude+body+finish);
+  expect({alias,define,key,admitted:result!==null&&result.includes(`print('${observed}')`)}).toEqual({alias,define,key,admitted:true});
  }
 },600_000);
 

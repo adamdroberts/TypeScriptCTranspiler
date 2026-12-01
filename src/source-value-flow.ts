@@ -662,6 +662,9 @@ interface EvaluationRecord {
 interface EvaluationEnvironment {
     readonly source: ts.SourceFile;
     readonly direct: boolean;
+    /** A Script ($262.evalScript or a Realm's evalScript): ScriptEvaluation
+     * in that Realm's global environment, like an indirect eval's names. */
+    readonly script?: boolean;
     readonly realms:Cell;
     readonly callers: Map<ts.Node,Set<SourceRealmRecord>>;
     readonly references: Map<ts.Identifier, {value: Cell; writes: Cell}>;
@@ -1192,7 +1195,7 @@ class SourceValueFlow {
     private readonly nativeAliasOwners = new Set<ObjectOwner>();
     /** Deletions of one known key through a native value: each represented
      * object a native may hold records the delete event for that key. */
-    private readonly nativeAliasDeletes = new Map<string,{context:ts.Node;keys:Cell}>();
+    private readonly nativeAliasEvents = new Map<string,{mode:"define"|"delete";context:ts.Node;keys:Cell}>();
     /** The values a realm gives a global binding when it creates it: its
      * intrinsics under their own names. */
     private readonly initialGlobalValues=new Map<Cell,ReadonlySet<Atom>>();
@@ -1388,10 +1391,10 @@ class SourceValueFlow {
             }
             const file = entry.entry ? program.getSourceFile(path.resolve(entry.entry)) : undefined;
             if (!file) continue;
-            if (entry.kind === "direct" || entry.kind === "indirect") {
-                const environment: EvaluationEnvironment = {source:file,direct:entry.kind === "direct",realms:this.newCell(),callers:new Map(),references:new Map(),declarations:new Map()};
+            if (entry.kind === "direct" || entry.kind === "indirect" || entry.kind === "script") {
+                const environment: EvaluationEnvironment = {source:file,direct:entry.kind === "direct",...(entry.kind === "script"?{script:true}:{}),realms:this.newCell(),callers:new Map(),references:new Map(),declarations:new Map()};
                 this.evaluationEnvironments.set(file,environment);
-                if(!isStrictCodeContext(file)){
+                if(entry.kind !== "script" && !isStrictCodeContext(file)){
                     for(const entry of moduleVarDeclaredNames(file))if(ts.isIdentifier(entry.node))environment.declarations.set(entry.name,{node:entry.node});
                     for(const statement of file.statements)if(ts.isFunctionDeclaration(statement)&&statement.name)
                         environment.declarations.set(statement.name.text,{node:statement.name,function:statement});
@@ -2386,7 +2389,7 @@ class SourceValueFlow {
         if(this.nativeAliasOwners.has(owner))return;this.nativeAliasOwners.add(owner);
         this.creationOrderedMutation(owner,this.nativeAliasMutation,owner.shape);
         for(const record of owner.collections?.values()??[])this.creationOrderedMutation(owner,this.nativeAliasMutation,record.shape);
-        for(const{context,keys}of this.nativeAliasDeletes.values())this.recordUnknownProperty(owner,"delete",context,keys);
+        for(const{mode,context,keys}of this.nativeAliasEvents.values())this.recordUnknownProperty(owner,mode,context,keys);
         let linked=false;
         this.rule([this.nativeAliasKeys],()=>{
             if(linked||!this.nativeAliasKeys.values.nonempty)return;linked=true;
@@ -2394,13 +2397,14 @@ class SourceValueFlow {
             this.publish(record.value,this.nativeUnknown);
         });
     }
-    /** A deletion of `key` through a native value deletes it from one of
-     * the represented objects a native may hold (ES2026 10.1.10
-     * [[Delete]]): that key's presence, not the objects' whole shapes. */
-    private nativeAliasDelete(context:ts.Node,key:SourcePropertyKey):void {
-        const identity=this.cell(context).id+":"+this.keyIdentity(key);if(this.nativeAliasDeletes.has(identity))return;
-        const keys=this.newCell();this.publish(keys,this.primitive(key));this.nativeAliasDeletes.set(identity,{context,keys});
-        for(const owner of this.nativeAliasOwners)this.recordUnknownProperty(owner,"delete",context,keys);
+    /** A deletion or data definition of `key` through a native value acts on
+     * one of the represented objects a native may hold (ES2026 10.1.10
+     * [[Delete]], 10.1.6 [[DefineOwnProperty]]): that key's presence, value
+     * and attributes, not the objects' whole shapes. */
+    private nativeAliasEvent(mode:"define"|"delete",context:ts.Node,key:SourcePropertyKey):void {
+        const identity=mode+":"+this.cell(context).id+":"+this.keyIdentity(key);if(this.nativeAliasEvents.has(identity))return;
+        const keys=this.newCell();this.publish(keys,this.primitive(key));this.nativeAliasEvents.set(identity,{mode,context,keys});
+        for(const owner of this.nativeAliasOwners)this.recordUnknownProperty(owner,mode,context,keys);
     }
     /** The receiver writes of an Array.prototype native the model leaves
      * opaque. On an ordinary object they are its algorithm's: elements it
@@ -3307,9 +3311,9 @@ class SourceValueFlow {
         for(const[node,reference]of environment.references)this.connectEvaluationReference(environment,node,reference,caller,realm);
         return true;
     }
-    private connectEvaluationEnvironment(source:string,caller:ts.Node,direct:boolean,realm:SourceRealmRecord):void {
+    private connectEvaluationEnvironment(source:string,caller:ts.Node,direct:boolean,realm:SourceRealmRecord,script=false):void {
         for(const environment of this.evaluationSourceEnvironments.get(source)??[]) {
-            if(environment.direct!==direct)continue;
+            if(environment.direct!==direct||!!environment.script!==script)continue;
             if(!this.connectGeneratedEnvironment(environment,caller,realm))continue;
             if(direct&&isStrictCodeContext(caller))continue;
             for(const[name,declaration]of environment.declarations){
@@ -4162,7 +4166,10 @@ class SourceValueFlow {
                     }
                     // Deleting "__proto__" can remove Object.prototype's
                     // accessor, which changes every later `__proto__` write.
-                    if(mode==="delete"&&context&&key!==null&&key!=="__proto__")this.nativeAliasDelete(context,key);
+                    // A data definition of a known key (an accessor one through an
+                    // unrepresented base is opaque in defineProperty) changes that
+                    // key's value and attributes only, as a deletion its presence.
+                    if(mode!=="set"&&context&&key!==null&&key!=="__proto__"&&(mode==="delete"||value!==this.empty))this.nativeAliasEvent(mode,context,key);
                     else if(value===this.empty||mode!=="set"||key==="__proto__"||key===null&&(!keys||this.keyMayContain(keys,"__proto__",rule)))
                         this.copy((origins??this.executionOrigins(context)),this.nativeAliasMutation);
                 }
@@ -5100,6 +5107,9 @@ class SourceValueFlow {
         }
         else {const environment=this.evaluationEnvironments.get(this.sourceFile(node));
             if(environment?.direct)this.copy(this.evaluationThis(environment),result);
+            // An indirect eval's or a Script's `this` is the global object of
+            // the Realm it runs in (GlobalEnvironmentRecord.[[GlobalThisValue]]).
+            else if(environment){const realms=environment.realms;this.rule([realms],()=>{for(const atom of realms.values)if(atom.tag==="realm-record")this.publish(result,atom.realm.global);});}
             // A CommonJS module body's `this` is its exports object, which
             // this graph does not model.
             else if(sourceUnitFormat(node.getSourceFile())==="commonjs")this.publish(result,this.unknown);
@@ -8811,7 +8821,8 @@ class SourceValueFlow {
             if (key === "gc") this.publish(result, this.operation("host-gc"));
             if (key === "agent") this.publish(result, this.agent);
             if (key === "createRealm") this.publish(result, this.operation("realm"));
-            if (key === "evalScript") this.publish(result, this.operation("eval-script"));
+            // A Realm record's evalScript runs its Script in that Realm.
+            if (key === "evalScript") this.publish(result, atom.tag==="realm-record"?this.realmOperation(atom.realm,"eval-script"):this.operation("eval-script"));
             if (key === "global") this.publish(result,atom.tag==="realm-record"?atom.realm.global:this.global);
         }
 
@@ -11814,7 +11825,7 @@ class SourceValueFlow {
                                     const generated=[...(this.evaluations.get(contextKey)??[]),...(this.evaluations.get(sharedKey)??[])];
                                     if(!handled(atom,signature+":environment:"+contextKey))this.onActive(node,()=>{
                                         if(atom.operation!=="agent-start")for(const record of generated)if(record.file)this.connectActivation(this.sourceActivation(node),record.file);
-                                        if(atom.operation==="eval")this.connectEvaluationEnvironment(String(text),node,direct,atom.realm??this.currentRealm);
+                                        if(atom.operation==="eval"||atom.operation==="eval-script")this.connectEvaluationEnvironment(String(text),node,direct,atom.realm??this.currentRealm,atom.operation==="eval-script");
                                         for(const origins of [...(this.evaluationOrigins.get(contextKey)??[]),...(this.evaluationOrigins.get(sharedKey)??[])])
                                             this.copy(this.executionOrigins(node),origins);
                                     });

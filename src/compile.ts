@@ -255,10 +255,12 @@ function permanentLimitDiagnostics(
     const finiteEvalCalls = new Map<ts.Node, boolean>();
     const sourceEval = opts.sourceEval ?? opts.test262Observation;
     if (sourceEval) for (const invocation of sourceEvaluationInvocations(program,{...(opts.test262Observation?{host:"test262" as const}:{}),roots: opts.sourceRoots, functions: opts.functionEntries, evaluations:[
-        ...(sourceEval.agentEntries ?? []),
-        ...(sourceEval.evalScriptEntries ?? []),
-        ...(sourceEval.directEvalEntries ?? []),
-        ...(sourceEval.indirectEvalEntries ?? []),
+        // Each entry keeps its kind, as in the emit pass: the analysis gives an
+        // eval or Script source the environment of the Realm that runs it.
+        ...(sourceEval.agentEntries ?? []).map(entry => ({ ...entry, kind: "agent" as const })),
+        ...(sourceEval.evalScriptEntries ?? []).map(entry => ({ ...entry, kind: "script" as const })),
+        ...(sourceEval.directEvalEntries ?? []).map(entry => ({ ...entry, kind: "direct" as const })),
+        ...(sourceEval.indirectEvalEntries ?? []).map(entry => ({ ...entry, kind: "indirect" as const })),
     ]})) {
         if (invocation.operation !== "eval") continue;
         const entries = invocation.direct ? sourceEval.directEvalEntries : sourceEval.indirectEvalEntries;
