@@ -78,7 +78,7 @@ type FunctionNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFun
 type CallableDefinition = FunctionNode | ts.ClassDeclaration | ts.ClassExpression;
 type Domain = "constructor" | "prototype" | "instance";
 type CollectionKind = "Map" | "Set";
-type Operation = "object-value-of" | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
+type Operation = "object-value-of" | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | "reflect-has" | "reflect-define-property" | `reflect-extensibility:${"isExtensible"|"preventExtensions"}` | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
     "proxy-revocable" | "proxy-revoke" | "define-property" | "define-properties" | "create-object" | "set-property" | "delete-property" | "own-descriptor" | "own-descriptors" | "function-text" | "object-locale-text" | "object-text" | "symbol-for" | "symbol-key-for" | "array-join" | "array-text" | "array-values" | "array-keys" | "array-entries" | "json-stringify" | "json-parse" | "json-raw" | "json-is-raw" | "error-text" | "error-brand" | "array-brand" | "array-from" | "util-format" | "native-require" | `set-composition:${string}` | `collection-iterator:${string}` | "regexp-string-iterator-next" | `iterator-helper:${string}` | "wrap-iterator:next" | "wrap-iterator:return" | "string-iterator" | "string-iterator-next" | "iterator-helper-next" | "iterator-helper-return" | `collection-member:${string}` | "promise-finally-forward" | "species-getter" | "proto-accessor:get" | "proto-accessor:set" | `promise-member:${string}` | `generator-member:${string}` | `agent-member:${string}` | `primitive-value:${string}` | `primitive-text:${string}` | `math-member:${string}` | `atomics-member:${string}` | `primitive-member:${string}`;
 type Primitive = SourcePrimitive;
 /** Callables and collection-iterator cells reachable from one escaping value;
@@ -164,6 +164,13 @@ const NATIVE_PROXY_INTERNAL_METHODS:ReadonlyMap<string,readonly NativeProxyOpera
     // Object/Reflect.defineProperty(O, P, Attributes) and
     // Object/Reflect.getOwnPropertyDescriptor(O, P), Reflect.deleteProperty(O, P).
     ["define-property",[{operand:0,traps:["defineProperty"],chain:false},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true},{operand:2,traps:PROXY_DESCRIPTOR_READ,chain:true}]],
+    ["reflect-define-property",[{operand:0,traps:["defineProperty"],chain:false},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true},{operand:2,traps:PROXY_DESCRIPTOR_READ,chain:true}]],
+    // Reflect.has(O, P): ToPropertyKey(P), then O.[[HasProperty]], which an
+    // ordinary object forwards to its prototype. Reflect.isExtensible and
+    // Reflect.preventExtensions: the target's own method.
+    ["reflect-has",[{operand:0,traps:["has"],chain:true},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
+    ["reflect-extensibility:isExtensible",[{operand:0,traps:["isExtensible"],chain:false}]],
+    ["reflect-extensibility:preventExtensions",[{operand:0,traps:["preventExtensions"],chain:false}]],
     ["own-descriptor",[{operand:0,traps:["getOwnPropertyDescriptor"],chain:false},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
     ["delete-property",[{operand:0,traps:["deleteProperty"],chain:false},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
     // ObjectDefineProperties(O, Properties): Properties' own keys, descriptors
@@ -306,7 +313,8 @@ const INITIAL_SOURCE_OPERATIONS: ReadonlyMap<string, ReadonlyMap<string, Operati
     ["Object", new Map([["is","object-is"],["preventExtensions","object-integrity:preventExtensions"],["seal","object-integrity:seal"],["freeze","object-integrity:freeze"],["isExtensible","object-integrity-test:isExtensible"],["isSealed","object-integrity-test:isSealed"],["isFrozen","object-integrity-test:isFrozen"],["keys","object-enumerable:keys"],["values","object-enumerable:values"],["entries","object-enumerable:entries"],["hasOwn","object-has-own:static"],["getPrototypeOf", "object-get-prototype"], ["setPrototypeOf", "set-prototype:object"], ["create", "create-object"], ["defineProperty", "define-property"], ["defineProperties", "define-properties"],
         ["getOwnPropertyDescriptor", "own-descriptor"], ["getOwnPropertyDescriptors", "own-descriptors"], ["getOwnPropertyNames", "object-own-keys:string"], ["getOwnPropertySymbols", "object-own-keys:symbol"]])],
     ["Reflect", new Map([["ownKeys", "reflect-own-keys"], ["get", "reflect-get"], ["getPrototypeOf", "reflect-get-prototype"], ["setPrototypeOf", "set-prototype:reflect"], ["apply", "reflect-apply"], ["construct", "construct"],
-        ["defineProperty", "define-property"], ["set", "set-property"], ["deleteProperty", "delete-property"], ["getOwnPropertyDescriptor", "own-descriptor"]])],
+        ["defineProperty", "reflect-define-property"], ["set", "set-property"], ["deleteProperty", "delete-property"], ["getOwnPropertyDescriptor", "own-descriptor"],
+        ["has", "reflect-has"], ["isExtensible", "reflect-extensibility:isExtensible"], ["preventExtensions", "reflect-extensibility:preventExtensions"]])],
 ]);
 /** Primitive prototype methods (keyed "<kind>:<name>") whose result kind is
  * fixed and which run no user code on a primitive receiver with primitive
@@ -689,7 +697,7 @@ function phaseSetProjects(set:SourcePhaseSet|undefined,root:Cell):boolean {
 const BOOLEAN_BINARY_RESULTS = new Set<ts.SyntaxKind>([
     ts.SyntaxKind.InKeyword, ts.SyntaxKind.InstanceOfKeyword,
 ]);
-const PROPERTY_MUTATIONS = new Set<Operation>(["define-property", "define-properties", "set-property", "delete-property"]);
+const PROPERTY_MUTATIONS = new Set<Operation>(["define-property", "reflect-define-property", "define-properties", "set-property", "delete-property"]);
 /** Callers through which a conditional effect's trigger is projected. */
 const CONDITIONAL_EFFECT_DEPTH = 8;
 const CONDITIONAL_EFFECT_PROJECTIONS = 16;
@@ -5344,10 +5352,23 @@ class SourceValueFlow {
         this.rule([method],()=>{for(const atom of method.values)if(atom!==this.primitive(undefined)&&atom!==this.primitive(null))this.publish(callee,atom);});
         this.publish(operand,this.nativeUnknown);
         const operands:ListPart[]=[{cell:proxy.target,spread:false}];
-        for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:operand,spread:false});
+        for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:trap==="defineProperty"&&index===1?this.proxyTrapDescriptor(context):operand,spread:false});
         const returned=this.newCell();this.proxyTrapResults.set(method,returned);
         this.invoke(context,callee,proxy.handler,operands,returned);
         return method;
+    }
+    /** A Proxy's [[DefineOwnProperty]] passes its trap
+     * FromPropertyDescriptor(Desc) (ES2026 10.5.6 step 8): a fresh ordinary
+     * object inheriting %Object.prototype% with only data properties, each of
+     * the six descriptor fields possibly absent. Its value, get and set are
+     * the caller's operands, which reached this native. */
+    private proxyTrapDescriptor(context:ts.Node):Cell {
+        const owner=this.descriptorOwner(context),object=this.newCell(),value=this.newCell(),flag=this.newCell();
+        this.publish(value,this.nativeUnknown);this.publish(flag,this.primitive(false));this.publish(flag,this.primitive(true));
+        for(const name of ["value","get","set"])this.defineField(owner,name,value,true);
+        for(const attribute of ["writable","enumerable","configurable"])this.defineField(owner,attribute,flag,true);
+        for(const name of ["value","writable","get","set","enumerable","configurable"])this.publish(this.presence(owner,name),this.primitive(false));
+        this.publish(object,{tag:"object",owner});return object;
     }
     /** Run a Proxy's traps and hand its target what the handler selects: an
      * absent trap (undefined or null) forwards that internal method, a
@@ -11678,11 +11699,13 @@ class SourceValueFlow {
                             const target=argv?.[0],key=argv?.[1];
                             if(!target){this.publish(this.globalMutation,this.unknown);continue;}
                             if(atom.operation==="define-properties" && argv?.[1])this.defineProperties(target,argv[1],node);
-                            else if(atom.operation==="define-property" && key && argv?.[2])this.defineProperty(target,key,argv[2],node);
+                            else if((atom.operation==="define-property"||atom.operation==="reflect-define-property") && key && argv?.[2])this.defineProperty(target,key,argv[2],node);
                             else if(key){const value=atom.operation==="set-property" && argv?.[2]?argv[2]:this.newCell();
                                 if(atom.operation==="delete-property")this.publish(value,this.unknown);
                                 this.writeComputedProperty(target,key,value,atom.operation==="delete-property"?"delete":"set",node,atom.operation==="set-property"?argv?.[3]??target:target);
                             }else this.writeProperty(target,null,this.empty,true,"define",node);
+                            // Object.defineProperty/defineProperties return the target;
+                            // Reflect.defineProperty, set and deleteProperty a Boolean.
                             if(atom.operation==="define-property"||atom.operation==="define-properties")this.copy(target,result!);
                             else {this.publish(result!,this.primitive(false));this.publish(result!,this.primitive(true));}
                             continue;
@@ -11836,6 +11859,18 @@ class SourceValueFlow {
                             continue;
                         }
                         if (atom.operation.startsWith("object-integrity-test:")) {
+                            this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));continue;
+                        }
+                        // Reflect.has(target, P), Reflect.isExtensible(target) and
+                        // Reflect.preventExtensions(target) (ES2026 28.1.9, 28.1.10,
+                        // 28.1.12): a non-Object target throws a TypeError; otherwise
+                        // ToPropertyKey(P) runs the key's ToPrimitive, and the target's
+                        // [[HasProperty]], [[IsExtensible]] or [[PreventExtensions]]
+                        // runs only Proxy traps (the native table above). The answer
+                        // is either Boolean; no operand escapes.
+                        if(atom.operation==="reflect-has"||atom.operation.startsWith("reflect-extensibility:")){
+                            const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));
+                            if(atom.operation==="reflect-has")this.convertList([argument(1)??omittedArgument],node,"string");
                             this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));continue;
                         }
                         if (atom.operation === "object-get-prototype" || atom.operation === "reflect-get-prototype") {
