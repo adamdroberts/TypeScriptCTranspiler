@@ -83,7 +83,7 @@ type Operation = "object-value-of" | `set-prototype:${"object"|"reflect"}` | `na
 type Primitive = SourcePrimitive;
 /** Callables and collection-iterator cells reachable from one escaping value;
  * a sink forwards them into one escaping call. */
-type EscapeReach={readonly callables:Set<Atom>;readonly iterators:Set<Cell>;readonly parents:Set<EscapeReach>;readonly sink?:{callable(atom:Atom):void;iterator(cell:Cell):void}};
+type EscapeReach={readonly callables:Set<Atom>;readonly iterators:Set<Cell>;readonly owners:Set<ObjectOwner>;readonly parents:Set<EscapeReach>;readonly sink?:{callable(atom:Atom):void;iterator(cell:Cell):void;owner?(owner:ObjectOwner):void}};
 /** direct: the value and everything reachable from it may be invoked.
  * argument: a native's non-callback argument, never invoked itself; what it
  * stores or inherits is reached as method. method: conversion methods,
@@ -2301,13 +2301,14 @@ class SourceValueFlow {
         const key=`${mode}:${kind}`;
         let reach=this.escapeReaches.get(key);if(!reach){reach={cells:new Map(),atoms:new Map()};this.escapeReaches.set(key,reach);}return reach;
     }
-    private newEscapeReach(sink?:EscapeReach["sink"]):EscapeReach {return {callables:new Set(),iterators:new Set(),parents:new Set(),...(sink?{sink}:{})};}
-    private pushEscapeReach(record:EscapeReach,callable?:Atom,iterator?:Cell):void {
+    private newEscapeReach(sink?:EscapeReach["sink"]):EscapeReach {return {callables:new Set(),iterators:new Set(),owners:new Set(),parents:new Set(),...(sink?{sink}:{})};}
+    private pushEscapeReach(record:EscapeReach,callable?:Atom,iterator?:Cell,owner?:ObjectOwner):void {
         const pending=[record];
         while(pending.length){
             const current=pending.pop()!;
             if(callable){if(current.callables.has(callable))continue;current.callables.add(callable);current.sink?.callable(callable);}
             else if(iterator){if(current.iterators.has(iterator))continue;current.iterators.add(iterator);current.sink?.iterator(iterator);}
+            else if(owner){if(current.owners.has(owner))continue;current.owners.add(owner);current.sink?.owner?.(owner);}
             for(const parent of current.parents)pending.push(parent);
         }
     }
@@ -2315,6 +2316,7 @@ class SourceValueFlow {
         if(from===into||from.parents.has(into))return;from.parents.add(into);
         for(const callable of [...from.callables])this.pushEscapeReach(into,callable);
         for(const iterator of [...from.iterators])this.pushEscapeReach(into,undefined,iterator);
+        for(const owner of [...from.owners])this.pushEscapeReach(into,undefined,undefined,owner);
     }
     private escapeCellReach(input:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct"):EscapeReach {
         const reach=this.escapeReach(sourceCallbacksOnly,kind);
@@ -2338,7 +2340,7 @@ class SourceValueFlow {
         // Program state a native can hand back: objects the program created
         // (literals, constructions, functions, collections). Intrinsics stay
         // outside; their unmodelled members already read as native values.
-        if(owner&&!sourceCallbacksOnly&&(atom.tag==="function"||this.sourceObjectOwners.has(owner)||this.ownerCreations.has(owner)||owner.collections||owner.collectionIterator))this.nativeAlias(owner);
+        if(owner&&!sourceCallbacksOnly&&(atom.tag==="function"||this.sourceObjectOwners.has(owner)||this.ownerCreations.has(owner)||owner.collections||owner.collectionIterator)){this.nativeAlias(owner);this.pushEscapeReach(result,undefined,undefined,owner);}
         if(atom.tag==="promise"){visit(atom.value);visit(atom.rejection);}
         if(atom.tag==="generator"){visit(atom.yielded);visit(atom.returned);}
         const transparent=kind==="method"&&atom.tag==="operation"&&TRANSPARENT_CALL_OPERATIONS.has(atom.operation);
@@ -2403,8 +2405,11 @@ class SourceValueFlow {
     /** Links one represented object to the shared native-alias cells. */
     private nativeAlias(owner:ObjectOwner):void {
         if(this.nativeAliasOwners.has(owner))return;this.nativeAliasOwners.add(owner);
-        this.creationOrderedMutation(owner,this.nativeAliasMutation,owner.shape);
-        for(const record of owner.collections?.values()??[])this.creationOrderedMutation(owner,this.nativeAliasMutation,record.shape);
+        // A native value can stand for the owner only once the owner has
+        // reached a native: the mutation is ordered by creation and escape.
+        const escaped=this.escapeOrderedMutation(owner,this.nativeAliasMutation);
+        this.creationOrderedMutation(owner,escaped,owner.shape);
+        for(const record of owner.collections?.values()??[])this.creationOrderedMutation(owner,escaped,record.shape);
         for(const{mode,context,keys}of this.nativeAliasEvents.values())this.recordUnknownProperty(owner,mode,context,keys);
         let linked=false;
         this.rule([this.nativeAliasKeys],()=>{
@@ -2473,7 +2478,8 @@ class SourceValueFlow {
         else if(!this.enclosingActivation(context)&&!this.sourceOrigins.has(this.sourceFile(context)))actuals=this.topLevelActuals(context);
         else this.publish(actuals,this.unknown);
         // Iterator elements are read through this escaping call's context.
-        const sink=this.newEscapeReach({callable:atom=>{if(atom.tag!=="unknown"||atom.native)this.publish(target,atom);else if(this.unknownCodeEscapes.has(context))this.activateOpaqueEffect(context);},iterator:cell=>visit(this.directIteratorElements(cell,context))});
+        const sink=this.newEscapeReach({callable:atom=>{if(atom.tag!=="unknown"||atom.native)this.publish(target,atom);else if(this.unknownCodeEscapes.has(context))this.activateOpaqueEffect(context);},iterator:cell=>visit(this.directIteratorElements(cell,context)),
+            owner:owner=>this.recordEscapePoint(owner,context)});
         const visit=(input:Cell,as:EscapeReachKind="direct"):void=>{const key=input.id+":"+as;if(seen.has(key))return;seen.add(key);this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as),sink);};
         this.escapedInvocationOrigins.set(invocation,context);
         if(!sourceCallbacksOnly)this.nativeEscapeInvocations.add(invocation);
@@ -3646,18 +3652,67 @@ class SourceValueFlow {
      * reach `owner` into `target` (its shape or a collection record's):
      * an effect whose origin strictly precedes the owner's represented
      * creation ran before the identity existed. */
+    /** The contexts at which a represented object reached a native (an
+     * escape graph's sink): from each on, a native value may be it. */
+    private readonly escapePoints=new Map<ObjectOwner,{points:Set<ts.Node>;changes:Cell}>();
+    private escapeRecord(owner:ObjectOwner):{points:Set<ts.Node>;changes:Cell} {
+        let record=this.escapePoints.get(owner);if(!record){record={points:new Set(),changes:this.newCell()};this.escapePoints.set(owner,record);}
+        return record;
+    }
+    private recordEscapePoint(owner:ObjectOwner,context:ts.Node):void {
+        const record=this.escapeRecord(owner);if(record.points.has(context))return;record.points.add(context);
+        this.publish(record.changes,{tag:"descriptor",identity:context});
+    }
+    /** The atoms of `source` (a native-alias mutation) that may reach an
+     * owner given where it escaped: an origin at a top-level position of a
+     * Script that strictly precedes every escape point cannot. An escape
+     * point inside a function, a repeated or dynamic context, or another
+     * Script not ordered after the origin keeps the origin. */
+    private escapeOrderedMutation(owner:ObjectOwner,source:Cell):Cell {
+        const record=this.escapeRecord(owner),result=this.newCell();
+        let rule!:Rule;rule=this.rule([source,record.changes],()=>{
+            // Every alias registration reaches an escape graph's sink, which
+            // records its point; until then no native value can be the owner.
+            if(!record.points.size)return;
+            for(const atom of source.values){
+                if(atom.tag==="unknown"&&atom.origin&&!this.enclosingActivation(atom.origin)&&
+                    [...record.points].every(point=>this.strictlyPrecedes(atom.origin!,point,rule)))continue;
+                this.publish(result,atom);
+            }
+        });
+        return result;
+    }
+    /** Whether `origin` (a top-level position) runs before every evaluation
+     * of `point`: in one Script by evaluation order, across root Scripts by
+     * their order, and for a point in generated code (a Script an evalScript
+     * runs, eval code) before each call that evaluates it. A point inside a
+     * function, a loop or a dynamic context may run at any time. The rule
+     * re-runs when the generated code gains a caller. */
+    private strictlyPrecedes(origin:ts.Node,point:ts.Node,rule:Rule,depth=0):boolean {
+        if(this.dynamicContext(point)||this.enclosingActivation(point)||this.repeatedActivationContext(point))return false;
+        const originFile=this.sourceFile(origin),pointFile=this.sourceFile(point);
+        if(originFile===pointFile)return this.evaluationOrder.before(origin,point);
+        const before=this.scriptOrder.get(originFile),after=this.scriptOrder.get(pointFile);
+        if(before!==undefined&&after!==undefined)return before.last<after.first;
+        const environment=this.evaluationEnvironments.get(pointFile);
+        if(!environment||depth>16)return false;
+        this.watch(rule,this.evaluationCallerChange(environment));
+        // Generated code no call has evaluated yet creates nothing yet.
+        return [...environment.callers.keys()].every(caller=>this.strictlyPrecedes(origin,caller,rule,depth+1));
+    }
     private creationOrderedMutation(owner:ObjectOwner,source:Cell,target:Cell):void {
         const creation=this.ownerCreations.get(owner);
         const activation=creation?this.enclosingActivation(creation):undefined;
         // These owners have no represented acyclic creation boundary. Every
         // origin is admissible, so retain the canonical graph directly.
         if(!creation||this.repeatedActivationContext(creation)){this.copy(source,target);return;}
-        this.rule([source,...(activation?[activation.active,this.activationTiming(activation)]:[])],()=>{
+        let rule!:Rule;rule=this.rule([source,...(activation?[activation.active,this.activationTiming(activation)]:[])],()=>{
             for(const atom of source.values){
                 if(creation&&(!activation||!this.activationTimed(activation))&&atom.tag==="unknown"&&atom.origin&&!this.enclosingActivation(atom.origin)&&!this.repeatedActivationContext(creation)){
                     const points=activation?.kind==="ordinary"?[...activation.active.values].map(origin=>origin.tag==="unknown"?origin.origin:undefined):activation?[undefined]:[creation];
                     if(points.length&&points.every(point=>{
                         if(!point||this.dynamicContext(point))return false;
+                        if(!this.enclosingActivation(point))return this.strictlyPrecedes(atom.origin!,point,rule);
                         if(this.sourceFile(atom.origin!)!==this.sourceFile(point)){
                             const before=this.scriptOrder.get(this.sourceFile(atom.origin!)),after=this.scriptOrder.get(this.sourceFile(point));
                             return before!==undefined&&after!==undefined&&before.last<after.first;
@@ -9041,6 +9096,10 @@ class SourceValueFlow {
             yields:this.newCell(),yieldReceives:this.newCell(),yieldThrows:this.exceptionCell(), returns: constructor?.returns ?? this.newCell(), throws: constructor?.throws ?? this.exceptionCell(),
             receiver: constructor?.receiver ?? this.newCell(), active: constructor?.active ?? this.newCell(), newTarget: constructor?.newTarget ?? this.newCell(), sourceText: (functionNode(node) ? this.dynamicSourceTexts.get(node) : null) ?? callableSourceText(node) ?? "function () { [native code] }" };
         this.functions.set(node, owner);
+        // A function or class expression creates its object when it is
+        // evaluated (a declaration's is instantiated with its scope).
+        // The position is the expression's parent, where it is evaluated.
+        if((ts.isFunctionExpression(node)||ts.isArrowFunction(node)||ts.isClassExpression(node))&&node.parent)this.ownerCreations.set(owner.fields,node.parent);
         const length=this.newCell();this.publish(length,this.primitive(activation?expectedArgumentCount(activation):0));this.defineField(owner.fields,"length",length);
         const name = this.newCell(), input = callableNameInput(node);
         this.defineField(owner.fields, "name", name);
@@ -9870,7 +9929,7 @@ class SourceValueFlow {
         const node = ts.isExpression(raw) ? unwrap(raw) : raw;
         let result = this.cells.get(node);
         if (!result) {
-            result = this.newCell(); this.cells.set(node, result); this.initializers.push({ node, result });
+            result = this.newCell(); this.cells.set(node, result); this.initializers.push({ node, result }); this.uninitializedCells.add(result);
         }
         return result;
     }
@@ -10856,7 +10915,10 @@ class SourceValueFlow {
                             // receives unknown native values, so the elements it may be
                             // handed stay direct callees of the escape.
                             const callsCallback=directCallees==="all"||!!directCallees&&directCallees.size>0;
-                            this.escapeCallableArgument(nativeReceiver,node,false,arrayEffect&&!callsCallback?"elements":"direct",conditioned);
+                            // Another Realm's original global binding (a global function,
+                            // constructor or namespace object) never uses its this value
+                            // when called (ES2026 19.2-19.4): its receiver does not reach it.
+                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,arrayEffect&&!callsCallback?"elements":"direct",conditioned);
                             for (const [index,argument] of argumentsEscaping.entries()) {
                                 if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,conditioned);
                                 this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned);
@@ -12248,8 +12310,15 @@ class SourceValueFlow {
         }
         return binding;
     }
+    /** Expression cells whose initializer (the rules that give them their
+     * values) has not run yet. */
+    private readonly uninitializedCells=new Set<Cell>();
     private sealSourceValue(node:ts.Node,cell:Cell,guardedOnly=false):boolean {
         if(cell.values.nonempty)return false;
+        // A cell the seal pass itself created (a guard's or a choice proof's
+        // operand) has not been initialized: it is empty only because its
+        // rules have not run, so the next worklist pass decides it.
+        if(this.uninitializedCells.has(cell))return true;
         // A read narrowed by typeof whose every value is of another type is in
         // a branch that never runs: it completes no value.
         if(this.narrowedReads.get(cell)?.values.nonempty){this.publish(cell,this.abrupt);return true;}
@@ -12279,7 +12348,7 @@ class SourceValueFlow {
             while (this.moduleNamespacePending.length || this.initializers.length || this.queueCursor < this.queue.length || this.primitiveChanges.size) {
                 if (++runs > budget || this.nextCell > cellBudget || (runs & 4095) === 0 && process.memoryUsage().rss - memoryBase > memoryLimit) { exhausted = true; break solving; }
                 if (this.moduleNamespacePending.length) { const namespace = this.moduleNamespacePending.pop()!; this.initializeModuleNamespace(namespace.source,namespace.symbol,namespace.owner); }
-                else if (this.initializers.length) { const initializer = this.initializers.pop()!; this.initialize(initializer.node, initializer.result); }
+                else if (this.initializers.length) { const initializer = this.initializers.pop()!; this.uninitializedCells.delete(initializer.result); this.initialize(initializer.node, initializer.result); }
                 else if (this.primitiveChanges.size) this.flushPrimitiveChanges();
                 else {
                     const rule = this.queue[this.queueCursor++]!; rule.queued = false;
