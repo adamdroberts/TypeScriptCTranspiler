@@ -670,7 +670,7 @@ interface EvaluationEnvironment {
     readonly references: Map<ts.Identifier, {value: Cell; writes: Cell}>;
     readonly declarations:Map<string,{node:ts.Identifier;function?:ts.FunctionDeclaration;annexB?:true;updates?:ts.FunctionDeclaration[]}>;
 }
-interface SourceRealmRecord {objectPrototype?:Cell;readonly bindings:Map<string,Cell>;owner?:ObjectOwner;host?:ObjectOwner;readonly global:Atom;readonly record:Atom;readonly operations:Map<Operation,Atom>;readonly intrinsics:Map<string,Atom>;}
+interface SourceRealmRecord {objectPrototype?:Cell;lexicals?:Map<string,Cell>;readonly bindings:Map<string,Cell>;owner?:ObjectOwner;host?:ObjectOwner;readonly global:Atom;readonly record:Atom;readonly operations:Map<Operation,Atom>;readonly intrinsics:Map<string,Atom>;}
 type SourceActivation=FunctionOwner|ts.SourceFile;
 interface SourcePromiseDestination {readonly value:Cell;readonly rejection:Cell;readonly origin:ts.Node;resolvers?:Map<ts.Node,readonly Cell[]>;}
 type SourceReferenceExpression=ts.PropertyAccessExpression|ts.ElementAccessExpression;
@@ -1059,6 +1059,10 @@ class SourceValueFlow {
     private readonly fsModules = new Map<string,{value:Cell;owner:ObjectOwner}>();
     private readonly fsExportValues = new Map<string,Cell>();
     private readonly globalLexicals = new Map<string,{value:Cell;mutable:boolean}>();
+    /** Names a generated Script declares with let, const or class at its top
+     * level: in a Realm such a Script runs in, they are that Realm's global
+     * lexical bindings, not its global object's properties. */
+    private readonly scriptLexicalNames = new Set<string>();
     private readonly collectionKeys=new Map<Cell,Cell>();
     private readonly collectionPrototypes=new Map<CollectionKind,Cell>();
     private readonly collectionConstruction=new Map<ts.Node,Map<string,Cell>>();
@@ -1391,6 +1395,18 @@ class SourceValueFlow {
             }
             const file = entry.entry ? program.getSourceFile(path.resolve(entry.entry)) : undefined;
             if (!file) continue;
+            if (entry.kind === "script") for (const statement of file.statements) {
+                if (ts.isClassDeclaration(statement) && statement.name) this.scriptLexicalNames.add(statement.name.text);
+                if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.BlockScoped)) continue;
+                for (const declaration of statement.declarationList.declarations) {
+                    const pending: ts.BindingName[] = [declaration.name];
+                    while (pending.length) {
+                        const name = pending.pop()!;
+                        if (ts.isIdentifier(name)) this.scriptLexicalNames.add(name.text);
+                        else for (const element of name.elements) if (!ts.isOmittedExpression(element)) pending.push(element.name);
+                    }
+                }
+            }
             if (entry.kind === "direct" || entry.kind === "indirect" || entry.kind === "script") {
                 const environment: EvaluationEnvironment = {source:file,direct:entry.kind === "direct",...(entry.kind === "script"?{script:true}:{}),realms:this.newCell(),callers:new Map(),references:new Map(),declarations:new Map()};
                 this.evaluationEnvironments.set(file,environment);
@@ -3143,6 +3159,8 @@ class SourceValueFlow {
         const scope=this.functionBindings.get(symbol)!;
         const cell=scope.kind==="var"&&ts.isSourceFile(scope.scope)&&this.scriptOrder.has(scope.scope)?this.globalBinding(scope.name):this.newCell();
         this.bindings.set(symbol,cell);
+        // A generated Script's top-level function is its Realm's global.
+        if(scope.kind==="var"&&ts.isSourceFile(scope.scope))this.connectScriptDeclarations(symbol,cell);
         if(scope.kind==="lexical")this.copy(this.cell(scope.functions.at(-1)!),cell);
         else{
             const last=scope.functions.at(-1);if(last)this.copy(this.cell(last),cell);
@@ -3216,7 +3234,7 @@ class SourceValueFlow {
     private binding(node: ts.Identifier): Cell {
         const argumentsOwner=this.implicitArgumentsOwner(node);if(argumentsOwner)return this.argumentsBinding(argumentsOwner);
         const origin = declarativeSourceBindingSymbol(this.checker, node);
-        if(this.evaluationGlobalTargets.has(node)){const realm=this.evaluationGlobalTargets.get(node)!;return (realm===this.currentRealm?this.globalLexicals.get(node.text)?.value:undefined)??this.realmBinding(realm,node.text);}
+        if(this.evaluationGlobalTargets.has(node)){const realm=this.evaluationGlobalTargets.get(node)!;return (realm===this.currentRealm?this.globalLexicals.get(node.text)?.value:undefined)??(this.scriptLexicalNames.has(node.text)?this.realmLexical(realm,node.text):this.realmBinding(realm,node.text));}
         const activation=this.enclosingActivation(node);
         const injected=activation&&this.evaluationVarBindings.get(activation)?.get(node.text);
         if(injected&&!!this.evaluationDeclarationBindings.get(injected)?.origins.size&&!(origin?.declarations??[]).some(declaration=>
@@ -3263,7 +3281,7 @@ class SourceValueFlow {
         const sourceGlobal = declaration && this.scriptDeclarationBinding(declaration, node.text);
         if (sourceGlobal) {
             if (callableDefinition(declaration!)) this.copy(this.cell(declaration!), sourceGlobal);
-            this.bindings.set(symbol, sourceGlobal);
+            this.bindings.set(symbol, sourceGlobal);this.connectScriptDeclarations(symbol,sourceGlobal);
             return sourceGlobal;
         }
         let cell = this.bindings.get(symbol);
@@ -3271,8 +3289,62 @@ class SourceValueFlow {
             cell = this.newCell(); this.bindings.set(symbol, cell);
             const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
             if (declaration && callableDefinition(declaration)) this.copy(this.cell(declaration), cell);
+            this.connectScriptDeclarations(symbol,cell);
         }
         return cell;
+    }
+    /** GlobalDeclarationInstantiation binds every top-level declaration of
+     * a Script before its body runs, whether or not the Script itself reads
+     * it; binding each name links it to the Realms the Script runs in. */
+    private instantiateScriptDeclarations(source:ts.SourceFile):void {
+        if(this.instantiatedScripts.has(source))return;this.instantiatedScripts.add(source);
+        for(const statement of source.statements){
+            if((ts.isFunctionDeclaration(statement)||ts.isClassDeclaration(statement))&&statement.name)this.binding(statement.name);
+            if(!ts.isVariableStatement(statement))continue;
+            for(const declaration of statement.declarationList.declarations){
+                const pending:ts.BindingName[]=[declaration.name];
+                while(pending.length){const name=pending.pop()!;if(ts.isIdentifier(name))this.binding(name);else for(const element of name.elements)if(!ts.isOmittedExpression(element))pending.push(element.name);}
+            }
+        }
+    }
+    private readonly instantiatedScripts=new Set<ts.SourceFile>();
+    /** A Realm's global lexical binding (its global Environment Record's
+     * [[DeclarativeRecord]]): the current Realm's globalLexicals, another
+     * Realm's own map. */
+    private realmLexical(realm:SourceRealmRecord,name:string):Cell {
+        if(realm===this.currentRealm){
+            let entry=this.globalLexicals.get(name);if(!entry){entry={value:this.newCell(),mutable:true};this.globalLexicals.set(name,entry);}
+            return entry.value;
+        }
+        const lexicals=realm.lexicals??=new Map();let cell=lexicals.get(name);if(!cell){cell=this.newCell();lexicals.set(name,cell);}
+        return cell;
+    }
+    /** GlobalDeclarationInstantiation (ES2026 16.1.7) of a generated Script
+     * in each Realm that evaluates it: a top-level var or function declaration
+     * is that Realm's global object property, a let, const or class
+     * declaration its global lexical binding. The declaration's own cell (one
+     * per name: the checker merges Script globals) and each Realm's binding
+     * share their values in both directions, so other Scripts' references,
+     * which resolve through the Realm, see them. */
+    private connectScriptDeclarations(symbol:ts.Symbol,cell:Cell):void {
+        for(const declaration of symbol.declarations??[]){
+            let selected:ts.Node=declaration;
+            while(ts.isBindingElement(selected))selected=selected.parent.parent;
+            const source=selected.getSourceFile(),environment=this.evaluationEnvironments.get(source);
+            if(!environment?.script)continue;
+            let lexical:boolean;
+            if(ts.isFunctionDeclaration(selected)&&selected.parent===source)lexical=false;
+            else if(ts.isClassDeclaration(selected)&&selected.parent===source)lexical=true;
+            else if(ts.isVariableDeclaration(selected)&&ts.isVariableDeclarationList(selected.parent)&&ts.isVariableStatement(selected.parent.parent)&&selected.parent.parent.parent===source)
+                lexical=!!(selected.parent.flags&ts.NodeFlags.BlockScoped);
+            else continue;
+            const name=symbol.name,seen=new Set<SourceRealmRecord>(),realms=environment.realms;
+            this.rule([realms],()=>{for(const atom of realms.values){
+                if(atom.tag!=="realm-record"||seen.has(atom.realm))continue;seen.add(atom.realm);
+                const target=lexical?this.realmLexical(atom.realm,name):this.realmBinding(atom.realm,name);
+                this.copy(cell,target);this.copy(target,cell);
+            }});
+        }
     }
     private connectEvaluationReference(environment:EvaluationEnvironment,node:ts.Identifier,
         reference:{value:Cell;writes:Cell},caller:ts.Node,realm:SourceRealmRecord):void {
@@ -3314,6 +3386,7 @@ class SourceValueFlow {
     private connectEvaluationEnvironment(source:string,caller:ts.Node,direct:boolean,realm:SourceRealmRecord,script=false):void {
         for(const environment of this.evaluationSourceEnvironments.get(source)??[]) {
             if(environment.direct!==direct||!!environment.script!==script)continue;
+            if(script)this.instantiateScriptDeclarations(environment.source);
             if(!this.connectGeneratedEnvironment(environment,caller,realm))continue;
             if(direct&&isStrictCodeContext(caller))continue;
             for(const[name,declaration]of environment.declarations){
