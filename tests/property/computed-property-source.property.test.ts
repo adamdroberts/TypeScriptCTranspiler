@@ -50,7 +50,11 @@ test("computed source keys follow one primitive projection and assignment target
   // independently observed String source. Non-Strings enter eval unchanged.
   if(choices!==null)expect(choices).toEqual(expect.arrayContaining(JSON.parse(reference.stdout.toString()).filter((value:unknown)=>typeof value==="string")));
  }
- for(const source of ['var key=external;var object={source:"229;"};eval(object[key]);','var key="source";key=external;var object={source:"229;"};eval(object[key]);','var key="source";for(key of external){}var object={source:"229;"};eval(object[key]);','var key="source";for(key in external){}var object={source:"229;"};eval(object[key]);','class C {}var object={};object[external];eval(C.toString());'])expect(sourceEvaluationInvocations(program(source)).some(call=>call.choices===null)).toBe(true);
+ for(const source of ['var key=external;var object={source:"229;"};eval(object[key]);','var key="source";key=external;var object={source:"229;"};eval(object[key]);','var key="source";for(key of external){}var object={source:"229;"};eval(object[key]);','class C {}var object={};object[external];eval(C.toString());'])expect(sourceEvaluationInvocations(program(source)).some(call=>call.choices===null)).toBe(true);
+ // A for-in key is a String (ES2026 14.7.5.9 EnumerateObjectProperties):
+ // ToPropertyKey runs no code, and the only String any key selects is the
+ // object's own source; every inherited %Object.prototype% value is not one.
+ expect(sourceEvaluationInvocations(program('var key="source";for(key in external){}var object={source:"229;"};eval(object[key]);')).map(call=>call.choices)).toEqual([["229;"]]);
 });
 test("computed property sources and deep key forwarding match Node in both memory modes",async()=>{
  const pieces=subjects.map((source,index)=>'{'+source.replace(/\bvar /g,'let ').replace(/eval\((.*)\);$/,`print("case${index}:"+String(eval($1)));`)+'}');

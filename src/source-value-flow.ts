@@ -1168,6 +1168,12 @@ class SourceValueFlow {
     private readonly wellKnownSymbols = new Map([...runtimeWellKnownSymbolDescriptions].map(([name, description]) => [name, Symbol(description)]));
     private readonly nonString: Atom = { tag: "non-string" };
     private readonly numericValues = new Map<number, Atom>();
+    /** The one non-string atom of each kinds mask. The atom carries no
+     * identity of its own (a key of that kind is an open domain), so a fresh
+     * atom per site or per call only repeated the same fact in every
+     * collection it reached, and each copy was walked again on every
+     * re-flattening. */
+    private nonStringKinds(kinds:number):Atom {let value=this.numericValues.get(kinds);if(!value){value={tag:"non-string",kinds};this.numericValues.set(kinds,value);}return value;}
     private readonly unknown: Atom = { tag: "unknown" };
     /** An unmodelled value produced by a bounded native (an Array, Iterator,
      * RegExp or other builtin method without a precise model): it is a
@@ -3221,7 +3227,7 @@ class SourceValueFlow {
         else{const thrower=this.newCell();this.publish(thrower,this.operation("throw-type-error"));this.defineAccessor(owner,"callee","get",thrower);this.defineAccessor(owner,"callee","set",thrower);const presence=this.ownPresence(owner,"callee");presence.initial=true;this.publish(presence.facts,this.primitive(true));this.publish(presence.enumerable,this.primitive(false));}
         const parameters=new Map<number,Cell>(),names=new Set<string>();
         if(mapped)for(let index=fn.parameters.length-1;index>=0;index--){const name=fn.parameters[index]!.name as ts.Identifier;if(names.has(name.text))continue;names.add(name.text);parameters.set(index,this.binding(name));}
-        const unknownLength:Atom={tag:"non-string",kinds:KIND_NUMBER},indices=this.newCell();this.publish(indices,unknownLength);
+        const unknownLength=this.nonStringKinds(KIND_NUMBER),indices=this.newCell();this.publish(indices,unknownLength);
         this.rule([fn.actualChanges],()=>{for(const call of fn.actuals.values()){
             if(record.seen.has(call))continue;record.seen.add(call);
             if(call.args){this.publish(record.length,this.primitive(call.args.length));for(const[index,input]of call.args.entries())this.defineField(owner,String(index),input,true);}
@@ -4363,8 +4369,7 @@ class SourceValueFlow {
     private nativePrimitive(result:Cell,hint:PrimitiveHint):void {
         this.publish(result,this.unknownString);
         if(hint==="string")return;
-        let other=this.numericValues.get(KIND_PRIMITIVE&~KIND_STRING);
-        if(!other){other={tag:"non-string",kinds:KIND_PRIMITIVE&~KIND_STRING};this.numericValues.set(KIND_PRIMITIVE&~KIND_STRING,other);}
+        const other=this.nonStringKinds(KIND_PRIMITIVE&~KIND_STRING);
         this.publish(result,other);
     }
     /** ToPrimitive runs code only for an operand that is not a primitive, so
@@ -4382,6 +4387,26 @@ class SourceValueFlow {
      * its toString) meet the same memoized toString and join cells instead
      * of making new ones at every level. */
     private readonly conversionReceivers=new WeakMap<object,Map<PrimitiveHint,Map<Atom,Cell>>>();
+    private readonly opaqueConversionReceivers=new Map<ts.Node,Map<PrimitiveHint,Cell>>();
+    /** The receivers whose conversion at `context` with `hint` runs on an
+     * opaque shape: their @@toPrimitive, toString and valueOf may be any
+     * callable unknown code stored, and each such callable runs with some
+     * of them as its receiver. One receiver cell per site and hint holds
+     * every such object, so the three member calls are made once per site
+     * instead of once per object (every native exception reaching a catch
+     * that converts it is one such object). */
+    private opaqueConversionReceiver(context:ts.Node,hint:PrimitiveHint):Cell {
+        let hints=this.opaqueConversionReceivers.get(context);if(!hints){hints=new Map();this.opaqueConversionReceivers.set(context,hints);}
+        let receiver=hints.get(hint);if(receiver)return receiver;
+        receiver=this.newCell();hints.set(hint,receiver);
+        const hintValue=this.atomCell(this.primitive(hint));
+        for(const key of [this.wellKnownSymbols.get("toPrimitive")!,"toString","valueOf"] as const){
+            const member=this.property(receiver,key,context),callee=this.newCell();
+            this.rule([member],()=>{for(const value of member.values)if(value.tag==="function"||value.tag==="bound")this.publish(callee,value);});
+            this.invoke(context,callee,receiver,typeof key==="symbol"?[{cell:hintValue,spread:false}]:[],this.newCell());
+        }
+        return receiver;
+    }
     private readonly conversionWithoutContext={};
     /** The static key of a call `base.key(...)` or `base["key"](...)`. */
     private staticMemberCallKey(node:ts.Node):string|undefined {
@@ -4491,7 +4516,7 @@ class SourceValueFlow {
         const previous = conversions.get(hint); if (previous) return previous;
         const result = this.newCell(); conversions.set(hint, result);
         const replayed = this.replayDepth > 0;
-        const selected = new Set<Atom>(), opaqueConversions = new Set<Atom>();
+        const selected = new Set<Atom>();
         let rule!: Rule;
         rule = this.rule([source], () => {
             for (const atom of source.values) {
@@ -4550,16 +4575,7 @@ class SourceValueFlow {
                 // in the graph (intrinsic conversion methods run no user code).
                 if (opaque) {
                     this.publish(result, this.unknown); const handler = this.exceptionHandlers.get(context); if (handler) this.publish(handler, this.unknown); this.activateOpaqueEffect(context);
-                    if (!opaqueConversions.has(atom)) {
-                        opaqueConversions.add(atom);
-                        const receiver = this.newCell(); this.publish(receiver, atom);
-                        const hintValue = this.newCell(); this.publish(hintValue, this.primitive(hint));
-                        for (const key of [this.wellKnownSymbols.get("toPrimitive")!, "toString", "valueOf"] as const) {
-                            const member = this.property(receiver, key, context), callee = this.newCell();
-                            this.rule([member], () => {for (const value of member.values) if (value.tag === "function" || value.tag === "bound") this.publish(callee, value);});
-                            this.invoke(context, callee, receiver, typeof key === "symbol" ? [{cell: hintValue, spread: false}] : [], this.newCell());
-                        }
-                    }
+                    this.publish(this.opaqueConversionReceiver(context,hint),atom);
                     continue;
                 }
                 // An unmodelled builtin prototype contributes builtin conversion
@@ -4845,7 +4861,7 @@ class SourceValueFlow {
             if(atom.tag==="primitive"&&typeof atom.value==="symbol"&&!symbols)continue;
             if(atom.tag==="non-string"&&!symbols&&symbol){
                 const kinds=(atom.kinds??(KIND_PRIMITIVE&~KIND_STRING))&~KIND_SYMBOL;
-                let value=filtered.get(kinds);if(!value){value=kinds?{tag:"non-string",kinds}:this.abrupt;filtered.set(kinds,value);}convert(value);
+                let value=filtered.get(kinds);if(!value){value=kinds?this.nonStringKinds(kinds):this.abrupt;filtered.set(kinds,value);}convert(value);
             }else convert(atom);
         }});
         return result;
@@ -5730,9 +5746,9 @@ class SourceValueFlow {
         };
         const owner=this.descriptorOwner(context),values=this.newCell(),indices=this.newCell(),length=this.newCell();
         this.arrayOwner(context,owner);
-        this.defineField(owner,"length",length,false);this.publish(indices,{tag:"non-string",kinds:KIND_NUMBER});
+        this.defineField(owner,"length",length,false);this.publish(indices,this.nonStringKinds(KIND_NUMBER));
         this.defineField(owner,null,values,true,indices);
-        const unknownNumber:Atom={tag:"non-string",kinds:KIND_NUMBER},unknownSymbol:Atom={tag:"non-string",kinds:KIND_SYMBOL};
+        const unknownNumber=this.nonStringKinds(KIND_NUMBER),unknownSymbol=this.nonStringKinds(KIND_SYMBOL);
         let escaped=false;const escapedTrapResults=new Set<Cell>();
         // With an incomplete key List, an ordinary object's values are still
         // its string-keyed property values read by [[Get]] (accessors run),
@@ -5989,7 +6005,7 @@ class SourceValueFlow {
                 for(const attribute of ["writable","enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
                 if(key)this.publish(result,this.primitive(undefined));
                 else{
-                    const keys=this.newCell();this.publish(keys,this.unknownString);this.publish(keys,{tag:"non-string",kinds:KIND_SYMBOL});
+                    const keys=this.newCell();this.publish(keys,this.unknownString);this.publish(keys,this.nonStringKinds(KIND_SYMBOL));
                     this.defineField(collection,null,native,true,keys);
                 }
             }
@@ -6044,7 +6060,7 @@ class SourceValueFlow {
                         // A String wrapper's `length` and in-range index keys are
                         // frozen data properties (sec-string-exotic-objects).
                         const value=this.newCell();
-                        if(name==="length"){if(text!==null)this.publish(value,this.primitive(text.length));else this.publish(value,{tag:"non-string",kinds:KIND_NUMBER});}
+                        if(name==="length"){if(text!==null)this.publish(value,this.primitive(text.length));else this.publish(value,this.nonStringKinds(KIND_NUMBER));}
                         else if(text!==null){const index=Number(name);if(index<text.length)this.publish(value,this.primitive(text[index]!));else{this.publish(result,this.primitive(undefined));continue;}}
                         else{this.publish(value,this.unknownString);this.publish(result,this.primitive(undefined));}
                         const descriptor=this.descriptorOwner(context);this.defineField(descriptor,"value",value);
@@ -6556,7 +6572,7 @@ class SourceValueFlow {
         return this.anyNumberKeyCell;
     }
     private numberValue():Atom {
-        let value=this.numericValues.get(KIND_NUMBER);if(!value){value={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,value);}return value;
+        const value=this.nonStringKinds(KIND_NUMBER);return value;
     }
     /** The RegExp object a literal or construction site creates; repeated
      * evaluations share the site's owner like an object literal's. */
@@ -7616,7 +7632,7 @@ class SourceValueFlow {
             // run no code.
             else if(this.isNativeValue(atom)){
                 if(kind==="boolean"){this.publish(payload,this.primitive(true));this.publish(payload,this.primitive(false));}
-                else this.publish(payload,kind==="string"?this.unknownString:{tag:"non-string",kinds:mask});
+                else this.publish(payload,kind==="string"?this.unknownString:this.nonStringKinds(mask));
                 this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));
             }
             else if(atom.tag==="unknown"||atom.tag==="opaque-object"){this.publish(result,this.unknown);this.activateOpaqueEffect(context);}
@@ -8050,7 +8066,7 @@ class SourceValueFlow {
         const key=receiver.id+":"+(args?.map(cell=>cell.id).join(",")??"sequence:"+sequence?.id),previous=calls.get(key);if(previous)return previous;
         const result=this.newCell(),objects=this.toObject(receiver,context),selected=this.newCell(),values=this.newCell(),indices=this.newCell(),extent=this.newCell();calls.set(key,result);
         if(args)for(const value of args)this.copy(value,values);else if(sequence)this.copy(this.allArgumentValues(sequence),values);else this.publish(values,this.unknown);
-        let number=this.numericValues.get(KIND_NUMBER);if(!number){number={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,number);}
+        const number=this.nonStringKinds(KIND_NUMBER);
         this.publish(indices,number);this.publish(extent,number);
         const length=this.coerceCell(this.property(objects,"length",context),context,"length");let rule!:Rule;
         rule=this.rule([length],()=>{
@@ -8653,7 +8669,7 @@ class SourceValueFlow {
         // Native callable metadata remains primitive data even when its
         // exact spelling or expected argument count is not represented.
         if(owner&&atom.tag==="builtin"&&atom.normalResult!=="not-callable"){
-            let number=this.numericValues.get(KIND_NUMBER);if(!number){number={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,number);}
+            const number=this.nonStringKinds(KIND_NUMBER);
             for(const [key,value]of [["name",this.unknownString],["length",number]] as const)if(!owner.fields.has(key)){
                 const cell=this.newCell();this.publish(cell,value);this.defineField(owner,key,cell,false);
             }
@@ -8773,7 +8789,7 @@ class SourceValueFlow {
                 const prototype=this.newCell();this.publish(prototype,this.intrinsic("prototype","ordinary",atom.realm));
                 owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
                 const name=this.newCell(),length=this.newCell();this.publish(name,this.unknownString);
-                let numeric=this.numericValues.get(KIND_NUMBER);if(!numeric){numeric={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,numeric);}this.publish(length,numeric);
+                const numeric=this.nonStringKinds(KIND_NUMBER);this.publish(length,numeric);
                 this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }
             return owner;
@@ -8879,7 +8895,7 @@ class SourceValueFlow {
                 return;
             }
             if(kinds&KIND_STRING&&atom.tag!=="primitive"&&typeof key==="string"){
-                if(key==="length"){let number=this.numericValues.get(KIND_NUMBER);if(!number){number={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,number);}this.publish(result,number);}
+                if(key==="length"){const number=this.nonStringKinds(KIND_NUMBER);this.publish(result,number);}
                 else if(Number.isSafeInteger(Number(key))&&Number(key)>=0&&String(Number(key))===key){this.publish(result,this.unknownString);this.publish(result,this.primitive(undefined));}
             }
             for(const prototype of this.kindPrototypes(kinds)){
@@ -9791,7 +9807,7 @@ class SourceValueFlow {
         let modes=contexts.get(context);if(!modes){modes=new Map();contexts.set(context,modes);}const prior=modes.get(operation);if(prior)return prior;
         const elements=this.newCell(),activity=this.newCell();modes.set(operation,{elements,activity});
         const keys=new Map<number,Cell>(),pairs=new Map<number,Cell>();
-        const missingKey=this.newCell(),missingValue=this.newCell();this.publish(missingKey,{tag:"non-string",kinds:KIND_NUMBER});this.publish(missingValue,this.primitive(undefined));
+        const missingKey=this.newCell(),missingValue=this.newCell();this.publish(missingKey,this.nonStringKinds(KIND_NUMBER));this.publish(missingValue,this.primitive(undefined));
         const missing=operation==="keys"?missingKey:operation==="values"?missingValue:this.collectionPair(missingKey,missingValue,context);
         let abstract:Cell|undefined;
         const appendAbstract=()=>{
@@ -10101,8 +10117,8 @@ class SourceValueFlow {
             if(atom.tag==="unknown"){
                 if(names.has("string"))this.publish(target,this.unknownString);
                 if(names.has("number"))this.publish(target,this.numberValue());
-                if(names.has("bigint"))this.publish(target,{tag:"non-string",kinds:KIND_BIGINT});
-                if(names.has("symbol"))this.publish(target,{tag:"non-string",kinds:KIND_SYMBOL});
+                if(names.has("bigint"))this.publish(target,this.nonStringKinds(KIND_BIGINT));
+                if(names.has("symbol"))this.publish(target,this.nonStringKinds(KIND_SYMBOL));
                 if(names.has("boolean")){this.publish(target,this.primitive(true));this.publish(target,this.primitive(false));}
                 if(names.has("undefined")){this.publish(target,this.primitive(undefined));this.publish(target,atom);}
                 if(names.has("null")||names.has("object")&&!split)this.publish(target,this.primitive(null));
@@ -10231,7 +10247,7 @@ class SourceValueFlow {
                         }
                         if (fromStored) linkComputed();
                         const kinds=this.primitiveKinds(converted[0]!)&KIND_NUMERIC||KIND_NUMERIC;
-                        let value=this.numericValues.get(kinds);if(!value){value={tag:"non-string",kinds};this.numericValues.set(kinds,value);}
+                        const value=this.nonStringKinds(kinds);
                         this.publish(stored,value);
                     }
                 });
@@ -10663,7 +10679,11 @@ class SourceValueFlow {
         const constructedReceiver=this.newCell();
         this.publish(constructedReceiver,{tag:"object",owner:this.owner(node)});
         const boundValues = new Map<string, Atom>();
-        const omittedArgument = this.newCell(); this.publish(omittedArgument, this.primitive(undefined));
+        // An omitted argument is the one constant undefined cell: a return
+        // projection is keyed by its actual cells' identities, and a fresh
+        // cell per call made every call that omits an argument a distinct
+        // projection of the callee's whole return graph.
+        const omittedArgument = this.atomCell(this.primitive(undefined));
         const convertArguments = (args: readonly Cell[] | null): readonly Cell[] | null =>
             args ? this.convertList(args, node, "text") : null;
         const seen = new Map<Atom, Set<string>>();
@@ -11076,7 +11096,7 @@ class SourceValueFlow {
                         if(invocation.construct){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node));continue;}
                         if(handler)this.publish(handler,this.nativeException(node));
                         const normalKinds=operation==="IS_LOCK_FREE"?KIND_BOOLEAN:operation==="NOTIFY"?KIND_NUMBER:KIND_NUMERIC;
-                        let normal=this.numericValues.get(normalKinds);if(!normal){normal={tag:"non-string",kinds:normalKinds};this.numericValues.set(normalKinds,normal);}
+                        const normal=this.nonStringKinds(normalKinds);
                         this.normalResults.set(result,operation==="WAIT"?this.unknownString:operation==="WAIT_ASYNC"?this.abrupt:normal);
                         if(!argv){this.publish(result,this.unknown);this.activateOpaqueEffect(node);continue;}
                         // Brand validation does not call user code. Scalar conversion
@@ -11091,7 +11111,7 @@ class SourceValueFlow {
                         if(operation==="IS_LOCK_FREE"){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}
                         else if(operation==="WAIT")for(const text of ["ok","not-equal","timed-out"])this.publish(result,this.primitive(text));
                         else if(operation==="WAIT_ASYNC")this.copy(this.atomicsWaitResult(node),result);
-                        else {const kinds=operation==="NOTIFY"?KIND_NUMBER:KIND_NUMERIC;let value=this.numericValues.get(kinds);if(!value){value={tag:"non-string",kinds};this.numericValues.set(kinds,value);}this.publish(result,value);}
+                        else {const kinds=operation==="NOTIFY"?KIND_NUMBER:KIND_NUMERIC;const value=this.nonStringKinds(kinds);this.publish(result,value);}
                         continue;
                     }
                     if(atom.tag==="operation"&&atom.operation.startsWith("primitive-member:")) {
@@ -11160,7 +11180,7 @@ class SourceValueFlow {
                             if(receiverKinds&~normalKinds)this.publish(result,this.abrupt);
                             if(receiverKinds&normalKinds){
                                 if(kind.string)this.publish(result,this.unknownString);
-                                if(kind.number){let value=this.numericValues.get(KIND_NUMBER);if(!value){value={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,value);}this.publish(result,value);}
+                                if(kind.number){const value=this.nonStringKinds(KIND_NUMBER);this.publish(result,value);}
                                 if(kind.boolean){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}
                                 if(kind.undefined)this.publish(result,this.primitive(undefined));
                                 if(kind.strings)this.copy(this.regexpStringArray(node,"split"),result);
@@ -11191,7 +11211,7 @@ class SourceValueFlow {
                                         if(converted)continue;converted=true;
                                         if(kind){
                                             if(kind.string)this.publish(result,this.unknownString);
-                                            if(kind.number){let number=this.numericValues.get(KIND_NUMBER);if(!number){number={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,number);}this.publish(result,number);}
+                                            if(kind.number){const number=this.nonStringKinds(KIND_NUMBER);this.publish(result,number);}
                                             if(kind.boolean){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}
                                             if(kind.undefined)this.publish(result,this.primitive(undefined));
                                             if(kind.strings)this.copy(this.regexpStringArray(node,"split"),result);
@@ -11243,7 +11263,7 @@ class SourceValueFlow {
                             if(valid){
                                 if(handler)this.publish(handler,this.nativeException(node));
                                 if(kind.string)this.publish(result,this.unknownString);
-                                if(kind.number){let number=this.numericValues.get(KIND_NUMBER);if(!number){number={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,number);}this.publish(result,number);}
+                                if(kind.number){const number=this.nonStringKinds(KIND_NUMBER);this.publish(result,number);}
                             }
                             continue;
                         }
@@ -11268,7 +11288,7 @@ class SourceValueFlow {
                         if(kind&&(!regexpMember||!unknownArgument)){
                             this.publish(result,this.abrupt);
                             if(kind.string)this.publish(result,this.unknownString);
-                            if(kind.number){let number=this.numericValues.get(KIND_NUMBER);if(!number){number={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,number);}this.publish(result,number);}
+                            if(kind.number){const number=this.nonStringKinds(KIND_NUMBER);this.publish(result,number);}
                             if(kind.boolean){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}
                             if(kind.undefined)this.publish(result,this.primitive(undefined));
                             if(kind.strings)this.copy(this.regexpStringArray(node,"split"),result);
@@ -11303,7 +11323,7 @@ class SourceValueFlow {
                             const elements=this.iteratorElements(argument(0)??omittedArgument,node);this.watch(rule,elements);
                             const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));
                             if(this.primitiveState(elements,rule,true).unresolved){this.activateOpaqueEffect(node);if(handler)this.publish(handler,this.unknown);}
-                            let value=this.numericValues.get(KIND_NUMBER);if(!value){value={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,value);}this.publish(result,value);continue;
+                            const value=this.nonStringKinds(KIND_NUMBER);this.publish(result,value);continue;
                         }
                         const count=descriptor.kind==="RANDOM"?0:descriptor.kind==="UNARY"||descriptor.kind==="BINARY"?descriptor.length:argv.length;
                         const converted=this.convertList(Array.from({length:count},(_,index)=>argument(index)??omittedArgument),node,"number");
@@ -11313,7 +11333,7 @@ class SourceValueFlow {
                         // through a loop (`state = Math.imul(state, k) + c`)
                         // would otherwise never settle. A call whose every
                         // conversion completes abruptly also completes abruptly.
-                        let value=this.numericValues.get(KIND_NUMBER);if(!value){value={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,value);}this.publish(result,value);
+                        const value=this.nonStringKinds(KIND_NUMBER);this.publish(result,value);
                         if(converted.some(input=>this.primitiveState(input,rule,true).pending))continue;
                         if(converted.some(input=>{const proof=this.primitiveChoiceProof(input);return proof.primitiveComplete&&!proof.values.length}))this.publish(result,this.abrupt);
                         continue;
@@ -11333,7 +11353,7 @@ class SourceValueFlow {
                         let calls=this.timerCallbacks.get(node);if(!calls){calls=new Map();this.timerCallbacks.set(node,calls);}const identity=atom.operation+":"+signature;let retained=calls.get(identity);
                         if(!retained){const context=this.invocationContext(node,{deferred:true,repeated:descriptor.action==="REPEAT"});retained={context,result:this.newCell()};calls.set(identity,retained);this.invoke(context,callback,this.empty,(descriptor.actuals<0?[]:argv.slice(descriptor.actuals)).map(cell=>({cell,spread:false})),retained.result);}
 
-                        if(descriptor.queue==="MICROTASK")this.publish(result,this.primitive(undefined));else{let value=this.numericValues.get(KIND_NUMBER);if(!value){value={tag:"non-string",kinds:KIND_NUMBER};this.numericValues.set(KIND_NUMBER,value);}this.publish(result,value);}continue;
+                        if(descriptor.queue==="MICROTASK")this.publish(result,this.primitive(undefined));else{const value=this.nonStringKinds(KIND_NUMBER);this.publish(result,value);}continue;
                     }
                     if(atom.tag==="operation"&&atom.operation==="throw-type-error"){
                         this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError",atom.realm));continue;
