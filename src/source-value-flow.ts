@@ -748,8 +748,12 @@ const KNOWN_PRIMITIVE_TUPLES = 64;
 const LOOP_COUNTER_VALUE_LIMIT = 512;
 /** Constructors whose [[Call]] creates the same instance their
  * [[Construct]] does, NewTarget being the active function (ES2026 20.5.1.1
- * Error, 20.5.6.1.1 NativeError, 20.5.7.1.1 AggregateError). */
-const CALL_CONSTRUCTS:ReadonlySet<string>=new Set(["Error","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError","AggregateError"]);
+ * Error, 20.5.6.1.1 NativeError, 20.5.7.1.1 AggregateError, 23.1.1.1 Array). */
+/** Object.prototype builtins whose algorithm calls an internal method of
+ * the receiver that a Proxy traps (ES2026 20.1.3.4 propertyIsEnumerable,
+ * B.2.2.2/B.2.2.3 __defineGetter__/__defineSetter__). */
+const RECEIVER_TRAP_METHODS:ReadonlySet<string>=new Set(["propertyIsEnumerable","__defineGetter__","__defineSetter__"]);
+const CALL_CONSTRUCTS:ReadonlySet<string>=new Set(["Error","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError","AggregateError","Array"]);
 /** ECMA-262 constructors whose prototype object the analysis leaves native.
  * Each owns `prototype` as a non-writable, non-configurable data property
  * (ES2026 21.4.3.3 Date, 25.3.3.1 DataView, 25.1.5.2 ArrayBuffer, 25.2.4.2
@@ -1215,6 +1219,14 @@ class SourceValueFlow {
     private readonly nativeAliasKeys = this.newCell();
     private readonly nativeAliasMutation = this.newCell();
     private readonly opaqueObject: Atom = { tag: "opaque-object" };
+    /** Pushed through an escape reach where a reached value may run unknown
+     * code without being an unknown callable itself: an opaque object, or a
+     * represented object whose shape (or an intrinsic prototype's on its
+     * chain) unknown code may have changed. Only escapeUnknownCode reads it. */
+    private readonly opaqueReachMarker: Atom = { tag: "opaque-object" };
+    /** Per escape context: `unknown` once its escape graph reaches unknown
+     * code (an unknown callable, an opaque object or an opaque shape). */
+    private readonly escapeUnknownCodeCells=new Map<ts.Node,Cell>();
     private readonly abrupt: Atom = {tag:"abrupt"};
     private readonly pendingSource: Atom = {tag:"pending-source"};
     private readonly evaluations = new Map<string, {file:ts.SourceFile|null;completion:Cell}[]>();
@@ -2303,9 +2315,10 @@ class SourceValueFlow {
     /** includeSelf false reaches only the callables stored on or inherited by
      * the value (conversion methods, getters, stored functions), never the
      * value itself: a native that is not given a callback never invokes the
-     * argument as a function. */
-    private escapeReach(mode:boolean,kind:EscapeReachKind="direct"):{cells:Map<Cell,EscapeReach>;atoms:Map<Atom,EscapeReach>} {
-        const key=`${mode}:${kind}`;
+     * argument as a function. setters false omits accessor setters: a
+     * reach a native only reads (Get) through. */
+    private escapeReach(mode:boolean,kind:EscapeReachKind="direct",setters=true):{cells:Map<Cell,EscapeReach>;atoms:Map<Atom,EscapeReach>} {
+        const key=`${mode}:${kind}:${setters}`;
         let reach=this.escapeReaches.get(key);if(!reach){reach={cells:new Map(),atoms:new Map()};this.escapeReaches.set(key,reach);}return reach;
     }
     private newEscapeReach(sink?:EscapeReach["sink"]):EscapeReach {return {callables:new Set(),iterators:new Set(),owners:new Set(),parents:new Set(),...(sink?{sink}:{})};}
@@ -2325,24 +2338,24 @@ class SourceValueFlow {
         for(const iterator of [...from.iterators])this.pushEscapeReach(into,undefined,iterator);
         for(const owner of [...from.owners])this.pushEscapeReach(into,undefined,undefined,owner);
     }
-    private escapeCellReach(input:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct"):EscapeReach {
-        const reach=this.escapeReach(sourceCallbacksOnly,kind);
+    private escapeCellReach(input:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true):EscapeReach {
+        const reach=this.escapeReach(sourceCallbacksOnly,kind,setters);
         let record=reach.cells.get(input);if(record)return record;
         const current=this.newEscapeReach();reach.cells.set(input,current);
         this.rule([input],()=>{
-            for(const[facts,sourceKind]of input.values.sources)if(sourceKind==="value")this.linkEscapeReach(this.escapeCellReach(this.sourceCells.get(facts)!,sourceCallbacksOnly,kind),current);
-            for(const atom of input.values.ownValues())this.linkEscapeReach(this.escapeAtomReach(atom,input,sourceCallbacksOnly,kind),current);
+            for(const[facts,sourceKind]of input.values.sources)if(sourceKind==="value")this.linkEscapeReach(this.escapeCellReach(this.sourceCells.get(facts)!,sourceCallbacksOnly,kind,setters),current);
+            for(const atom of input.values.ownValues())this.linkEscapeReach(this.escapeAtomReach(atom,input,sourceCallbacksOnly,kind,setters),current);
         });
         return current;
     }
-    private escapeAtomReach(atom:Atom,current:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct"):EscapeReach {
-        const reach=this.escapeReach(sourceCallbacksOnly,kind);
+    private escapeAtomReach(atom:Atom,current:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true):EscapeReach {
+        const reach=this.escapeReach(sourceCallbacksOnly,kind,setters);
         let record=reach.atoms.get(atom);if(record)return record;
         const result=this.newEscapeReach();reach.atoms.set(atom,result);
         const nested:EscapeReachKind=kind==="direct"?"direct":"method";
         // Stored values; accessors and conversion targets are reached as nested.
         const stored:EscapeReachKind=kind==="elements"?"argument":nested;
-        const visit=(input:Cell,as:EscapeReachKind=stored):void=>this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as),result);
+        const visit=(input:Cell,as:EscapeReachKind=stored,withSetters=setters):void=>this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as,withSetters),result);
         // A native invokes a stored value only as a protocol method (a named
         // or Symbol key: toString, then, @@iterator, ...) or as a callback in
         // a callable position, never through a canonical numeric key: a
@@ -2363,6 +2376,7 @@ class SourceValueFlow {
         // for the escapes that treat it as code (see unknownCodeEscapes);
         // every other escape's sink ignores it.
         if(!sourceCallbacksOnly&&atom.tag==="unknown"&&!atom.native)this.pushEscapeReach(result,atom);
+        if(!sourceCallbacksOnly&&atom.tag==="opaque-object")this.pushEscapeReach(result,this.opaqueReachMarker);
         // A native reads and invokes through a primitive on ToObject of it
         // (an element's toLocaleString, Get of a key on a primitive receiver,
         // a BigInt's toJSON): the members a program wrote on that kind's
@@ -2374,9 +2388,13 @@ class SourceValueFlow {
         if(!owner)return result;
         const skipped=(key:SourcePropertyKey):boolean=>kind!=="direct"&&kind!=="elements"&&(key==="constructor"||key==="prototype"&&atom.tag==="function");
         let inspect!:Rule;
+        let opaque=false;
         inspect=this.rule([owner.shape],()=>{
+            // A shape unknown code may have changed (opaqueShape's test,
+            // without its timing filter) may hold unknown members.
+            if(!sourceCallbacksOnly&&!opaque&&[...owner.shape.values].some(value=>value.tag==="unknown"&&!value.native)){opaque=true;this.pushEscapeReach(result,this.opaqueReachMarker);}
             for(const [key,property] of owner.own?.entries()??[])if(!skipped(key))for(const write of property.writes.values())visit(write.values,storedAt(key));
-            for(const accessor of owner.accessors.values())if(this.accessorDefinitions.has(accessor.get)){visit(accessor.get,nested);visit(accessor.set,nested);}
+            for(const accessor of owner.accessors.values())if(this.accessorDefinitions.has(accessor.get)){visit(accessor.get,nested);if(setters)visit(accessor.set,nested);}
             // Values stored under a computed key: read only when every key
             // the location may hold is a canonical numeric one.
             const location=this.unknownPropertyLocations.get(owner);
@@ -2388,7 +2406,18 @@ class SourceValueFlow {
             // An %WrapForValidIteratorPrototype% object calls its [[Iterated]]
             // record's next method on the iterator (and the iterator's return).
             if(owner.iterated){visit(owner.iterated.iterator);visit(owner.iterated.next,nested);}
-            if(!sourceCallbacksOnly&&atom.tag!=="function"&&!this.sourceObjectOwners.has(owner)&&!this.ownerCreations.has(owner)&&!this.ownerRealms.has(owner)&&!owner.collections&&!owner.collectionIterator)return;
+            if(!sourceCallbacksOnly&&atom.tag!=="function"&&!this.sourceObjectOwners.has(owner)&&!this.ownerCreations.has(owner)&&!this.ownerRealms.has(owner)&&!owner.collections&&!owner.collectionIterator){
+                // An intrinsic's members a program wrote are reached above;
+                // so are those of the rest of its prototype chain (an Array
+                // inherits Object.prototype's through Array.prototype), as a
+                // native's Get finds them: its methods, getters and stored
+                // values. A setter there runs only on a [[Set]] the escape's
+                // native performs on the intrinsic, which its own model writes
+                // through the property graph, not on the reads an escape
+                // stands for (setters false).
+                if(owner.prototype)visit(owner.prototype,kind==="elements"?"elements":nested,false);
+                return;
+            }
             const realm=sourceCallbacksOnly?undefined:this.ownerRealms.get(owner);
             for(const key of owner.fields.keys())if(!skipped(key)){
                 const field=this.dataProperty(owner,key),initial=realm?this.initialGlobalValues.get(field):undefined;
@@ -2403,7 +2432,7 @@ class SourceValueFlow {
                 for(const value of initial)this.linkEscapeReach(this.escapeAtomReach(value,field,sourceCallbacksOnly,"argument"),result);
                 visit(this.writtenGlobalField(field,initial));
             }
-            for(const accessor of owner.accessors.values()){visit(accessor.get,nested);visit(accessor.set,nested);}
+            for(const accessor of owner.accessors.values()){visit(accessor.get,nested);if(setters)visit(accessor.set,nested);}
             if(owner.prototype)visit(owner.prototype,kind==="elements"?"elements":nested);
             if(owner.proxy){visit(owner.proxy.target);visit(owner.proxy.handler);}
             for(const record of owner.collections?.values()??[]){
@@ -2499,7 +2528,12 @@ class SourceValueFlow {
         else if(!this.enclosingActivation(context)&&!this.sourceOrigins.has(this.sourceFile(context)))actuals=this.topLevelActuals(context);
         else this.publish(actuals,this.unknown);
         // Iterator elements are read through this escaping call's context.
-        const sink=this.newEscapeReach({callable:atom=>{if(atom.tag!=="unknown"||atom.native)this.publish(target,atom);else if(this.unknownCodeEscapes.has(context))this.activateOpaqueEffect(context);},iterator:cell=>visit(this.directIteratorElements(cell,context)),
+        const unknownCode=sourceCallbacksOnly?undefined:this.escapeUnknownCode(context);
+        const sink=this.newEscapeReach({callable:atom=>{
+            if(atom===this.opaqueReachMarker){if(unknownCode)this.publish(unknownCode,this.unknown);return;}
+            if(atom.tag!=="unknown"||atom.native)this.publish(target,atom);
+            else{if(unknownCode)this.publish(unknownCode,this.unknown);if(this.unknownCodeEscapes.has(context))this.activateOpaqueEffect(context);}
+        },iterator:cell=>visit(this.directIteratorElements(cell,context)),
             owner:owner=>this.recordEscapePoint(owner,context)});
         const visit=(input:Cell,as:EscapeReachKind="direct"):void=>{const key=input.id+":"+as;if(seen.has(key))return;seen.add(key);this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as),sink);};
         this.escapedInvocationOrigins.set(invocation,context);
@@ -2512,6 +2546,11 @@ class SourceValueFlow {
         this.invoke(invocation,target,actuals,parts,returned);
         this.invoke(invocation,target,constructed,parts,returned,true);
         return {visit,thrown};
+    }
+    private escapeUnknownCode(context:ts.Node):Cell {
+        context=this.escapeContext(context);
+        let cell=this.escapeUnknownCodeCells.get(context);if(!cell){cell=this.newCell();this.escapeUnknownCodeCells.set(context,cell);}
+        return cell;
     }
     private nativeEscapeFormals(owner:FunctionOwner,actualFormals:ReadonlyMap<Cell,Cell>):ReadonlyMap<Cell,Cell> {
         if(!this.nativeEscapeActualCell){this.nativeEscapeActualCell=this.newCell();this.publish(this.nativeEscapeActualCell,this.nativeUnknown);this.publish(this.nativeEscapeActualCell,this.primitive(undefined));}
@@ -5502,7 +5541,10 @@ class SourceValueFlow {
             for(const name of names){
                 if(name!==null)for(const atom of base.values){const owner=this.ordinaryOwner(atom);if(owner){this.copy(enumerable.value,this.ownPresence(owner,name).enumerable);if(data&&(writable.present.values.has(this.primitive(false))||writableValue.values.has(this.primitive(false))))this.markReadonly(owner,name);}}
                 if(accessor){for(const atom of base.values){const owner=this.ordinaryOwner(atom);
-                    if(owner){this.defineAccessor(owner,name,"get",getter,context,unknownKeys);this.defineAccessor(owner,name,"set",setter,context,unknownKeys);if(name!==null){this.recordPropertyWrite(owner,name,context,base,base,"define",getter);this.recordPropertyWrite(owner,name,context,base,base,"define",setter);}}
+                    if(owner){this.defineAccessor(owner,name,"get",getter,context,unknownKeys);this.defineAccessor(owner,name,"set",setter,context,unknownKeys);if(name!==null)this.recordPropertyWrite(owner,name,context,base,base,"define");}
+                    // The definition event records presence only: its getter
+                    // and setter are accessors (reached as owner.accessors),
+                    // never values stored under the key.
                     else if(atom.tag==="unknown"||atom.tag==="opaque-object") {this.publish(this.globalMutation,this.unknown);this.opaqueEffect(context);}
                     else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source"){const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context!));}
                 }}
@@ -5949,7 +5991,12 @@ class SourceValueFlow {
                 const algorithm=owner?.propertyAlgorithm;if(algorithm)this.watch(rule,algorithm);
                 const known=owner&&(atom.tag==="global"||owner.ordinary||owner.boxed||algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"))||["function","bound","intrinsic","operation","promise","promise-resolver"].includes(atom.tag));
                 if(!known||owner.proxy){
-                    uncertain();const caught=this.exceptionHandlers.get(context);if(caught)this.publish(caught,this.unknown);
+                    uncertain();
+                    // A represented object other than a Proxy (an exotic
+                    // builtin instance, a built-in prototype) runs no program
+                    // code in [[GetOwnProperty]] and throws only its own native
+                    // errors; an unrepresented one may be a Proxy.
+                    const caught=this.exceptionHandlers.get(context);if(caught)this.publish(caught,owner&&!owner.proxy?this.nativeException(context):this.unknown);
                     if(owner?.proxy)this.proxyReadEffects(owner,null,"getOwnPropertyDescriptor",context);
                     // Only a Proxy runs code during [[GetOwnProperty]]; other
                     // represented objects with an unmodeled property algorithm
@@ -8016,6 +8063,34 @@ class SourceValueFlow {
             this.copy(constructed,result);
         });
         return result;
+    }
+    /** Array.from's mapping (ES2026 23.1.2.1): mapfn undefined keeps each
+     * value; otherwise IsCallable(mapfn) is checked before any iteration (a
+     * TypeError) and Call(mapfn, thisArg, « value, k ») gives each element.
+     * One mapping per site and callee: every request's values feed it. */
+    private readonly arrayFromMappings=new Map<ts.Node,Map<string,{input:Cell;values:Cell;completion:Cell}>>();
+    private arrayFromMapping(context:ts.Node,elements:Cell,mapfn:Cell,thisArg:Cell):{values:Cell;completion:Cell} {
+        let calls=this.arrayFromMappings.get(context);if(!calls){calls=new Map();this.arrayFromMappings.set(context,calls);}
+        const key=mapfn.id+":"+thisArg.id;let entry=calls.get(key);
+        if(!entry){
+            const input=this.newCell(),values=this.newCell(),completion=this.newCell(),checked=this.newCell(),indices=this.newCell(),returned=this.newCell();
+            entry={input,values,completion};calls.set(key,entry);
+            this.publish(indices,this.numberValue());
+            const step=this.invocationContext(context,{repeated:true});
+            const caught=this.exceptionHandlers.get(context);if(caught)this.exceptionHandlers.set(step,caught);
+            let unmapped=false;
+            this.rule([mapfn],()=>{for(const atom of mapfn.values){
+                if(atom===this.primitive(undefined)){if(!unmapped){unmapped=true;this.copy(input,values);}}
+                else this.publish(checked,atom);
+            }});
+            const target=this.callableTarget(checked,step);this.copy(target.completion,completion);
+            this.invoke(step,target.callable,thisArg,[{cell:input,spread:false},{cell:indices,spread:false}],returned);
+            this.rule([returned],()=>{for(const atom of returned.values){
+                if(atom.tag==="abrupt"||atom.tag==="pending-source")this.publish(completion,atom);else this.publish(values,atom);
+            }});
+        }
+        this.copy(elements,entry.input);
+        return entry;
     }
     private arrayIteration(mode:ArrayIterationMode,receiver:Cell,callback:Cell,extra:Cell|null,context:ts.Node):Cell {
         let calls=this.arrayIterations.get(context);if(!calls){calls=new Map();this.arrayIterations.set(context,calls);}
@@ -11083,15 +11158,15 @@ class SourceValueFlow {
                         // length and indices, and calls mapfn; it writes only
                         // the new array. Those calls are the escape of its
                         // receiver and arguments; nothing writes the items.
-                        // Called on %Array% without mapfn, the result is a new
-                        // Array of the items' values: those its iterator yields,
-                        // or, for an array-like, its index properties. With a
-                        // mapfn, or another receiver (Construct(C)), the result
-                        // also stays the native's value.
+                        // Called on %Array%, the result is a new Array of the
+                        // items' values (those its iterator yields, or, for an
+                        // array-like, its index properties), each passed through
+                        // mapfn (with thisArg, the value and its index) when mapfn
+                        // is not undefined. Another receiver (Construct(C)) leaves
+                        // the result the native's value.
                         const items=argument(0)??omittedArgument,mapfn=argument(1);
-                        this.watch(rule,invocation.receiver);if(mapfn)this.watch(rule,mapfn);
-                        const plain=[...invocation.receiver.values].every(value=>value.tag==="builtin"&&value.name==="Array")&&
-                            (!mapfn||[...mapfn.values].every(value=>value===this.primitive(undefined)));
+                        this.watch(rule,invocation.receiver);
+                        const plain=[...invocation.receiver.values].every(value=>value.tag==="builtin"&&value.name==="Array");
                         if(plain&&invocation.receiver.values.nonempty){
                             // As a spread element: a represented List's values,
                             // otherwise the values its iterator yields.
@@ -11104,15 +11179,23 @@ class SourceValueFlow {
                                 }
                             });
                             // The array-like path (index properties) runs only
-                            // when GetMethod(items, @@iterator) is undefined.
+                            // when GetMethod(items, @@iterator) is undefined;
+                            // it first takes LengthOfArrayLike(items): Get of
+                            // "length" (a getter runs) and ToLength of it.
                             const method=this.property(items,this.wellKnownSymbols.get("iterator")!,node);let arrayLike=false;
                             this.rule([method],()=>{
                                 if(arrayLike)return;
                                 for(const value of method.values)if(value===this.primitive(undefined)||value===this.primitive(null)||value.tag==="unknown"||value.tag==="opaque-object"||value.tag==="pending-source"){
-                                    arrayLike=true;this.copy(this.computedProperty(this.toObject(items,node),this.anyNumberKey(),node),elements);break;
+                                    arrayLike=true;const objects=this.toObject(items,node);
+                                    this.coerceCell(this.property(objects,"length",node),node,"length");
+                                    this.copy(this.computedProperty(objects,this.anyNumberKey(),node),elements);break;
                                 }
                             });
-                            this.copy(this.arrayOfValues(node,"from",elements),result);
+                            if(!mapfn)this.copy(this.arrayOfValues(node,"from",elements),result);
+                            else{
+                                const mapped=this.arrayFromMapping(node,elements,mapfn,argument(2)??omittedArgument);
+                                this.copy(mapped.completion,result);this.copy(this.arrayOfValues(node,"from",mapped.values),result);
+                            }
                         }else{
                             // A mapfn or a constructor receiver runs here: the
                             // call is the escape of its receiver and arguments.
@@ -11728,11 +11811,38 @@ class SourceValueFlow {
                         const handler = this.exceptionHandlers.get(node);
                         if (handler) {
                             if (atom.normalResult !== "primitive-string" || invocation.construct) this.publish(handler, this.nativeException(node));
-                            // Coercion can call arbitrary user code. A
-                            // result category cannot erase its exceptions.
-                            if (atom.normalResult === "unknown" || argv === null || atom.normalResult !== "primitive-string" && argv.some(argument =>
-                                [...argument.values].some(value => value.tag !== "primitive" && value.tag !== "non-string")))
+                            // The arguments' conversions, iterations and option
+                            // reads run only what their escape graph reaches:
+                            // program callables, whose throws reach the handler
+                            // from the escape, natives, and unknown code (an
+                            // unknown callable, an opaque object or shape), which
+                            // may throw anything. A result category cannot erase
+                            // its exceptions.
+                            const escapes = !!argumentKind && atom.normalResult !== "primitive-string" && (argv !== null || !!invocation.sequence);
+                            if (atom.normalResult === "unknown" || !escapes && (argv === null || atom.normalResult !== "primitive-string" && argv.some(argument =>
+                                [...argument.values].some(value => value.tag !== "primitive" && value.tag !== "non-string"))))
                                 this.publish(handler, this.unknown);
+                            else if (escapes) this.copy(this.escapeUnknownCode(node), handler);
+                            // propertyIsEnumerable and the legacy accessor definers
+                            // call the receiver's [[GetOwnProperty]] or
+                            // [[DefineOwnProperty]]: a Proxy's trap runs (its
+                            // handler escapes here), a native value may be an
+                            // escaped Proxy (what its traps throw is nativeThrown),
+                            // and an unrepresented receiver may run anything.
+                            if (RECEIVER_TRAP_METHODS.has(atom.name)) {
+                                const receiver = invocation.receiver, proxies = new Set<ObjectOwner>();
+                                this.watch(rule, receiver);
+                                for (const value of receiver.values) {
+                                    const owner = this.ordinaryOwner(value);
+                                    if (value.tag === "unknown" && value.native) this.copy(this.nativeThrown, handler);
+                                    else if (value.tag === "unknown" || value.tag === "opaque-object") this.publish(handler, this.unknown);
+                                    else if (owner?.proxy && !proxies.has(owner)) {
+                                        proxies.add(owner); const proxy = this.atomCell(value);
+                                        this.onActive(node, () => this.escapeCallableArgument(proxy, node, false, "argument"));
+                                        this.copy(this.escapeUnknownCode(node), handler);
+                                    }
+                                }
+                            }
                         }
                     } else if (atom.tag === "function") {
                         if (ts.isClassLike(atom.owner.definition) && !invocation.construct) {
