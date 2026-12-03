@@ -961,7 +961,8 @@ class SourceValueFlow {
     private readonly writablePrototypes = new Map<ObjectOwner,Cell>();
     private readonly arrayIterations=new Map<ts.Node,Map<string,Cell>>();
     private readonly arraySpeciesResults=new Map<ts.Node,Map<string,Cell>>();
-    private readonly freshArrays=new Map<ts.Node,Map<string,Cell>>();
+    private readonly freshArrays=new Map<ts.Node,Map<string,{value:Cell;elements:Cell}>>();
+    private readonly concatElements=new WeakMap<ts.Node,Cell>();
     private readonly invocationTimings=new WeakMap<ts.Node,{readonly repeated:boolean;readonly deferred:boolean}>();
     private readonly arrayPushes=new Map<ts.Node,Map<string,Cell>>();
     private readonly arrayJoinSummaries=new Map<ts.Node,Map<string,Cell>>();
@@ -2342,6 +2343,13 @@ class SourceValueFlow {
         // Stored values; accessors and conversion targets are reached as nested.
         const stored:EscapeReachKind=kind==="elements"?"argument":nested;
         const visit=(input:Cell,as:EscapeReachKind=stored):void=>this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as),result);
+        // A native invokes a stored value only as a protocol method (a named
+        // or Symbol key: toString, then, @@iterator, ...) or as a callback in
+        // a callable position, never through a canonical numeric key: a
+        // value stored at an index of an object a native only reads (an
+        // element concat copies) is itself read, its own methods and getters
+        // reached as an argument's are.
+        const storedAt=(key:SourcePropertyKey):EscapeReachKind=>kind!=="direct"&&typeof key==="string"&&String(Number(key))===key?"argument":stored;
         const owner=this.ordinaryOwner(atom);
         // Program state a native can hand back: objects the program created
         // (literals, constructions, functions, collections). Intrinsics stay
@@ -2367,9 +2375,16 @@ class SourceValueFlow {
         const skipped=(key:SourcePropertyKey):boolean=>kind!=="direct"&&kind!=="elements"&&(key==="constructor"||key==="prototype"&&atom.tag==="function");
         let inspect!:Rule;
         inspect=this.rule([owner.shape],()=>{
-            for(const [key,property] of owner.own?.entries()??[])if(!skipped(key))for(const write of property.writes.values())visit(write.values);
+            for(const [key,property] of owner.own?.entries()??[])if(!skipped(key))for(const write of property.writes.values())visit(write.values,storedAt(key));
             for(const accessor of owner.accessors.values())if(this.accessorDefinitions.has(accessor.get)){visit(accessor.get,nested);visit(accessor.set,nested);}
-            const stored=this.unknownPropertyLocations.get(owner);if(stored)visit(stored.value);
+            // Values stored under a computed key: read only when every key
+            // the location may hold is a canonical numeric one.
+            const location=this.unknownPropertyLocations.get(owner);
+            if(location){
+                this.watch(inspect,location.keys);
+                const domain=kind!=="direct"?this.computedKeyDomain(location.keys):null;
+                visit(location.value,domain&&domain.keys.every(key=>typeof key==="string"&&String(Number(key))===key)?"argument":stored);
+            }
             // An %WrapForValidIteratorPrototype% object calls its [[Iterated]]
             // record's next method on the iterator (and the iterator's return).
             if(owner.iterated){visit(owner.iterated.iterator);visit(owner.iterated.next,nested);}
@@ -2377,7 +2392,7 @@ class SourceValueFlow {
             const realm=sourceCallbacksOnly?undefined:this.ownerRealms.get(owner);
             for(const key of owner.fields.keys())if(!skipped(key)){
                 const field=this.dataProperty(owner,key),initial=realm?this.initialGlobalValues.get(field):undefined;
-                if(!initial?.size){visit(field);continue;}
+                if(!initial?.size){visit(field,storedAt(key));continue;}
                 // A native calls a member of a value only under a protocol key
                 // (toString, then, @@iterator, a getter, ...) or as a callback
                 // it is handed, and no key a realm gives its global object is a
@@ -4358,7 +4373,12 @@ class SourceValueFlow {
                     }
                 }
                 else this.copy(from,this.globalMutation);
-                if(handler)this.publish(handler,this.unknown);
+                // A native value's setters are intrinsic (they throw that
+                // Realm's errors) or program accessors of an object that
+                // reached a native, which run through an escape and throw into
+                // nativeThrown, as its conversion does. Any other unrepresented
+                // object may run unknown code.
+                if(handler){if(this.isNativeValue(atom)){this.publish(handler,this.nativeException(context!));this.copy(this.nativeThrown,handler);}else this.publish(handler,this.unknown);}
             }
         }});
     }
@@ -6826,13 +6846,16 @@ class SourceValueFlow {
         this.templateObjects.set(node,strings.cell);
         return strings.cell;
     }
+    /** The one fresh Array a site allocates under `key`; every elements
+     * cell a later request passes is collected into it too, so a site
+     * whose inputs differ between requests still holds all of them. */
     private arrayOfValues(context:ts.Node,key:string,elements:Cell):Cell {
         let calls=this.freshArrays.get(context);if(!calls){calls=new Map();this.freshArrays.set(context,calls);}
-        const prior=calls.get(key);if(prior)return prior;
-        const value=this.newCell();calls.set(key,value);
+        const prior=calls.get(key);if(prior){this.copy(elements,prior.elements);return prior.value;}
+        const value=this.newCell(),collected=this.newCell();calls.set(key,{value,elements:collected});this.copy(elements,collected);
         const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell()};this.arrayOwner(context,owner);
         const indices=this.newCell(),length=this.newCell();this.publish(indices,this.numberValue());this.publish(length,this.numberValue());
-        this.defineField(owner,"length",length,false);this.defineField(owner,null,elements,true,indices);
+        this.defineField(owner,"length",length,false);this.defineField(owner,null,collected,true,indices);
         this.publish(value,{tag:"object",owner});return value;
     }
     /** A RegExp.prototype method (or a String method dispatching to one):
@@ -9998,38 +10021,97 @@ class SourceValueFlow {
         }
         return null;
     }
-    /** Inside a branch that `typeof x` selects (`typeof x === "T"` taken, a
-     * `switch (typeof x)` clause or one falling into it, also with the
-     * `x === null ? "null" : typeof x` discriminant), a read of x has one of
-     * the selected types, under the same unchanged-binding conditions as
-     * strictEqualityRefinement. The names are typeof's, plus "null" for the
-     * split discriminant. */
-    private typeofRefinement(node:ts.Identifier):ReadonlySet<string>|null {
+    /** Where a condition on x is known true or false, a read of x has one
+     * of the types that outcome admits, under the same unchanged-binding
+     * conditions as strictEqualityRefinement. The outcome is known in the
+     * taken and the other arm of an `if` or `?:`, in the right operand of
+     * `&&` (left true) and `||` (left false), in a `switch (typeof x)`
+     * clause or one falling into it (also with the `x === null ? "null" :
+     * typeof x` discriminant), and after an `if` with no else whose taken
+     * branch cannot complete normally (the test was false). A condition
+     * admits types through `typeof x === "T"` and `!==`, `x === null`,
+     * `x == null`, x's own truthiness (ToBoolean runs no code), `!`, `&&`
+     * and `||`, and a call of a function declaration whose body is one
+     * `return` of such a condition on the parameter x is passed to. The
+     * names are in the split form ("object" is a non-null object, "null"
+     * null). A call's refinement holds only while the callee is exactly
+     * that function: it is returned as a guard the read checks, so a
+     * replaced binding (another function, or unknown code) leaves the read
+     * unnarrowed. */
+    private typeofRefinement(node:ts.Identifier):{names:ReadonlySet<string>;guards:readonly {call:ts.CallExpression;definition:ts.FunctionDeclaration}[]}|null {
         const symbol=this.bindingSymbol(node),declaration=symbol?.valueDeclaration;
         if(!symbol||!declaration||declaration.getSourceFile()!==node.getSourceFile())return null;
         const isConst=ts.isVariableDeclaration(declaration)&&ts.isVariableDeclarationList(declaration.parent)&&(declaration.parent.flags&ts.NodeFlags.Const)!==0;
         if(!isConst&&(this.bindingWriteSites.get(symbol)?.size??0)>0)return null;
         if(!ts.isParameter(declaration)&&!ts.isVariableDeclaration(declaration))return null;
-        const sameBinding=(expression:ts.Expression):boolean=>{const value=unwrap(expression);return ts.isIdentifier(value)&&this.bindingSymbol(value)===symbol;};
-        const typeOfBinding=(expression:ts.Expression):boolean=>{const value=unwrap(expression);return ts.isTypeOfExpression(value)&&sameBinding(value.expression);};
+        const universe=["undefined","null","object","boolean","number","bigint","string","symbol","function"] as const;
+        // typeof's result names in the split form: "object" is also null's.
+        const typeofNames=(text:string):readonly string[]=>text==="object"?["object","null"]:text==="null"?[]:universe.includes(text as typeof universe[number])?[text]:[];
+        type Guard={call:ts.CallExpression;definition:ts.FunctionDeclaration};
+        // null: the outcome admits every type.
+        type Fact={readonly names:ReadonlySet<string>;readonly guards:readonly Guard[]}|null;
+        const fact=(names:Iterable<string>,guards:readonly Guard[]=[]):Fact=>({names:new Set(names),guards});
+        const complement=(names:readonly string[]):Fact=>fact(universe.filter(text=>!names.includes(text)));
+        const both=(left:Fact,right:Fact):Fact=>left===null?right:right===null?left:fact([...left.names].filter(text=>right.names.has(text)),[...left.guards,...right.guards]);
+        const either=(left:Fact,right:Fact):Fact=>left===null||right===null?null:fact([...left.names,...right.names],[...left.guards,...right.guards]);
         const name=(expression:ts.Expression):string|null=>{const value=unwrap(expression);return ts.isStringLiteral(value)||ts.isNoSubstitutionTemplateLiteral(value)?value.text:null;};
+        const isNull=(expression:ts.Expression):boolean=>unwrap(expression).kind===ts.SyntaxKind.NullKeyword;
+        // The types `condition` admits where it evaluates to `truthy`, for
+        // the binding `same` names (x, or a predicate's parameter).
+        const proven=(condition:ts.Expression,truthy:boolean,same:(expression:ts.Expression)=>boolean,depth:number):Fact=>{
+            const value=unwrap(condition);
+            if(ts.isPrefixUnaryExpression(value)&&value.operator===ts.SyntaxKind.ExclamationToken)return proven(value.operand,!truthy,same,depth);
+            if(same(value))return truthy?fact(["object","boolean","number","bigint","string","symbol","function"]):fact(["undefined","null","boolean","number","bigint","string"]);
+            if(ts.isBinaryExpression(value)){
+                const operator=value.operatorToken.kind;
+                if(operator===ts.SyntaxKind.AmpersandAmpersandToken)return truthy?both(proven(value.left,true,same,depth),proven(value.right,true,same,depth)):either(proven(value.left,false,same,depth),proven(value.right,false,same,depth));
+                if(operator===ts.SyntaxKind.BarBarToken)return truthy?either(proven(value.left,true,same,depth),proven(value.right,true,same,depth)):both(proven(value.left,false,same,depth),proven(value.right,false,same,depth));
+                const strict=operator===ts.SyntaxKind.EqualsEqualsEqualsToken||operator===ts.SyntaxKind.ExclamationEqualsEqualsToken;
+                const loose=operator===ts.SyntaxKind.EqualsEqualsToken||operator===ts.SyntaxKind.ExclamationEqualsToken;
+                if(!strict&&!loose)return null;
+                const equal=(operator===ts.SyntaxKind.EqualsEqualsEqualsToken||operator===ts.SyntaxKind.EqualsEqualsToken)===truthy;
+                const typeOf=(expression:ts.Expression):boolean=>{const operand=unwrap(expression);return ts.isTypeOfExpression(operand)&&same(operand.expression);};
+                // typeof yields a String, so == and === agree with a String literal.
+                const text=typeOf(value.left)?name(value.right):typeOf(value.right)?name(value.left):null;
+                if(text!==null)return equal?fact(typeofNames(text)):complement(typeofNames(text));
+                if(same(value.left)&&isNull(value.right)||same(value.right)&&isNull(value.left)){
+                    // x == null also holds for undefined and an [[IsHTMLDDA]]
+                    // object, whose typeof is "undefined".
+                    const names=strict?["null"]:["undefined","null"];
+                    return equal?fact(names):complement(names);
+                }
+                return null;
+            }
+            if(ts.isCallExpression(value)&&!value.questionDotToken&&depth<4&&ts.isIdentifier(unwrap(value.expression))){
+                const definition=this.bindingSymbol(unwrap(value.expression) as ts.Identifier)?.valueDeclaration;
+                if(!definition||!ts.isFunctionDeclaration(definition)||!definition.body||definition.asteriskToken||definition.modifiers?.some(modifier=>modifier.kind===ts.SyntaxKind.AsyncKeyword))return null;
+                const [statement,...rest]=definition.body.statements;
+                if(!statement||rest.length||!ts.isReturnStatement(statement)||!statement.expression)return null;
+                const index=value.arguments.findIndex(argument=>same(argument));
+                if(index<0||value.arguments.slice(0,index).some(argument=>ts.isSpreadElement(argument)))return null;
+                const parameter=definition.parameters[index];
+                if(!parameter||!ts.isIdentifier(parameter.name)||parameter.initializer||parameter.dotDotDotToken)return null;
+                const parameterName=parameter.name.text;
+                // A later parameter of the same name (sloppy) is the binding.
+                if(definition.parameters.some((other,position)=>position!==index&&ts.isIdentifier(other.name)&&other.name.text===parameterName))return null;
+                const parameterSymbol=this.bindingSymbol(parameter.name);
+                if(!parameterSymbol||(this.bindingWriteSites.get(parameterSymbol)?.size??0)>0||this.refinementBlocked(parameter))return null;
+                const inner=proven(statement.expression,truthy,expression=>{const operand=unwrap(expression);return ts.isIdentifier(operand)&&this.bindingSymbol(operand)===parameterSymbol;},depth+1);
+                return inner&&fact(inner.names,[...inner.guards,{call:value,definition}]);
+            }
+            return null;
+        };
+        const sameBinding=(expression:ts.Expression):boolean=>{const value=unwrap(expression);return ts.isIdentifier(value)&&this.bindingSymbol(value)===symbol;};
+        const outcome=(condition:ts.Expression,truthy:boolean):Fact=>proven(condition,truthy,sameBinding,0);
         // The discriminant's possible names and whether null is split off.
+        const typeOfBinding=(expression:ts.Expression):boolean=>{const value=unwrap(expression);return ts.isTypeOfExpression(value)&&sameBinding(value.expression);};
         const discriminant=(expression:ts.Expression):{split:boolean}|null=>{
             const value=unwrap(expression);
             if(typeOfBinding(value))return {split:false};
             if(ts.isConditionalExpression(value)&&typeOfBinding(value.whenFalse)&&name(value.whenTrue)==="null"){
                 const test=unwrap(value.condition);
                 if(ts.isBinaryExpression(test)&&test.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken&&
-                    (sameBinding(test.left)&&unwrap(test.right).kind===ts.SyntaxKind.NullKeyword||sameBinding(test.right)&&unwrap(test.left).kind===ts.SyntaxKind.NullKeyword))return {split:true};
-            }
-            return null;
-        };
-        const proven=(condition:ts.Expression):ReadonlySet<string>|null=>{
-            const value=unwrap(condition);
-            if(ts.isBinaryExpression(value)&&value.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken)return proven(value.left)??proven(value.right);
-            if(ts.isBinaryExpression(value)&&(value.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken||value.operatorToken.kind===ts.SyntaxKind.EqualsEqualsToken)){
-                if(typeOfBinding(value.left)){const text=name(value.right);return text===null?null:new Set([text]);}
-                if(typeOfBinding(value.right)){const text=name(value.left);return text===null?null:new Set([text]);}
+                    (sameBinding(test.left)&&isNull(test.right)||sameBinding(test.right)&&isNull(test.left)))return {split:true};
             }
             return null;
         };
@@ -10049,31 +10131,14 @@ class SourceValueFlow {
             }
             return names;
         };
-        // The names an `if` with no else rules out for the statements after
-        // it when its taken branch cannot complete normally: each disjunct
-        // `typeof x === "T"` rules out T (and null with "object"), `x === null`
-        // rules out null. Any break or continue in that branch also leaves
-        // the statement list the read is in.
-        const excluded=(condition:ts.Expression):string[]|null=>{
-            const value=unwrap(condition);
-            if(ts.isBinaryExpression(value)&&value.operatorToken.kind===ts.SyntaxKind.BarBarToken){
-                const left=excluded(value.left),right=excluded(value.right);return left&&right?[...left,...right]:null;
-            }
-            if(ts.isBinaryExpression(value)&&value.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken){
-                if(sameBinding(value.left)&&unwrap(value.right).kind===ts.SyntaxKind.NullKeyword||sameBinding(value.right)&&unwrap(value.left).kind===ts.SyntaxKind.NullKeyword)return ["null"];
-            }
-            const names=proven(value);
-            if(!names||value.kind===ts.SyntaxKind.BinaryExpression&&(value as ts.BinaryExpression).operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken)return null;
-            return [...names].flatMap(text=>text==="object"?["object","null"]:[text]);
-        };
         const abrupt=(statement:ts.Statement):boolean=>{
             if(ts.isReturnStatement(statement)||ts.isThrowStatement(statement))return true;
             if(!ts.isBlock(statement))return false;
             const last=statement.statements[statement.statements.length-1];
             return !!last&&(ts.isReturnStatement(last)||ts.isThrowStatement(last));
         };
-        const ruledOut=new Set<string>();
-        let positive:ReadonlySet<string>|null=null;
+        // Every outcome on the path holds at the read: their intersection.
+        let known:Fact=null;
         for(let child:ts.Node=node,parent=node.parent;parent;child=parent,parent=parent.parent){
             if(functionNode(parent))break;
             if((ts.isBlock(parent)||ts.isSourceFile(parent)||ts.isCaseOrDefaultClause(parent)||ts.isModuleBlock(parent))&&ts.isStatement(child as ts.Node)){
@@ -10081,48 +10146,64 @@ class SourceValueFlow {
                 for(let index=statements.indexOf(child as ts.Statement)-1;index>=0;index--){
                     const statement=statements[index]!;
                     if(!ts.isIfStatement(statement)||statement.elseStatement||!abrupt(statement.thenStatement))continue;
-                    for(const text of excluded(statement.expression)??[])ruledOut.add(text);
+                    known=both(known,outcome(statement.expression,false));
                 }
             }
-            if(positive)continue;
-            if(ts.isIfStatement(parent)&&child===parent.thenStatement)positive=proven(parent.expression);
-            else if(ts.isConditionalExpression(parent)&&child===parent.whenTrue)positive=proven(parent.condition);
-            else if(ts.isBinaryExpression(parent)&&parent.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken&&child===parent.right)positive=proven(parent.left);
+            if(ts.isIfStatement(parent)&&child!==parent.expression)known=both(known,outcome(parent.expression,child===parent.thenStatement));
+            else if(ts.isConditionalExpression(parent)&&child!==parent.condition)known=both(known,outcome(parent.condition,child===parent.whenTrue));
+            else if(ts.isBinaryExpression(parent)&&child===parent.right&&parent.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken)known=both(known,outcome(parent.left,true));
+            else if(ts.isBinaryExpression(parent)&&child===parent.right&&parent.operatorToken.kind===ts.SyntaxKind.BarBarToken)known=both(known,outcome(parent.left,false));
             else if(ts.isCaseClause(parent)&&child!==parent.expression){
-                const split=discriminant(parent.parent.parent.expression);
-                if(split){const names=clauseNames(parent);if(names)positive=split.split?names:new Set([...names].map(text=>text==="null"?"":text));}
+                const split=discriminant(parent.parent.parent.expression),names=split&&clauseNames(parent);
+                if(split&&names)known=both(known,fact([...names].flatMap(text=>split.split?(universe.includes(text as typeof universe[number])?[text]:[]):typeofNames(text))));
             }
         }
-        if(!positive&&!ruledOut.size)return null;
-        if(this.refinementBlocked(declaration))return null;
-        if(!ruledOut.size)return positive;
-        // Exclusions use the split form, where "object" names non-null
-        // objects and "null" names null.
-        const universe=positive?[...positive].flatMap(text=>text==="object"&&!positive!.has("null")?["object","null"]:[text]):
-            ["undefined","null","object","boolean","number","bigint","string","symbol","function"];
-        const names=new Set(universe.filter(text=>!ruledOut.has(text)));
-        if(!names.has("null"))names.add(SPLIT_WITHOUT_NULL);
-        return names;
+        if(!known||this.refinementBlocked(declaration))return null;
+        const names=new Set(known.names);if(!names.has("null"))names.add(SPLIT_WITHOUT_NULL);
+        return {names,guards:known.guards};
     }
     /** The values of `source` whose typeof (or "null") is one of `names`. An
-     * unknown value narrows to an unknown value of each selected type; an
+     * unknown value stays whole where an object or function is selected and
+     * otherwise narrows to an unknown value of each selected type; an
      * unknown or native object may be the host's [[IsHTMLDDA]] object, whose
      * typeof is "undefined" (B.3.6), so "undefined" keeps it. */
     private readonly narrowedReads=new WeakMap<Cell,Cell>();
-    private narrowByType(source:Cell,target:Cell,names:ReadonlySet<string>):void {
-        const split=names.has("null")||names.has(SPLIT_WITHOUT_NULL),selected=new Set<Atom>();this.narrowedReads.set(target,source);
-        this.rule([source],()=>{for(const atom of source.values){
+    private narrowByType(source:Cell,target:Cell,names:ReadonlySet<string>,guards:readonly {callee:Cell;definition:ts.FunctionDeclaration}[]=[]):void {
+        const split=names.has("null")||names.has(SPLIT_WITHOUT_NULL),selected=new Set<Atom>(),passed=new Set<Atom>();this.narrowedReads.set(target,source);
+        this.rule([source,...guards.map(guard=>guard.callee)],()=>{
+            // A predicate call's outcome narrows only while its callee is
+            // exactly the predicate; until the callee has a value the call
+            // has not run, and once it may be anything else every value
+            // passes unnarrowed.
+            let exact=true;
+            for(const guard of guards){
+                let called=false;
+                for(const atom of guard.callee.values){
+                    if(atom.tag==="abrupt")continue;
+                    if(atom.tag==="function"&&atom.owner.definition===guard.definition){called=true;continue;}
+                    if(atom.tag==="pending-source"){exact=false;continue;}
+                    for(const value of source.values)if(!passed.has(value)){passed.add(value);this.publish(target,value);}
+                    return;
+                }
+                if(!called)exact=false;
+            }
+            if(!exact)return;
+            for(const atom of source.values){
             if(selected.has(atom))continue;selected.add(atom);
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(target,atom);continue;}
             if(atom.tag==="unknown"){
+                // An unknown value is of every type: where an object or a
+                // function stays possible it is kept whole, as typed unknowns
+                // beside it would only add values every consumer then
+                // dispatches on (truthiness keeps all but undefined and null).
+                if(names.has("object")||names.has("function")){this.publish(target,atom);continue;}
                 if(names.has("string"))this.publish(target,this.unknownString);
                 if(names.has("number"))this.publish(target,this.numberValue());
                 if(names.has("bigint"))this.publish(target,this.nonStringKinds(KIND_BIGINT));
                 if(names.has("symbol"))this.publish(target,this.nonStringKinds(KIND_SYMBOL));
                 if(names.has("boolean")){this.publish(target,this.primitive(true));this.publish(target,this.primitive(false));}
                 if(names.has("undefined")){this.publish(target,this.primitive(undefined));this.publish(target,atom);}
-                if(names.has("null")||names.has("object")&&!split)this.publish(target,this.primitive(null));
-                if(names.has("object")||names.has("function"))this.publish(target,atom);
+                if(names.has("null"))this.publish(target,this.primitive(null));
                 continue;
             }
             // Only a host object can be [[IsHTMLDDA]]; one the program created
@@ -10322,7 +10403,7 @@ class SourceValueFlow {
             const refined=ambient?null:this.strictEqualityRefinement(node);
             if(refined){for(const atom of refined)this.publish(result,atom);return;}
             const typeNames=ambient?null:this.typeofRefinement(node);
-            if(typeNames){const narrowed=result;result=this.newCell();this.narrowByType(result,narrowed,typeNames);}
+            if(typeNames){const narrowed=result;result=this.newCell();this.narrowByType(result,narrowed,typeNames.names,typeNames.guards.map(guard=>({callee:this.cell(guard.call.expression),definition:guard.definition})));}
             const binding=this.binding(node);
             if(ambient){let absence!:Rule;absence=this.rule([binding],()=>{
                 if(!this.presenceClosed){this.presenceRules.add(absence);return;}
@@ -10887,6 +10968,20 @@ class SourceValueFlow {
                         else if(atom.tag==="operation"&&(atom.operation==="native-array:slice"||atom.operation==="native-array:toReversed"||atom.operation==="native-array:toSorted")){
                             const objects=this.toObject(invocation.receiver,node),elements=this.computedProperty(objects,this.anyNumberKey(),node),fresh=this.arrayOfValues(node,atom.operation,elements);
                             this.copy(atom.operation==="native-array:slice"?this.arraySpeciesCreate(objects,fresh,elements,node):fresh,result!);
+                        }
+                        // concat (ES2026 23.1.3.2) collects into ArraySpeciesCreate(O, 0)
+                        // the receiver O and each argument E, or the elements of each
+                        // that IsConcatSpreadable selects; both are kept, as either
+                        // may be spreadable. It writes neither O nor any argument.
+                        else if(atom.tag==="operation"&&atom.operation==="native-array:concat"&&(invocation.args||invocation.sequence)){
+                            // One elements cell per site: every invocation the site
+                            // reaches collects into the same fresh Array and species
+                            // construction.
+                            let elements=this.concatElements.get(node);if(!elements){elements=this.newCell();this.concatElements.set(node,elements);}
+                            const objects=this.toObject(invocation.receiver,node),index=this.anyNumberKey();
+                            const items=[objects,...(invocation.args??[this.allArgumentValues(invocation.sequence!)])];
+                            for(const item of items){this.copy(item,elements);this.copy(this.computedProperty(item,index,node),elements);}
+                            this.copy(this.arraySpeciesCreate(objects,this.arrayOfValues(node,atom.operation,elements),elements,node),result!);
                         }
                         // at(index) is Get(O, ToString(k)) for an integer k, or
                         // undefined when k is out of range.
