@@ -829,6 +829,21 @@ const NATIVE_INSTANCE_OWN_KEYS:ReadonlyMap<string,NativeOwnKeys>=new Map<string,
 /** Whether a builtin's instance may natively own `key`; one the table does
  * not list (an Array made by the Array constructor, an intrinsic
  * prototype) may own any key. */
+/** The result type of the native-prototype accessors whose getter returns
+ * one primitive type whenever it completes normally (each throws a
+ * TypeError for a receiver without its internal slots): ArrayBuffer's
+ * byteLength and maxByteLength are Numbers, resizable and detached Booleans
+ * (ES2026 25.1.6.2, 25.1.6.4, 25.1.6.6, 25.1.6.3); SharedArrayBuffer's
+ * byteLength and maxByteLength Numbers, growable a Boolean (25.2.5.2,
+ * 25.2.5.5, 25.2.5.4); DataView's byteLength and byteOffset Numbers
+ * (25.3.4.2, 25.3.4.3). DataView's buffer is an object and stays native. */
+const NATIVE_PROTOTYPE_ACCESSOR_RESULTS:ReadonlyMap<string,ReadonlyMap<string,number>>=new Map([
+    ["%ArrayBuffer.prototype%",new Map([["byteLength",KIND_NUMBER],["maxByteLength",KIND_NUMBER],["resizable",KIND_BOOLEAN],["detached",KIND_BOOLEAN]])],
+    ["%SharedArrayBuffer.prototype%",new Map([["byteLength",KIND_NUMBER],["maxByteLength",KIND_NUMBER],["growable",KIND_BOOLEAN]])],
+    ["%DataView.prototype%",new Map([["byteLength",KIND_NUMBER],["byteOffset",KIND_NUMBER]])],
+]);
+for(const[prototype,results]of NATIVE_PROTOTYPE_ACCESSOR_RESULTS)for(const key of results.keys())
+    if(!runtimeNativePrototypeAccessors.get(prototype.slice(1,-".prototype%".length))?.has(key))throw new Error(`${prototype} has no native accessor ${key}`);
 function nativeInstanceOwns(name:string,key:SourcePropertyKey):boolean {
     const own=NATIVE_INSTANCE_OWN_KEYS.get(name);if(!own)return true;
     return typeof key==="string"&&(own.named.has(key)||own.indices&&/^(0|[1-9][0-9]*)$/.test(key)&&Number(key)<2**32-1);
@@ -9386,7 +9401,13 @@ class SourceValueFlow {
             // whatever the program itself stores there.
             const nativePrototype=this.nativePrototypeOwners.get(owner),accessors=nativePrototype===undefined?undefined:runtimeNativePrototypeAccessors.get(nativePrototype);
             if(handler&&accessors&&!ownOnly&&(typeof key!=="string"||accessors.has(key)))this.publish(handler,context?this.nativeException(context,"TypeError"):this.nativeUnknown);
-            if(owner.nativeInstance!==undefined&&nativeInstanceOwns(owner.nativeInstance,key))this.publish(result,this.nativeUnknown);
+            if(owner.nativeInstance!==undefined&&nativeInstanceOwns(owner.nativeInstance,key)){
+                // An accessor with a primitive result gives that type
+                // (NATIVE_PROTOTYPE_ACCESSOR_RESULTS); any other member is native.
+                const kind=typeof key==="string"?NATIVE_PROTOTYPE_ACCESSOR_RESULTS.get(owner.nativeInstance)?.get(key):undefined;
+                if(kind===KIND_BOOLEAN){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}
+                else this.publish(result,kind===undefined?this.nativeUnknown:this.nonStringKinds(kind));
+            }
             if(ownOnly){if(!presence?.values.has(this.primitive(true)) || presence.values.has(this.primitive(false)))this.publish(result,this.primitive(undefined));continue;}
             if (presence?.values.has(this.primitive(true)) && !presence.values.has(this.primitive(false))) continue;
             inherit();
