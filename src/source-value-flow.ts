@@ -11278,8 +11278,12 @@ class SourceValueFlow {
                             // constructor or namespace object) never uses its this value
                             // when called (ES2026 19.2-19.4): its receiver does not reach it.
                             if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,arrayEffect&&!callsCallback?"elements":"direct",conditioned);
+                            // No ECMA-262 constructor's [[Construct]] writes its
+                            // arguments: it reads them, iterates them or calls what
+                            // they hold (those calls are the escape below).
+                            const readsArguments=invocation.construct&&!!directCallees;
                             for (const [index,argument] of argumentsEscaping.entries()) {
-                                if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,conditioned);
+                                if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,conditioned);
                                 this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned);
                             }
                         });
