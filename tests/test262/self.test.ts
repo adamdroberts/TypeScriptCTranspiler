@@ -251,6 +251,8 @@ describe("host result contract", () => {
             "var detachedConstructorThrows = false;",
             "try { new DataView(storage); } catch (error) { detachedConstructorThrows = error instanceof TypeError; }",
             "if (!detachedConstructorThrows) throw new TypeError('detached DataView construction did not throw TypeError');",
+            "[1, undefined, new Uint8Array(2), new SharedArrayBuffer(2), {}].forEach(function (argument) { var thrown = false; try { detach(argument); } catch (error) { thrown = error instanceof TypeError; } if (!thrown) throw new TypeError('detaching a non-ArrayBuffer did not throw TypeError'); });",
+            "if (detach(new ArrayBuffer(2)) !== undefined || detach(storage) !== undefined) throw new TypeError('detach did not return undefined');",
             "var htmlDDA = $262.IsHTMLDDA;",
             "var htmlDDADescriptor = Object.getOwnPropertyDescriptor($262, 'IsHTMLDDA');",
             "if (!htmlDDADescriptor || htmlDDADescriptor.value !== htmlDDA || !htmlDDADescriptor.writable || htmlDDADescriptor.enumerable || !htmlDDADescriptor.configurable) throw new TypeError('bad IsHTMLDDA descriptor');",

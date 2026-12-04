@@ -122,6 +122,12 @@ static tsc_value_t test262_host_detach_array_buffer(void* env, tsc_value_t this_
     tsc_value_t value = args && args->len > 0
         ? TSC_ARR(tsc_value_t, args, 0)
         : tsc_value_undefined();
+    /* DetachArrayBuffer (ES2026 25.1.3.5) applies to an ArrayBuffer; any other
+     * argument is a TypeError, as tsc_array_buffer_detach throws for a shared
+     * one. It never runs program code. */
+    if (!value_is_object_value(value) || !((tsc_object_t*)value_ptr(value))->is_array_buffer) {
+        tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("detachArrayBuffer argument is not an ArrayBuffer"));
+    }
     tsc_array_buffer_detach(tsc_value_as_array_buffer(value));
     return tsc_value_undefined();
 }
