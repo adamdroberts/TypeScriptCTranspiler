@@ -1080,6 +1080,9 @@ class SourceValueFlow {
     private readonly scriptLexicalNames = new Set<string>();
     private readonly collectionKeys=new Map<Cell,Cell>();
     private readonly collectionPrototypes=new Map<CollectionKind,Cell>();
+    /** Owners that are Array exotic objects (ES2026 10.4.2): arrayOwner's. */
+    private readonly arrayExotics=new WeakSet<ObjectOwner>();
+    private readonly concatSpreadings=new WeakMap<ts.Node,Map<Cell,{whole:Cell;spread:Cell}>>();
     private readonly collectionConstruction=new Map<ts.Node,Map<string,Cell>>();
     private readonly collectionViews=new Map<Cell,Map<ts.Node,Map<string,{elements:Cell;activity:Cell}>>>();
     private readonly collectionIterators=new Map<Cell,Map<ts.Node,Map<string,Cell>>>();
@@ -7969,6 +7972,7 @@ class SourceValueFlow {
     }
     private arrayOwner(context:ts.Node,existing?:ObjectOwner):ObjectOwner {
         const owner:ObjectOwner=existing??{fields:new Map(),accessors:new Map(),shape:this.newCell()};
+        this.arrayExotics.add(owner);
         owner.ordinary=true;owner.closedIndices=true;owner.prototype=this.arrayPrototype();
         if(owner.listLength&&owner.fields.get("length")!==owner.listLength)this.copy(owner.listLength,this.field(owner,"length"));
         owner.listLength=this.field(owner,"length");const presence=this.ownPresence(owner,"length");
@@ -7976,6 +7980,41 @@ class SourceValueFlow {
         this.markPropertyAlgorithm(owner,"ordinary");this.sourceObjectOwners.add(owner);
         if(!this.ownerCreations.has(owner)){this.ownerCreations.set(owner,context);this.ownerMutation(owner);}
         return owner;
+    }
+    /** IsArray (ES2026 7.2.2) of one value: true for an Array exotic object
+     * (Array.prototype included), false for a primitive or any other
+     * represented object, undefined when unknown (an unknown value, a Proxy,
+     * which IsArray follows to its target). */
+    private isArrayValue(atom:Atom):boolean|undefined {
+        if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")return false;
+        const owner=this.ordinaryOwner(atom);
+        if(!owner||owner.proxy)return undefined;
+        return this.arrayExotics.has(owner)||owner.nativeInstance==="Array"||atom.tag==="builtin"&&atom.name==="Array.prototype";
+    }
+    /** Array.prototype.concat's IsConcatSpreadable (ES2026 23.1.3.2.1) over
+     * the values of one item: a non-Object is never spread; an Object is
+     * spread by ToBoolean(Get(O, @@isConcatSpreadable)) when that is not
+     * undefined, and otherwise exactly when IsArray(O). `whole` holds the
+     * values concat appends as one element, `spread` those whose elements it
+     * appends. The flag is read once per item (its getter runs there); a
+     * flag that differs between the item's values keeps both outcomes. */
+    private concatSpreading(item:Cell,context:ts.Node):{whole:Cell;spread:Cell} {
+        let sites=this.concatSpreadings.get(context);if(!sites){sites=new Map();this.concatSpreadings.set(context,sites);}
+        const prior=sites.get(item);if(prior)return prior;
+        const whole=this.newCell(),spread=this.newCell(),outcome={whole,spread};sites.set(item,outcome);
+        const flag=this.property(item,this.wellKnownSymbols.get("isConcatSpreadable")!,context),defined=this.newCell(),truth=this.booleanPrimitive(defined);
+        this.rule([flag],()=>{for(const atom of flag.values)if(!(atom.tag==="primitive"&&atom.value===undefined)&&atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.publish(defined,atom);});
+        this.rule([item,flag,truth],()=>{
+            const absent=flag.values.has(this.primitive(undefined)),spreads=truth.values.has(this.primitive(true)),keeps=truth.values.has(this.primitive(false));
+            for(const atom of item.values){
+                if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+                const array=this.isArrayValue(atom);
+                if(array===false&&(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")){this.publish(whole,atom);continue;}
+                if(spreads||absent&&array!==false)this.publish(spread,atom);
+                if(keeps||absent&&array!==true)this.publish(whole,atom);
+            }
+        });
+        return outcome;
     }
     private arrayPrototype():Cell {
         if(!this.ordinaryArrayPrototype){
@@ -11096,8 +11135,8 @@ class SourceValueFlow {
                         }
                         // concat (ES2026 23.1.3.2) collects into ArraySpeciesCreate(O, 0)
                         // the receiver O and each argument E, or the elements of each
-                        // that IsConcatSpreadable selects; both are kept, as either
-                        // may be spreadable. It writes neither O nor any argument.
+                        // that IsConcatSpreadable selects (concatSpreading). It
+                        // writes neither O nor any argument.
                         else if(atom.tag==="operation"&&atom.operation==="native-array:concat"&&(invocation.args||invocation.sequence)){
                             // One elements cell per site: every invocation the site
                             // reaches collects into the same fresh Array and species
@@ -11105,7 +11144,7 @@ class SourceValueFlow {
                             let elements=this.concatElements.get(node);if(!elements){elements=this.newCell();this.concatElements.set(node,elements);}
                             const objects=this.toObject(invocation.receiver,node),index=this.anyNumberKey();
                             const items=[objects,...(invocation.args??[this.allArgumentValues(invocation.sequence!)])];
-                            for(const item of items){this.copy(item,elements);this.copy(this.computedProperty(item,index,node),elements);}
+                            for(const item of items){const {whole,spread}=this.concatSpreading(item,node);this.copy(whole,elements);this.copy(this.computedProperty(spread,index,node),elements);}
                             this.copy(this.arraySpeciesCreate(objects,this.arrayOfValues(node,atom.operation,elements),elements,node),result!);
                         }
                         // at(index) is Get(O, ToString(k)) for an integer k, or
