@@ -8477,10 +8477,16 @@ class SourceValueFlow {
         const prototype=this.property(selected,"prototype",context);let rule!:Rule;
         rule=this.rule([value,prototype],()=>{
             for(const atom of prototype.values){if(!this.ordinaryOwner(atom)){if(atom.tag!=="pending-source"&&atom.tag!=="abrupt"){const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context));}continue;}
-                for(const input of value.values){const owner=this.ordinaryOwner(input);if(!owner){if(input.tag!=="pending-source"&&input.tag!=="abrupt")this.publish(result,this.primitive(false));continue;}
+                for(const input of value.values){const owner=this.ordinaryOwner(input);
+                    // OrdinaryHasInstance (ES2026 7.3.21) answers false for a
+                    // primitive; a value the analysis does not represent (a
+                    // native's result, unknown code's) may be any object, so
+                    // its chain may hold the prototype.
+                    if(!owner){if(input.tag==="unknown"||input.tag==="opaque-object")this.publish(result,this.primitive(true));if(input.tag!=="pending-source"&&input.tag!=="abrupt")this.publish(result,this.primitive(false));continue;}
                     const pending=[owner],visited=new Set<ObjectOwner>();while(pending.length){const current=pending.pop()!;if(visited.has(current))continue;visited.add(current);this.watch(rule,current.shape);
-                        if(current.proxy){this.proxyReadEffects(current,"prototype","get",context);this.activateOpaqueEffect(context);}
-                        if(current.prototype){this.watch(rule,current.prototype);for(const parent of current.prototype.values){if(this.ordinaryOwner(parent)===this.ordinaryOwner(atom))this.publish(result,this.primitive(true));const next=this.ordinaryOwner(parent);if(next)pending.push(next);}}
+                        // A Proxy's getPrototypeOf trap may return any object.
+                        if(current.proxy){this.proxyReadEffects(current,"prototype","get",context);this.activateOpaqueEffect(context);this.publish(result,this.primitive(true));}
+                        if(current.prototype){this.watch(rule,current.prototype);for(const parent of current.prototype.values){if(this.ordinaryOwner(parent)===this.ordinaryOwner(atom)||parent.tag==="unknown"||parent.tag==="opaque-object")this.publish(result,this.primitive(true));const next=this.ordinaryOwner(parent);if(next)pending.push(next);}}
                     }
                     this.publish(result,this.primitive(false));
                 }
