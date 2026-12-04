@@ -27,7 +27,7 @@ import { staticStringExpressionTexts } from "./module-specifiers";
 import { functionKindForDeclaration, functionConstructorDisplaySource, functionConstructorSourceKey, type DynamicFunctionKind, type FunctionConstructorEntry } from "./function-constructor-source";
 
 import {declarativeSourceBindingSymbol, isAmbientSourceDeclaration, sourceDeclarationIntroducesBinding, sourceBindingTarget} from "./source-bindings";
-import {runtimeDynamicFunctionDescriptors,runtimeGeneratorMethods,runtimeCallbackTimerDescriptors,runtimeAtomicsMethods,runtimeTypedArrayDescriptors,runtimeTypedArrayPrototypeMethods,runtimeMathMethods,runtimeCollectionMethods, runtimeSetCompositionMethods, runtimeGlobalBindings, runtimeBufferExports, runtimeChildProcessOperations, runtimeUtilExports, runtimeFsExports, runtimeFsConstants, runtimeErrorKinds, runtimeIteratorMethods, runtimeIteratorMethodLengths, runtimePromiseMethods, runtimeObjectConstructorOwnKeys, runtimeDescriptorFields, runtimePrimitiveDescriptors, runtimePrimitivePrototypeMembers, runtimeStringPrototypeMethods, runtimeObjectPrototypeMethods, runtimeObjectPrototypeDescriptors, runtimeWellKnownSymbolDescriptions, type RuntimeGlobalBinding} from "./global-bindings";
+import {runtimeDynamicFunctionDescriptors,runtimeGeneratorMethods,runtimeCallbackTimerDescriptors,runtimeAtomicsMethods,runtimeTypedArrayDescriptors,runtimeTypedArrayPrototypeMethods,runtimeMathMethods,runtimeCollectionMethods, runtimeSetCompositionMethods, runtimeGlobalBindings, runtimeBufferExports, runtimeChildProcessOperations, runtimeUtilExports, runtimeFsExports, runtimeFsConstants, runtimeErrorKinds, runtimeIteratorMethods, runtimeIteratorMethodLengths, runtimePromiseMethods, runtimeObjectConstructorOwnKeys, runtimeDescriptorFields, runtimePrimitiveDescriptors, runtimePrimitivePrototypeMembers, runtimeNativePrototypeAccessors, runtimeStringPrototypeMethods, runtimeObjectPrototypeMethods, runtimeObjectPrototypeDescriptors, runtimeWellKnownSymbolDescriptions, type RuntimeGlobalBinding} from "./global-bindings";
 
 export interface SourceValueGraphEntries {
     readonly roots?: readonly string[];
@@ -761,6 +761,30 @@ const CALL_CONSTRUCTS:ReadonlySet<string>=new Set(["Error","EvalError","RangeErr
  * 26.2.2.1 FinalizationRegistry), so a read of it never reaches
  * %Function.prototype%: its value is the native intrinsic. */
 const NATIVE_PROTOTYPE_CONSTRUCTORS:ReadonlySet<string>=new Set(["Date","DataView","ArrayBuffer","SharedArrayBuffer","WeakMap","WeakSet","WeakRef","FinalizationRegistry"]);
+/** The own members ECMA-262 (2026) gives each NATIVE_PROTOTYPE_CONSTRUCTORS
+ * prototype beside `constructor` and its accessors
+ * (runtimeNativePrototypeAccessors): its methods (21.4.4 Date, with Annex
+ * B's getYear, setYear and toGMTString; 25.3.4 DataView; 25.1.6 ArrayBuffer;
+ * 25.2.5 SharedArrayBuffer; 24.3.3 WeakMap; 24.4.3 WeakSet; 26.1.3 WeakRef;
+ * 26.2.3 FinalizationRegistry) and its one well-known-symbol member,
+ * Date.prototype[@@toPrimitive] (21.4.4.45) or the others' @@toStringTag,
+ * both non-writable. The runtime installs exactly these
+ * (tests/property/native-prototype-own-keys compiles and compares them). */
+const DATAVIEW_ELEMENT_TYPES:readonly string[]=["Int8","Uint8","Int16","Uint16","Int32","Uint32","Float16","Float32","Float64","BigInt64","BigUint64"];
+export const NATIVE_PROTOTYPE_METHODS:ReadonlyMap<string,{readonly methods:readonly string[];readonly symbol:"toPrimitive"|"toStringTag"}>=new Map([
+    ["Date",{methods:["getTime","valueOf","getUTCFullYear","getUTCMonth","getUTCDate","getUTCDay","getUTCHours","getUTCMinutes","getUTCSeconds","getUTCMilliseconds",
+        "getFullYear","getYear","getMonth","getDate","getDay","getHours","getMinutes","getSeconds","getMilliseconds","getTimezoneOffset",
+        "setTime","setUTCFullYear","setUTCMonth","setUTCDate","setUTCHours","setUTCMinutes","setUTCSeconds","setUTCMilliseconds",
+        "setFullYear","setMonth","setDate","setHours","setMinutes","setSeconds","setMilliseconds","setYear",
+        "toString","toDateString","toTimeString","toUTCString","toGMTString","toISOString","toLocaleString","toLocaleDateString","toLocaleTimeString","toJSON"],symbol:"toPrimitive"}],
+    ["DataView",{methods:DATAVIEW_ELEMENT_TYPES.flatMap(type=>["get"+type,"set"+type]),symbol:"toStringTag"}],
+    ["ArrayBuffer",{methods:["resize","slice","transfer","transferToFixedLength"],symbol:"toStringTag"}],
+    ["SharedArrayBuffer",{methods:["grow","slice"],symbol:"toStringTag"}],
+    ["WeakMap",{methods:["delete","get","getOrInsert","getOrInsertComputed","has","set"],symbol:"toStringTag"}],
+    ["WeakSet",{methods:["add","delete","has"],symbol:"toStringTag"}],
+    ["WeakRef",{methods:["deref"],symbol:"toStringTag"}],
+    ["FinalizationRegistry",{methods:["register","unregister"],symbol:"toStringTag"}],
+]);
 /** The own properties an instance a builtin constructor creates may have
  * natively: an Error's message and cause (ES2026 20.5.1.1, InstallErrorCause)
  * and the host's stack, an AggregateError's errors; the instances of these
@@ -790,6 +814,9 @@ const NATIVE_INSTANCE_OWN_KEYS:ReadonlyMap<string,NativeOwnKeys>=new Map<string,
     // `new Object()` is OrdinaryObjectCreate(%Object.prototype%): its own
     // properties are exactly those the program defines.
     ["Object",NO_NATIVE_OWN_KEYS],
+    // A native prototype's methods and well-known-symbol member are fields
+    // (nativeConstructorPrototype); only its accessors' results are native.
+    ...[...NATIVE_PROTOTYPE_CONSTRUCTORS].map(name=>[`%${name}.prototype%`,{named:runtimeNativePrototypeAccessors.get(name)??new Set<string>(),indices:false}] as const),
 ]);
 /** Whether a builtin's instance may natively own `key`; one the table does
  * not list (an Array made by the Array constructor, an intrinsic
@@ -1080,6 +1107,8 @@ class SourceValueFlow {
     private readonly scriptLexicalNames = new Set<string>();
     private readonly collectionKeys=new Map<Cell,Cell>();
     private readonly collectionPrototypes=new Map<CollectionKind,Cell>();
+    private readonly nativeConstructorPrototypes=new Map<string,Cell>();
+    private readonly nativePrototypeOwners=new Map<ObjectOwner,string>();
     /** Owners that are Array exotic objects (ES2026 10.4.2): arrayOwner's. */
     private readonly arrayExotics=new WeakSet<ObjectOwner>();
     private readonly concatSpreadings=new WeakMap<ts.Node,Map<Cell,{whole:Cell;spread:Cell}>>();
@@ -6190,6 +6219,10 @@ class SourceValueFlow {
                     if(!presence.values.nonempty&&!unknownDefinition)continue;
                     const data=this.captureRead(this.dataProperty(owner,name),context);this.watch(rule,data);
                     const accessor=owner.accessors.get(name),unknownAccessor=unknownDefinition?owner.accessors.get(null):undefined;
+                    // A native prototype's accessor (DataView.prototype.buffer):
+                    // a native getter and an undefined setter.
+                    const nativePrototype=this.nativePrototypeOwners.get(owner);
+                    const nativeAccessor=nativePrototype!==undefined&&typeof name==="string"&&!!runtimeNativePrototypeAccessors.get(nativePrototype)?.has(name);
                     const present=presence.values.has(this.primitive(true));
                     if(!present && !data.values.nonempty && !accessor && !unknownAccessor && !unknownDefinition){
                         if(key && atom.tag==="object")this.publish(result,this.primitive(undefined));
@@ -6206,7 +6239,8 @@ class SourceValueFlow {
                     for(const slots of [accessor,unknownAccessor])if(slots){
                         for(const kind of ["get","set"] as const){const value=this.captureRead(slots[kind],context);this.watch(rule,value);this.defineField(record.owner,kind,value);}
                     }
-                    if(data.values.nonempty || !accessor&&!unknownAccessor || unknownDefinition){
+                    if(nativeAccessor){this.defineField(record.owner,"get",this.nativeGetter());this.defineField(record.owner,"set",this.undefinedValue());}
+                    if(data.values.nonempty || !accessor&&!unknownAccessor&&!nativeAccessor || unknownDefinition){
                         this.defineField(record.owner,"value",data);
                         this.defineBooleanField(record.owner,"writable");
                     }
@@ -6464,7 +6498,7 @@ class SourceValueFlow {
                     this.publish(value,this.primitive("JSON"));this.defineField(fields,tag,value);
                 }
                 if (descriptor.normalResult !== "not-callable") fields.prototype = this.callablePrototype("ordinary");
-                if(NATIVE_PROTOTYPE_CONSTRUCTORS.has(key)){this.ownPresence(fields,"prototype").initial=true;this.markReadonly(fields,"prototype");}
+                if(NATIVE_PROTOTYPE_CONSTRUCTORS.has(key)){this.defineField(fields,"prototype",this.nativeConstructorPrototype(key),false);this.markReadonly(fields,"prototype");}
                 if(runtimeErrorKinds.has(key)){this.defineField(fields,"prototype",this.errorPrototype(key));if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
                 if(key==="Object")this.defineField(fields,"prototype",this.objectPrototype());
                 if(key==="Array"){
@@ -7510,6 +7544,43 @@ class SourceValueFlow {
         return cell;
     }
     private readonly intrinsicErrorConstructors=new Map<SourceRealmRecord,Cell>();
+    /** The intrinsic prototype of a NATIVE_PROTOTYPE_CONSTRUCTORS builtin
+     * (%Date.prototype%, %ArrayBuffer.prototype%, %WeakMap.prototype%, ...): an
+     * ordinary object inheriting %Object.prototype% whose `constructor` is the
+     * builtin, and whose other own members (methods, accessors,
+     * @@toStringTag, Date's @@toPrimitive) are native values the analysis
+     * does not list: a read of any key gives a native value beside what the
+     * program stores there. Calling one runs no program code except through
+     * the arguments and receiver it reaches (a native callee); an accessor
+     * (runtimeNativePrototypeAccessors) throws a TypeError for a receiver
+     * without its internal slots. */
+    private nativeGetterCell:Cell|undefined;
+    private nativeGetter():Cell {if(!this.nativeGetterCell){this.nativeGetterCell=this.newCell();this.publish(this.nativeGetterCell,this.nativeUnknown);}return this.nativeGetterCell;}
+    private undefinedValueCell:Cell|undefined;
+    private undefinedValue():Cell {if(!this.undefinedValueCell){this.undefinedValueCell=this.newCell();this.publish(this.undefinedValueCell,this.primitive(undefined));}return this.undefinedValueCell;}
+    private nativeConstructorPrototype(name:string):Cell {
+        let value=this.nativeConstructorPrototypes.get(name);if(value)return value;
+        value=this.newCell();this.nativeConstructorPrototypes.set(name,value);
+        const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),nativeInstance:`%${name}.prototype%`};
+        this.copy(this.opaqueMutation,owner.shape);this.copy(this.globalMutation,owner.shape);this.publish(value,{tag:"object",owner});
+        this.nativePrototypeOwners.set(owner,name);
+        this.defineField(owner,"constructor",this.globalBinding(name),false);
+        // Its own members exist from the start, so a read of one does not
+        // reach %Object.prototype% (Date.prototype.toString is not
+        // Object.prototype.toString) unless the program deletes it, and a key
+        // it does not own is only inherited. A method's value is native; an
+        // accessor's is its getter's result, which a read gives natively.
+        const members=NATIVE_PROTOTYPE_METHODS.get(name)!,method=this.newCell();this.publish(method,this.nativeUnknown);
+        for(const key of members.methods)this.defineField(owner,key,method,false);
+        for(const key of runtimeNativePrototypeAccessors.get(name)??[])this.defineField(owner,key,this.newCell(),false);
+        const symbol=this.wellKnownSymbols.get(members.symbol)!,symbolValue=this.newCell();
+        this.publish(symbolValue,members.symbol==="toStringTag"?this.primitive(name):this.nativeUnknown);
+        this.defineField(owner,symbol,symbolValue,false);this.markReadonly(owner,symbol);
+        // Each is an ordinary object (21.4.4, 25.3.4, ...: "is an ordinary
+        // object", not an instance), whose own members are all represented.
+        this.markPropertyAlgorithm(owner,"ordinary");
+        return value;
+    }
     private callablePrototype(kind: DynamicFunctionKind): Cell {
         let cell = this.callablePrototypes.get(kind);
         if (!cell) {
@@ -9179,6 +9250,8 @@ class SourceValueFlow {
             // A builtin's instance may natively own a member the analysis does
             // not represent (an Error's message): its value is native, beside
             // whatever the program itself stores there.
+            const nativePrototype=this.nativePrototypeOwners.get(owner),accessors=nativePrototype===undefined?undefined:runtimeNativePrototypeAccessors.get(nativePrototype);
+            if(handler&&accessors&&!ownOnly&&(typeof key!=="string"||accessors.has(key)))this.publish(handler,context?this.nativeException(context,"TypeError"):this.nativeUnknown);
             if(owner.nativeInstance!==undefined&&nativeInstanceOwns(owner.nativeInstance,key))this.publish(result,this.nativeUnknown);
             if(ownOnly){if(!presence?.values.has(this.primitive(true)) || presence.values.has(this.primitive(false)))this.publish(result,this.primitive(undefined));continue;}
             if (presence?.values.has(this.primitive(true)) && !presence.values.has(this.primitive(false))) continue;

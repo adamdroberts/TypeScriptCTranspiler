@@ -94,6 +94,32 @@ export const runtimeTypedArrayDescriptors:ReadonlyMap<string,{width:number;kind:
 );
 if(!runtimeTypedArrayDescriptors.size)throw new Error("missing native TypedArray descriptors");
 
+/** The accessor properties of the native-prototype builtins' intrinsic
+ * prototypes, from the collections the runtime installs (tsc_array_buffer.c
+ * and tsc_dataview.c include the same rows): ArrayBuffer and
+ * SharedArrayBuffer's getters by owner mask, DataView's getters. Each getter
+ * checks its receiver's internal slots and throws a TypeError otherwise
+ * (ES2026 25.1.6.1, 25.2.5.1, 25.3.4.1). */
+export const runtimeNativePrototypeAccessors:ReadonlyMap<string,ReadonlySet<string>>=(()=>{
+    const accessors=new Map<string,Set<string>>([["ArrayBuffer",new Set()],["SharedArrayBuffer",new Set()],["DataView",new Set()]]);
+    for(const line of fs.readFileSync(path.join(resolvePackageRoot(),"runtime/tsc_array_buffer.def"),"utf8").split(/\r?\n/)){
+        if(!line.startsWith("TSC_ARRAY_BUFFER_MEMBER"))continue;
+        const row=/^TSC_ARRAY_BUFFER_MEMBER\((\w+), (\w+), (true|false), (true|false), (\d+), ([123])\)$/.exec(line);
+        if(!row)throw new Error("invalid native ArrayBuffer member descriptor");
+        if(row[3]!=="true"||row[4]!=="false")continue;
+        if(Number(row[6])&1)accessors.get("ArrayBuffer")!.add(row[1]!);
+        if(Number(row[6])&2)accessors.get("SharedArrayBuffer")!.add(row[1]!);
+    }
+    for(const line of fs.readFileSync(path.join(resolvePackageRoot(),"runtime/tsc_dataview.def"),"utf8").split(/\r?\n/)){
+        if(!line.startsWith("TSC_DATAVIEW_GETTER"))continue;
+        const row=/^TSC_DATAVIEW_GETTER\((\w+), (\w+)\)$/.exec(line);
+        if(!row)throw new Error("invalid native DataView getter descriptor");
+        accessors.get("DataView")!.add(row[1]!);
+    }
+    for(const [name,names] of accessors)if(!names.size)throw new Error(`missing native ${name} accessor descriptors`);
+    return accessors;
+})();
+
 /** %TypedArray%.prototype's traversal methods: the collection the runtime
  * installs (tsc_typed_array.c includes the same rows). */
 export const runtimeTypedArrayPrototypeMethods:ReadonlyMap<string,{length:number}>=new Map(
