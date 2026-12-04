@@ -968,7 +968,7 @@ class SourceValueFlow {
     // revision lets parent-chain timing queries be reused between growths.
     private timingRevision=0;
     private readonly timingQueries=new Map<ts.Node,{revision:number;answers:Map<string,boolean>}>();
-    private readonly opaqueQueries=new Map<ts.Node|undefined,Map<boolean,{revision:number;known:WeakMap<SourceFacts,boolean>}>>();
+    private readonly opaqueQueries=new Map<ts.Node|undefined,Map<string,{revision:number;known:WeakMap<SourceFacts,boolean>}>>();
     private readonly cells = new Map<ts.Node, Cell>();
     private readonly presenceRules = new Set<Rule>();
     private presenceClosed = false;
@@ -2170,6 +2170,32 @@ class SourceValueFlow {
     }
     /** Activation origins use the same monotone Cell graph as values. A
      * recursive call shares its caller's origins rather than growing a path. */
+    /** The execution origins of a mutation a native performs: each origin
+     * as a native value at that origin ({unknown, origin, native}), so the
+     * shapes and fields it reaches keep the origin's timing but hold what a
+     * native writes (native values, or program values that escaped to it,
+     * which run through their escape), never unknown code. */
+    private readonly nativeOriginAtoms=new Map<ts.Node,Atom>();
+    private readonly nativeOriginCells=new Map<Cell,Cell>();
+    private nativeOrigins(origins:Cell):Cell {
+        let result=this.nativeOriginCells.get(origins);if(result)return result;
+        result=this.newCell();this.nativeOriginCells.set(origins,result);const target=result;
+        this.rule([origins],()=>{for(const atom of origins.values){
+            if(atom.tag!=="unknown"){this.publish(target,atom);continue;}
+            if(!atom.origin){this.publish(target,this.nativeUnknown);continue;}
+            let native=this.nativeOriginAtoms.get(atom.origin);if(!native){native={tag:"unknown",origin:atom.origin,native:true};this.nativeOriginAtoms.set(atom.origin,native);}
+            this.publish(target,native);
+        }});
+        return result;
+    }
+    /** What an access to an owner whose shape a mutation changed may throw:
+     * anything when unknown code made the change, else what a native's
+     * accessors throw (its Realm's errors, or a program callable that
+     * escaped to a native, nativeThrown). */
+    private nativeOrUnknownThrow(owner:ObjectOwner,context:ts.Node|undefined,handler:Cell):void {
+        if(!context||this.opaqueShape(owner,context,false,true)){this.publish(handler,this.unknown);return;}
+        this.publish(handler,this.nativeException(context));this.copy(this.nativeThrown,handler);
+    }
     private executionOrigins(context?:ts.Node):Cell {
         if(context){
             const activation=this.enclosingActivation(context);
@@ -2806,9 +2832,15 @@ class SourceValueFlow {
             (!roots||roots.first===roots.last)&&this.readBeforeWrite(context,write.origin,write.reference))return false;
         return true;
     }
-    private opaqueShape(owner: ObjectOwner, context?: ts.Node, argumentsRead = false): boolean {
+    /** Whether a visible mutation may have changed the owner's shape: any
+     * unknown origin, or with `code` only one unknown code made (a native's
+     * mutation through a native alias carries native origins: it changes
+     * keys and members, but stores only native values and program values
+     * that escaped to it). */
+    private opaqueShape(owner: ObjectOwner, context?: ts.Node, argumentsRead = false, code = false): boolean {
         let modes=this.opaqueQueries.get(context);if(!modes){modes=new Map();this.opaqueQueries.set(context,modes);}
-        let query=modes.get(argumentsRead);if(!query||query.revision!==this.factRevision){query={revision:this.factRevision,known:new WeakMap()};modes.set(argumentsRead,query);}
+        const mode=`${argumentsRead}:${code}`;
+        let query=modes.get(mode);if(!query||query.revision!==this.factRevision){query={revision:this.factRevision,known:new WeakMap()};modes.set(mode,query);}
         const known=query.known,root=owner.shape.values,prior=known.get(root);if(prior!==undefined)return prior;
         // Unknown atoms flow through both value and origin-only edges. This
         // predicate therefore needs one reachability state per fact node.
@@ -2816,7 +2848,7 @@ class SourceValueFlow {
         const found=(source:SourceFacts):boolean=>{for(let current:SourceFacts|null=source;current;current=parents.get(current)??null)known.set(current,true);return true;};
         while(pending.length){const current=pending.pop()!,cached=known.get(current);
             if(cached===true)return found(current);if(cached===false)continue;
-            for(const atom of current.ownValues())if(atom.tag==="unknown"&&this.effectVisible(atom,context,argumentsRead))return found(current);
+            for(const atom of current.ownValues())if(atom.tag==="unknown"&&(!code||!atom.native)&&this.effectVisible(atom,context,argumentsRead))return found(current);
             for(const source of current.sources.keys())if(!parents.has(source)){parents.set(source,current);pending.push(source);}
         }
         // Exhausting the shared worklist proves every visited subgraph false,
@@ -4351,7 +4383,7 @@ class SourceValueFlow {
                             this.opaqueCallableCaptures(trap,context);this.activateOpaqueEffect(context);
                         }
                         this.watch(rule,current.shape);
-                        if(this.opaqueShape(current,context)){this.publish(weak,this.primitive(true));if(handler)this.publish(handler,this.unknown);}
+                        if(this.opaqueShape(current,context)){this.publish(weak,this.primitive(true));if(handler)this.nativeOrUnknownThrow(current,context,handler);}
                         for(const[name,accessor]of current.accessors)if((key===null || name===key || name===null)&&this.keyMayContain(keys,name,rule)){
                             this.publish(weak,this.primitive(true));
                             if(!setterEffects.has(accessor.set)){
@@ -4375,7 +4407,15 @@ class SourceValueFlow {
                             const inherited=this.ordinaryOwner(prototype);
                             if(inherited)pending.push(inherited);
                             else if(prototype===this.primitive(null))store=true;
-                            else if(prototype.tag!=="pending-source"){this.copy((origins??this.executionOrigins(context)),owner.shape);if(handler)this.publish(handler,this.unknown);store=true;}
+                            // An unrepresented prototype may hold a setter for the
+                            // key: unknown code, or for a native value a native's
+                            // accessor or a program callable that reached a native.
+                            else if(prototype.tag!=="pending-source"){
+                                const native=this.isNativeValue(prototype)&&!!context,mutation=origins??this.executionOrigins(context);
+                                this.copy(native?this.nativeOrigins(mutation):mutation,owner.shape);
+                                if(handler){if(native){this.publish(handler,this.nativeException(context!));this.copy(this.nativeThrown,handler);}else this.publish(handler,this.unknown);}
+                                store=true;
+                            }
                         }
                     }
                 }
@@ -4459,7 +4499,7 @@ class SourceValueFlow {
                     // key's value and attributes only, as a deletion its presence.
                     if(mode!=="set"&&context&&key!==null&&key!=="__proto__"&&(mode==="delete"||value!==this.empty))this.nativeAliasEvent(mode,context,key);
                     else if(value===this.empty||mode!=="set"||key==="__proto__"||key===null&&(!keys||this.keyMayContain(keys,"__proto__",rule)))
-                        this.copy((origins??this.executionOrigins(context)),this.nativeAliasMutation);
+                        this.copy(this.nativeOrigins(origins??this.executionOrigins(context)),this.nativeAliasMutation);
                 }
             }
             if(unknownGlobal&&(atom.tag==="unknown"||atom.tag==="opaque-object")){
@@ -5512,7 +5552,7 @@ class SourceValueFlow {
                 if(owner?.proxy){this.copy(this.booleanPrimitive(this.proxyReadEffects(owner,key,"has",context)),result);continue;}
                 if(!owner){this.publish(result,this.primitive(false));this.publish(result,this.primitive(true));this.activateOpaqueEffect(context);continue;}
                 if(visited.has(owner))continue;visited.add(owner);this.watch(rule,owner.shape);
-                if(this.opaqueShape(owner,context)){this.publish(result,this.primitive(false));this.publish(result,this.primitive(true));this.activateOpaqueEffect(context);continue;}
+                if(this.opaqueShape(owner,context)){this.publish(result,this.primitive(false));this.publish(result,this.primitive(true));if(this.opaqueShape(owner,context,false,true))this.activateOpaqueEffect(context);else{const handler=context&&this.exceptionHandlers.get(context);if(handler)this.nativeOrUnknownThrow(owner,context,handler);}continue;}
                 const presence=this.propertyPresence(owner,key,context);this.watch(rule,presence);
                 if(presence.values.has(this.primitive(true)))this.publish(result,this.primitive(true));
                 if(!presence.values.has(this.primitive(false)))continue;
@@ -8547,7 +8587,7 @@ class SourceValueFlow {
             if(visited.has(owner))continue;visited.add(owner);
             this.watch(rule,owner.shape);
             if(!this.definitionsReady(owner,rule))unresolved=true;
-            if(this.opaqueShape(owner,context)){opaque=true;generic=true;}
+            if(this.opaqueShape(owner,context)){opaque=true;if(this.opaqueShape(owner,context,false,true))generic=true;}
             else if(atom.tag==="builtin"&&!owner.closedOwn&&(domain==="all"||!owner.closedIndices))opaque=true;
             // A builtin's instance may natively own keys the analysis does
             // not represent: its named ones are read like the others (their
@@ -9224,7 +9264,7 @@ class SourceValueFlow {
                 this.publish(result,this.primitive(undefined));
             }
             if(rule)this.watch(rule,owner.shape);
-            if(handler&&this.opaqueShape(owner,context))this.publish(handler,this.unknown);
+            if(handler&&this.opaqueShape(owner,context))this.nativeOrUnknownThrow(owner,context,handler);
             if(!this.definitionsReady(owner,rule))continue;
             const inherit=():void=>{
                 if (!owner.prototype) return;
@@ -11309,11 +11349,15 @@ class SourceValueFlow {
                             }
                             const argumentsEscaping = invocation.args ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : []);
                             const intrinsicCall=atom.tag==="unknown"&&!!atom.intrinsic;
+                            // A native's mutation of its receiver and arguments
+                            // carries native origins: it stores native values or
+                            // the program values that reached it, never unknown code.
+                            const mutation=directCallees?this.nativeOrigins(conditioned??this.executionOrigins(node)):conditioned;
                             if(arrayEffect)this.nativeArrayReceiverWrites(nativeReceiver,arrayEffect,argumentsEscaping,node);
                             // [[Construct]] passes no receiver: the callee creates its own
                             // object (the result above), so the caller's placeholder is
                             // not mutated.
-                            else if(!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!invocation.construct)this.writeProperty(nativeReceiver,null,this.empty,false,"set",node,nativeReceiver,undefined,conditioned);
+                            else if(!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!invocation.construct)this.writeProperty(nativeReceiver,null,this.empty,false,"set",node,nativeReceiver,undefined,mutation);
                             // An Array.prototype native never calls its receiver or the
                             // values it stores; their accessors and methods may run. A
                             // native that calls a callback (sort's comparator) hands it
@@ -11330,7 +11374,7 @@ class SourceValueFlow {
                             // they hold (those calls are the escape below).
                             const readsArguments=invocation.construct&&!!directCallees;
                             for (const [index,argument] of argumentsEscaping.entries()) {
-                                if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,conditioned);
+                                if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,mutation);
                                 this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned);
                             }
                         });
