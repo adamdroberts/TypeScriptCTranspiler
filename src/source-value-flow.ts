@@ -753,6 +753,14 @@ const LOOP_COUNTER_VALUE_LIMIT = 512;
  * the receiver that a Proxy traps (ES2026 20.1.3.4 propertyIsEnumerable,
  * B.2.2.2/B.2.2.3 __defineGetter__/__defineSetter__). */
 const RECEIVER_TRAP_METHODS:ReadonlySet<string>=new Set(["propertyIsEnumerable","__defineGetter__","__defineSetter__"]);
+/** Constructors whose [[Call]] throws a TypeError because NewTarget is
+ * undefined, before any argument is read (ES2026 24.1.1.1 Map, 24.2.2.1
+ * Set, 24.3.1.1 WeakMap, 24.4.1.1 WeakSet, 26.1.1.1 WeakRef, 26.2.1.1
+ * FinalizationRegistry, 25.1.4.1 ArrayBuffer, 25.2.3.1 SharedArrayBuffer,
+ * 25.3.2.1 DataView, 27.2.3.1 Promise, 27.1.3.1 Iterator, and 23.2.5.1 for
+ * every TypedArray constructor). */
+function callThrowsWithoutNew(name:string):boolean {return CALL_THROWS_WITHOUT_NEW.has(name)||runtimeTypedArrayDescriptors.has(name);}
+const CALL_THROWS_WITHOUT_NEW:ReadonlySet<string>=new Set(["Map","Set","WeakMap","WeakSet","WeakRef","FinalizationRegistry","ArrayBuffer","SharedArrayBuffer","DataView","Promise","Iterator"]);
 const CALL_CONSTRUCTS:ReadonlySet<string>=new Set(["Error","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError","AggregateError","Array"]);
 /** ECMA-262 constructors whose prototype object the analysis leaves native.
  * Each owns `prototype` as a non-writable, non-configurable data property
@@ -11872,8 +11880,9 @@ class SourceValueFlow {
                         else this.copy(this.proxyRevocable(argument(0)??omittedArgument,argument(1)??omittedArgument,node),result);
                         continue;
                     }
-                    // %TypedArray% throws a TypeError for every Call and Construct.
-                    if(atom.tag==="builtin"&&atom.name==="TypedArray"){this.publish(result!,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
+                    // %TypedArray% throws a TypeError for every Call and Construct;
+                    // a constructor that requires new throws one for every Call.
+                    if(atom.tag==="builtin"&&(atom.name==="TypedArray"||!invocation.construct&&callThrowsWithoutNew(atom.name))){this.publish(result!,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
                     const callConstructs=atom.tag==="builtin"&&CALL_CONSTRUCTS.has(atom.name);
                     if((invocation.construct||callConstructs)&&!(atom.tag==="builtin"&&atom.name==="Promise")){
                         const owner=this.owner(node);
