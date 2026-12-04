@@ -2537,11 +2537,20 @@ class SourceValueFlow {
         this.creationOrderedMutation(owner,escaped,owner.shape);
         for(const record of owner.collections?.values()??[])this.creationOrderedMutation(owner,escaped,record.shape);
         for(const{mode,context,keys}of this.nativeAliasEvents.values())this.recordUnknownProperty(owner,mode,context,keys);
-        let linked=false;
+        // A store through a native value may set any written key on the
+        // owner. A named key's native value belongs to that key's own field:
+        // the unknown-key location is shared by every key its record may
+        // contain (a fresh Array's elements are stored under any index), so a
+        // native value placed there would reach each of them. Only an
+        // unknown key's store goes to that location.
+        let record:UnknownOwnPropertyRecord|undefined,unknownKey=false;const named=new Set<string>();
         this.rule([this.nativeAliasKeys],()=>{
-            if(linked||!this.nativeAliasKeys.values.nonempty)return;linked=true;
-            const record=this.recordUnknownProperty(owner,"set",undefined,this.nativeAliasKeys);
-            this.publish(record.value,this.nativeUnknown);
+            if(!this.nativeAliasKeys.values.nonempty)return;
+            record??=this.recordUnknownProperty(owner,"set",undefined,this.nativeAliasKeys);
+            for(const atom of this.nativeAliasKeys.values){
+                if(atom.tag==="primitive"&&typeof atom.value==="string"){if(!named.has(atom.value)){named.add(atom.value);this.publish(this.dataProperty(owner,atom.value),this.nativeUnknown);}}
+                else if(!unknownKey){unknownKey=true;this.publish(record.value,this.nativeUnknown);}
+            }
         });
     }
     /** A deletion or data definition of `key` through a native value acts on
