@@ -6047,11 +6047,18 @@ class SourceValueFlow {
                 const known=owner&&(atom.tag==="global"||owner.ordinary||owner.boxed||algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"))||["function","bound","intrinsic","operation","promise","promise-resolver"].includes(atom.tag));
                 if(!known||owner.proxy){
                     uncertain();
+                    const caught=this.exceptionHandlers.get(context);
+                    // A native value is a native's object or a represented one
+                    // that reached a native: a Proxy among them escaped with its
+                    // handler, whose traps run as escaped callables, so its
+                    // [[GetOwnProperty]] throws what they throw (nativeThrown)
+                    // or a revoked Proxy's TypeError, and runs no unknown code.
+                    if(!owner&&this.isNativeValue(atom)){if(caught){this.publish(caught,this.nativeException(context));this.copy(this.nativeThrown,caught);}continue;}
                     // A represented object other than a Proxy (an exotic
                     // builtin instance, a built-in prototype) runs no program
                     // code in [[GetOwnProperty]] and throws only its own native
                     // errors; an unrepresented one may be a Proxy.
-                    const caught=this.exceptionHandlers.get(context);if(caught)this.publish(caught,owner&&!owner.proxy?this.nativeException(context):this.unknown);
+                    if(caught)this.publish(caught,owner&&!owner.proxy?this.nativeException(context):this.unknown);
                     if(owner?.proxy)this.proxyReadEffects(owner,null,"getOwnPropertyDescriptor",context);
                     // Only a Proxy runs code during [[GetOwnProperty]]; other
                     // represented objects with an unmodeled property algorithm
