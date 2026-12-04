@@ -4063,15 +4063,15 @@ class SourceValueFlow {
         // which run no user code; only ArraySetLength converts the value.
         // Every other builtin's instance is ordinary there, except that a
         // TypedArray (10.4.5) converts the value it sets or defines at a
-        // canonical numeric key; no builtin instance's [[Delete]] runs code.
+        // canonical numeric key, which the write itself models (coerceCell,
+        // as arraySetLength models an Array's "length"); no builtin
+        // instance's [[Delete]] runs code.
         let rule!:Rule;rule=this.rule([algorithm,owner.shape,keys],()=>{
             if(!algorithm.values.nonempty)return;
             const ordinary=algorithm.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"));
             const array=owner.nativeInstance==="Array"&&!owner.proxy,lengthKey=array&&this.keyMayContain(current.keys,"length",rule);
             const kinds=!owner.proxy&&!owner.exoticAlgorithm?owner.builtinKinds:undefined;
-            const converting=(keys:Cell):boolean=>!!kinds&&(kinds.has("Array")&&this.keyMayContain(keys,"length",rule)||
-                [...kinds].some(kind=>runtimeTypedArrayDescriptors.has(kind))&&this.keyMayBeCanonicalNumeric(keys,rule));
-            for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))&&!(kinds&&(event.mode==="delete"||(this.watch(rule,event.keys),!converting(event.keys))))){
+            for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))&&!kinds){
                 const context=event.context??this.ownerCreations.get(owner);
                 if(context){
                     this.copy(this.executionOrigins(context),owner.shape);
