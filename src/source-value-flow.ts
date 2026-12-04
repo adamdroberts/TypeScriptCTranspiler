@@ -630,7 +630,7 @@ interface SourceCollectionRecord {readonly kind:CollectionKind;readonly entries:
 interface SourceSetLikeRecord {readonly object:Cell;readonly size:Cell;readonly has:Cell;readonly keys:Cell;readonly normal:Cell;}
 interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node;keys:Cell}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
 interface SourcePrivateSlot {readonly kind:"field"|"method"|"accessor";readonly value:Cell;readonly get:Cell;readonly set:Cell;}
-interface ObjectOwner { nativeInstance?:string; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node}; iterated?:{iterator:Cell;next:Cell}; }
+interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node}; iterated?:{iterator:Cell;next:Cell}; }
 interface SourceDescriptorRecord {readonly normal:Cell;readonly fields:Map<string,{present:Cell;value:Cell}>;}
 interface SourceJSONRecord {readonly value:Atom;readonly children:Map<string,SourceJSONRecord>;readonly source:string|null;readonly array:boolean;}
 interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly sequence:ArgumentSequence|null;readonly context:ts.Node;}
@@ -7624,6 +7624,42 @@ class SourceValueFlow {
     }
     /** A TypedArray construction allocates through newTarget.prototype, falling
      * back to the intrinsic %TypedArray% subclass prototype (GetPrototypeFromConstructor). */
+    /** A TypedArray's [[ViewedArrayBuffer]] (ES2026 23.2.5.1): the
+     * ArrayBuffer or SharedArrayBuffer its first argument is
+     * (InitializeTypedArrayFromArrayBuffer), otherwise a fresh ArrayBuffer
+     * (AllocateTypedArrayBuffer), one per construction site. A value that
+     * may be a buffer the analysis does not represent stays itself. */
+    private typedArrayViewedBuffer(owner:ObjectOwner,first:Cell,context:ts.Node):void {
+        const viewed=owner.viewedBuffer??=this.newCell();
+        let fresh:Cell|undefined;
+        const allocated=():Cell=>{
+            if(fresh)return fresh;fresh=this.newCell();
+            const buffer:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),nativeInstance:"ArrayBuffer",prototype:this.property(this.globalBinding("ArrayBuffer"),"prototype",context)};
+            this.markPropertyAlgorithm(buffer,"opaque","ArrayBuffer");this.ownerCreations.set(buffer,context);this.ownerMutation(buffer);
+            this.publish(fresh,{tag:"object",owner:buffer});return fresh;
+        };
+        this.rule([first],()=>{for(const atom of first.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            const buffer=this.ordinaryOwner(atom);
+            if(buffer&&!buffer.proxy&&(buffer.nativeInstance==="ArrayBuffer"||buffer.nativeInstance==="SharedArrayBuffer"||buffer.builtinKinds?.has("ArrayBuffer")||buffer.builtinKinds?.has("SharedArrayBuffer")))this.publish(viewed,atom);
+            else if(atom.tag==="unknown"||atom.tag==="opaque-object"||buffer?.proxy){this.publish(viewed,atom.tag==="unknown"&&atom.native?atom:this.nativeUnknown);this.copy(allocated(),viewed);}
+            else this.copy(allocated(),viewed);
+        }});
+    }
+    /** The [[ViewedArrayBuffer]] of each receiver: a represented
+     * TypedArray's, a native value for any other (whose getter throws a
+     * TypeError, the call's native exception). */
+    private viewedBuffers(receiver:Cell):Cell {
+        let result=this.viewedBufferReads.get(receiver);if(result)return result;
+        result=this.newCell();this.viewedBufferReads.set(receiver,result);const output=result;
+        this.rule([receiver],()=>{for(const atom of receiver.values){
+            const owner=this.ordinaryOwner(atom);
+            if(owner?.viewedBuffer&&!owner.proxy)this.copy(owner.viewedBuffer,output);
+            else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.publish(output,this.nativeUnknown);
+        }});
+        return result;
+    }
+    private readonly viewedBufferReads=new WeakMap<Cell,Cell>();
     private typedArrayInstancePrototype(owner:ObjectOwner,name:string,newTarget:Cell,context:ts.Node):void {
         let targets=this.typedArrayConstructions.get(context);if(!targets){targets=new Set();this.typedArrayConstructions.set(context,targets);}
         if(targets.has(newTarget.id))return;targets.add(newTarget.id);
@@ -11233,6 +11269,9 @@ class SourceValueFlow {
                             this.copy(this.computedProperty(this.toObject(invocation.receiver,node),this.anyNumberKey(),node),result!);
                             this.publish(result!,this.primitive(undefined));
                         }
+                        // get %TypedArray%.prototype.buffer is the receiver's
+                        // [[ViewedArrayBuffer]] (typedArrayViewedBuffer).
+                        else if(atom.tag==="operation"&&atom.operation==="native-typed-array:get buffer"&&!proxy)this.copy(this.viewedBuffers(invocation.receiver),result!);
                         else if(directCallees)this.publish(result!,this.nativeUnknown);
                         // Unknown code runs only in the invocations whose own
                         // callee is unknown: an opaque call inside a function
@@ -11839,7 +11878,7 @@ class SourceValueFlow {
                     if((invocation.construct||callConstructs)&&!(atom.tag==="builtin"&&atom.name==="Promise")){
                         const owner=this.owner(node);
                         if(atom.tag==="builtin"){this.markPropertyAlgorithm(owner,"opaque",atom.name);
-                            if(runtimeTypedArrayDescriptors.has(atom.name))this.typedArrayInstancePrototype(owner,atom.name,invocation.newTarget??invocation.target,node);
+                            if(runtimeTypedArrayDescriptors.has(atom.name)){this.typedArrayInstancePrototype(owner,atom.name,invocation.newTarget??invocation.target,node);this.typedArrayViewedBuffer(owner,argument(0)??omittedArgument,node);}
                             // OrdinaryCreateFromConstructor: the instance inherits
                             // NewTarget's prototype (the builtin's own for a call);
                             // its own members are native (nativeInstance).
