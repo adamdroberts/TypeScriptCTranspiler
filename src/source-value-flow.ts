@@ -3923,6 +3923,11 @@ class SourceValueFlow {
         for(const key of owner.fields.keys())if(!owner.immutableOwn||owner.own?.get(key)?.initial)keys.add(key);
         for(const key of owner.accessors.keys())if(key===null||!owner.immutableOwn||owner.own?.get(key)?.initial)keys.add(key);
         if(this.hasUnknownPropertyDefinitions(owner))keys.add(null);
+        // A TypedArray's [[OwnPropertyKeys]] (ES2026 10.4.5.7) lists its
+        // integer indices first, as many as its current length: keys the
+        // analysis does not name.
+        if(owner.propertyAlgorithm)this.watch(rule,owner.propertyAlgorithm);
+        if(this.typedArrayInstance(owner))keys.add(null);
         return [...keys];
     }
     private attachField(owner:ObjectOwner,key:SourcePropertyKey,cell:Cell):void {
@@ -3954,7 +3959,10 @@ class SourceValueFlow {
      * class whose base may be anything) is exotic. */
     private markPropertyAlgorithm(owner:ObjectOwner,algorithm:"ordinary"|"opaque",builtin?:string):void {
         owner.propertyAlgorithm??=this.newCell();this.publish(owner.propertyAlgorithm,this.primitive(algorithm));
-        if(algorithm==="opaque"){if(builtin!==undefined&&builtin!=="Proxy")(owner.builtinKinds??=new Set()).add(builtin);else owner.exoticAlgorithm=true;}
+        // Each builtin kind is also a value of the algorithm cell, so a rule
+        // that reads builtinKinds (a TypedArray's elements) and watches the
+        // cell re-runs when a construction site gains a kind.
+        if(algorithm==="opaque"){if(builtin!==undefined&&builtin!=="Proxy"){(owner.builtinKinds??=new Set()).add(builtin);this.publish(owner.propertyAlgorithm,this.primitive(`opaque:${builtin}`));}else owner.exoticAlgorithm=true;}
     }
     private unknownPropertyRecord(owner:ObjectOwner):UnknownOwnPropertyRecord {
         let record=this.unknownPropertyLocations.get(owner);if(record)return record;
@@ -4164,6 +4172,11 @@ class SourceValueFlow {
         const result=this.newCell();record.contexts.set(context,result);
         let rule!:Rule;
         rule=this.rule([record.facts],()=>{
+            // A TypedArray owns a CanonicalNumericIndexString exactly while it
+            // is a valid integer index (ES2026 10.4.5.1): in bounds, buffer
+            // not detached.
+            if(owner.propertyAlgorithm)this.watch(rule,owner.propertyAlgorithm);
+            if(typeof key==="string"&&this.typedArrayInstance(owner)&&(key==="-0"||String(Number(key))===key)){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}
             const string=this.primitiveStringFields.get(owner);
             if(string&&(key==="length"||typeof key==="string"&&Number.isSafeInteger(Number(key))&&Number(key)>=0&&String(Number(key))===key)){
                 const state=this.primitiveState(string.input,rule);
@@ -9013,6 +9026,16 @@ class SourceValueFlow {
             if (visited.has(current)) continue;
             visited.add(current);
             if(owner.proxy)this.copy(this.proxyReadEffects(owner,key,"get",context,base),result);
+            // A TypedArray's [[Get]] of a CanonicalNumericIndexString (ES2026
+            // 10.4.5.4) is TypedArrayGetElement: a Number (a BigInt for a
+            // BigInt kind) of the element, or undefined when the index is out
+            // of bounds or the buffer is detached. No field represents the
+            // elements; what the program wrote there is read below as well.
+            if(rule&&owner.propertyAlgorithm)this.watch(rule,owner.propertyAlgorithm);
+            if(typeof key==="string"&&this.typedArrayInstance(owner)&&(key==="-0"||String(Number(key))===key)){
+                for(const kind of owner.builtinKinds!){const descriptor=runtimeTypedArrayDescriptors.get(kind);if(descriptor)this.publish(result,this.nonStringKinds(descriptor.kind.startsWith("BIG_")?KIND_BIGINT:KIND_NUMBER));}
+                this.publish(result,this.primitive(undefined));
+            }
             if(rule)this.watch(rule,owner.shape);
             if(handler&&this.opaqueShape(owner,context))this.publish(handler,this.unknown);
             if(!this.definitionsReady(owner,rule))continue;
