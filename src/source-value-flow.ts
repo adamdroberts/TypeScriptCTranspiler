@@ -766,28 +766,38 @@ const NATIVE_PROTOTYPE_CONSTRUCTORS:ReadonlySet<string>=new Set(["Date","DataVie
  * and the host's stack, an AggregateError's errors; the instances of these
  * other constructors have none (their state is internal slots). Any other
  * builtin's instance may own any key. */
-/** Whether a builtin's instance natively owns a key the analysis does not
- * represent (an Error's message): its value is then native. */
-const NATIVE_INSTANCE_OWN_KEYS:ReadonlyMap<string,(key:string)=>boolean>=new Map<string,(key:string)=>boolean>([
-    ...["Error","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError"].map(name=>[name,(key:string)=>key==="message"||key==="cause"||key==="stack"] as const),
-    ["AggregateError",(key:string)=>key==="message"||key==="cause"||key==="stack"||key==="errors"],
-    ...["Date","WeakRef","FinalizationRegistry","ArrayBuffer","SharedArrayBuffer","DataView"].map(name=>[name,()=>false] as const),
+/** The keys a builtin's instance may natively own that the analysis does
+ * not represent (an Error's message), named or as every array index: such
+ * a key's value is native. */
+interface NativeOwnKeys { readonly named:ReadonlySet<string>; readonly indices:boolean }
+const NO_NATIVE_OWN_KEYS:NativeOwnKeys={named:new Set(),indices:false};
+const NATIVE_INSTANCE_OWN_KEYS:ReadonlyMap<string,NativeOwnKeys>=new Map<string,NativeOwnKeys>([
+    ...["Error","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError"].map(name=>[name,{named:new Set(["message","cause","stack"]),indices:false}] as const),
+    ["AggregateError",{named:new Set(["message","cause","stack","errors"]),indices:false}],
+    ...["Date","WeakRef","FinalizationRegistry","ArrayBuffer","SharedArrayBuffer","DataView"].map(name=>[name,NO_NATIVE_OWN_KEYS] as const),
     // A Number or Boolean wrapper has no own property, only its
     // [[NumberData]] or [[BooleanData]] slot (sec-number-constructor-number-value,
     // sec-boolean-constructor-boolean-value): its members are its prototype's.
-    ...["Number","Boolean"].map(name=>[name,()=>false] as const),
+    ...["Number","Boolean"].map(name=>[name,NO_NATIVE_OWN_KEYS] as const),
     // A String wrapper is a String exotic object (10.4.3): beside its
     // [[StringData]] it owns `length` and one index key per code unit; every
     // other member is its prototype's.
-    ["String",(key:string)=>key==="length"||/^(0|[1-9][0-9]*)$/.test(key)&&Number(key)<2**32-1],
+    ["String",{named:new Set(["length"]),indices:true}],
     // A Map, Set, WeakMap or WeakSet has no own property either, only its
     // [[MapData]] or [[SetData]] (or weak) slot: its members are its
     // prototype's.
-    ...["Map","Set","WeakMap","WeakSet"].map(name=>[name,()=>false] as const),
+    ...["Map","Set","WeakMap","WeakSet"].map(name=>[name,NO_NATIVE_OWN_KEYS] as const),
     // `new Object()` is OrdinaryObjectCreate(%Object.prototype%): its own
     // properties are exactly those the program defines.
-    ["Object",()=>false],
+    ["Object",NO_NATIVE_OWN_KEYS],
 ]);
+/** Whether a builtin's instance may natively own `key`; one the table does
+ * not list (an Array made by the Array constructor, an intrinsic
+ * prototype) may own any key. */
+function nativeInstanceOwns(name:string,key:SourcePropertyKey):boolean {
+    const own=NATIVE_INSTANCE_OWN_KEYS.get(name);if(!own)return true;
+    return typeof key==="string"&&(own.named.has(key)||own.indices&&/^(0|[1-9][0-9]*)$/.test(key)&&Number(key)<2**32-1);
+}
 /** Loop conditions a counter's values are filtered by; each compares the
  * counter with the other operand's values by the host's own operator on
  * primitives, which is the spec's IsLessThan/IsLooselyEqual/IsStrictlyEqual. */
@@ -8378,6 +8388,16 @@ class SourceValueFlow {
             if(!this.definitionsReady(owner,rule))unresolved=true;
             if(this.opaqueShape(owner,context)){opaque=true;generic=true;}
             else if(atom.tag==="builtin"&&!owner.closedOwn&&(domain==="all"||!owner.closedIndices))opaque=true;
+            // A builtin's instance may natively own keys the analysis does
+            // not represent: its named ones are read like the others (their
+            // values are native), and an unknown key may name any other one
+            // the table leaves open (every index of a String wrapper whose
+            // text is not represented, any key of an unlisted builtin's).
+            if(owner.nativeInstance!==undefined){
+                const own=NATIVE_INSTANCE_OWN_KEYS.get(owner.nativeInstance);
+                if(!own||own.indices&&!this.primitiveStringFields.has(owner))opaque=true;
+                for(const key of own?.named??[])add(key);
+            }
             const names=this.ownerKeys(owner,rule);
             if(names===null){opaque=true;generic=true;}
             else if(names===undefined)unresolved=true;
@@ -9114,7 +9134,7 @@ class SourceValueFlow {
             // A builtin's instance may natively own a member the analysis does
             // not represent (an Error's message): its value is native, beside
             // whatever the program itself stores there.
-            if(owner.nativeInstance!==undefined&&(!NATIVE_INSTANCE_OWN_KEYS.has(owner.nativeInstance)||typeof key==="string"&&NATIVE_INSTANCE_OWN_KEYS.get(owner.nativeInstance)!(key)))this.publish(result,this.nativeUnknown);
+            if(owner.nativeInstance!==undefined&&nativeInstanceOwns(owner.nativeInstance,key))this.publish(result,this.nativeUnknown);
             if(ownOnly){if(!presence?.values.has(this.primitive(true)) || presence.values.has(this.primitive(false)))this.publish(result,this.primitive(undefined));continue;}
             if (presence?.values.has(this.primitive(true)) && !presence.values.has(this.primitive(false))) continue;
             inherit();
