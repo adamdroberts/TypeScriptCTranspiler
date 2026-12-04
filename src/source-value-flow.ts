@@ -3244,6 +3244,24 @@ class SourceValueFlow {
         if(!graph){graph=new SourceReachingWrites(root,this.lexicalWriteEvents,node=>this.sourceActivation(node)===frame,node=>this.bindingSymbol(node),parameters,target=>this.assignmentTarget(target));this.reachingWriteGraphs.set(frame,graph);}
         return graph.reaching(context);
     }
+    /** The one top-level FunctionDeclaration named `name` among the Script
+     * roots: a candidate for a global reference the checker leaves
+     * unresolved because each Script is its own source unit (a Test262
+     * harness function called from another harness file). Global function
+     * declarations of different Scripts share one Realm binding, so the
+     * reference may denote it; a caller that relies on it checks the
+     * reference's value against it. */
+    private scriptFunctionDeclarationIndex:Map<string,ts.FunctionDeclaration|null>|undefined;
+    private scriptFunctionDeclaration(name:string):ts.FunctionDeclaration|undefined {
+        if(!this.scriptFunctionDeclarationIndex){
+            const index=new Map<string,ts.FunctionDeclaration|null>();
+            for(const source of this.scriptOrder.keys())for(const statement of source.statements)
+                if(ts.isFunctionDeclaration(statement)&&statement.name&&statement.body&&!isAmbientSourceDeclaration(statement))
+                    index.set(statement.name.text,index.has(statement.name.text)?null:statement);
+            this.scriptFunctionDeclarationIndex=index;
+        }
+        return this.scriptFunctionDeclarationIndex.get(name)??undefined;
+    }
     private bindingSymbol(node: ts.Identifier): ts.Symbol | undefined {
         // A Realm global reference of indirectly evaluated code has no lexical
         // declaration around its caller.
@@ -10411,7 +10429,8 @@ class SourceValueFlow {
                 return null;
             }
             if(ts.isCallExpression(value)&&!value.questionDotToken&&depth<4&&ts.isIdentifier(unwrap(value.expression))){
-                const definition=this.bindingSymbol(unwrap(value.expression) as ts.Identifier)?.valueDeclaration;
+                const callee=unwrap(value.expression) as ts.Identifier,symbol=this.bindingSymbol(callee);
+                const definition=symbol?symbol.valueDeclaration:this.scriptFunctionDeclaration(callee.text);
                 if(!definition||!ts.isFunctionDeclaration(definition)||!definition.body||definition.asteriskToken||definition.modifiers?.some(modifier=>modifier.kind===ts.SyntaxKind.AsyncKeyword))return null;
                 const [statement,...rest]=definition.body.statements;
                 if(!statement||rest.length||!ts.isReturnStatement(statement)||!statement.expression)return null;
