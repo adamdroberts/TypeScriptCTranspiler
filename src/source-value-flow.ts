@@ -4512,9 +4512,9 @@ class SourceValueFlow {
                     }
                     // Deleting "__proto__" can remove Object.prototype's
                     // accessor, which changes every later `__proto__` write.
-                    // A data definition of a known key (an accessor one through an
-                    // unrepresented base is opaque in defineProperty) changes that
-                    // key's value and attributes only, as a deletion its presence.
+                    // A data definition of a known key changes that key's value and
+                    // attributes only, as a deletion its presence (an accessor one
+                    // also changes the aliased objects' members: defineProperty).
                     if(mode!=="set"&&context&&key!==null&&key!=="__proto__"&&(mode==="delete"||value!==this.empty))this.nativeAliasEvent(mode,context,key);
                     else if(value===this.empty||mode!=="set"||key==="__proto__"||key===null&&(!keys||this.keyMayContain(keys,"__proto__",rule)))
                         this.copy(this.nativeOrigins(origins??this.executionOrigins(context)),this.nativeAliasMutation);
@@ -5648,6 +5648,9 @@ class SourceValueFlow {
         const converted=this.propertyDescriptor(descriptor,context),getter=converted.fields.get("get")!.value,setter=converted.fields.get("set")!.value,value=converted.fields.get("value")!.value;
         const enumerable=converted.fields.get("enumerable")!,writable=converted.fields.get("writable")!,writableValue=this.booleanPrimitive(writable.value);
         const getterPresent=converted.fields.get("get")!.present,setterPresent=converted.fields.get("set")!.present;
+        // The native values among the bases, and the accessor functions an
+        // accessor definition through one hands to its [[DefineOwnProperty]].
+        const nativeBase=this.newCell(),accessorValues=this.newCell();this.copy(getter,accessorValues);this.copy(setter,accessorValues);
         let rule!:Rule;
         rule=this.rule([base,key,getter,setter,getterPresent,setterPresent,converted.normal,writable.present,writableValue],()=>{
             if(![...converted.normal.values].some(atom=>atom.tag!=="abrupt"&&atom.tag!=="pending-source"))return;
@@ -5666,6 +5669,19 @@ class SourceValueFlow {
                     // The definition event records presence only: its getter
                     // and setter are accessors (reached as owner.accessors),
                     // never values stored under the key.
+                    // A native value is a native's object or a represented one
+                    // that reached a native (a Proxy among them escaped with its
+                    // handler): its [[DefineOwnProperty]] runs no unknown code.
+                    // The definition installs program accessors a native and the
+                    // program then reach through the shared native-alias cells,
+                    // as an unknown-key definition through it does: the getter
+                    // and setter escape, the key joins the alias keys, and the
+                    // aliased objects' members change with native origins.
+                    else if(this.isNativeValue(atom)){
+                        this.publish(nativeBase,atom);
+                        this.writeProperty(nativeBase,name,accessorValues,true,"define",context,nativeBase,unknownKeys);
+                        this.copy(this.nativeOrigins(this.executionOrigins(context)),this.nativeAliasMutation);
+                    }
                     else if(atom.tag==="unknown"||atom.tag==="opaque-object") {this.publish(this.globalMutation,this.unknown);this.opaqueEffect(context);}
                     else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source"){const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context!));}
                 }}
