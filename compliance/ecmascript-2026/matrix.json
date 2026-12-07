@@ -7274,7 +7274,7 @@
       "tracking": "in-progress",
       "semanticPartitions": ["ordinary internal methods", "function objects", "arguments", "arrays", "proxies", "module namespace objects"],
       "localEvidence": {"property": ["tests/property/module-namespace-exotic.property.test.ts", "tests/property/symbol-coercion.property.test.ts", "tests/property/throw-type-error-owner.property.test.ts", "tests/property/escape-owner-inspection.property.test.ts"], "generatedRegression": [], "stress": ["module_namespace_export_width", "throw_type_error_owner_worklist"], "e2e": ["object_descriptors", "array_property_descriptors", "proxy", "proxy_ownkeys_invariants", "proxy_get_own_property_symbols", "proxy_object_assign_source", "throw_type_error_owner", "source_escape_owner"], "negativeDiagnostics": [ "source_escape_unknown"], "declarationSurface": ["stdlib/lib.core.d.ts#Function"], "implementation": ["runtime/tsc_object.c", "runtime/tsc_value.c", "runtime/tsc_builtin.c", "runtime/tsc_string.c", "src/emit/index.ts", "runtime/tsc_core.c#ensure_function_intrinsics", "runtime/tsc_core.c#throw_type_error_body", "runtime/tsc_core.c#define_restricted_accessor", "runtime/tsc_core.c#tsc_call_arguments"]},
-      "knownGaps": ["Pinned namespace scenarios that depend on general super lowering remain unsupported; exact ordinary/Proxy/Symbol PropertyKey clause partitions and namespace-proxy interactions are not yet clause-verified."]
+      "knownGaps": ["Exact ordinary/Proxy/Symbol PropertyKey clause partitions and namespace-proxy interactions are not yet clause-verified."]
     },
     {
       "id": "source-text",
