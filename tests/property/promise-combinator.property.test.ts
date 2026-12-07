@@ -179,4 +179,7 @@ test("Promise combinators consume live iterator records with actual capabilities
             expect((observation.stdout ?? "").trimEnd().split("\n")).toEqual(expected);
         }
     } finally { await fs.rm(temporary, { recursive: true, force: true }); }
-}, 900_000);
+    // Two compilations of a program whose custom capabilities run unknown
+    // code: each analysis follows every combinator's iteration, resolve and
+    // then calls (about 190 s), so the pair takes about 13 minutes.
+}, 1_800_000);

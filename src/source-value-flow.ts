@@ -79,7 +79,7 @@ type CallableDefinition = FunctionNode | ts.ClassDeclaration | ts.ClassExpressio
 type Domain = "constructor" | "prototype" | "instance";
 type CollectionKind = "Map" | "Set";
 type Operation = "object-value-of" | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | "reflect-has" | "reflect-define-property" | `reflect-extensibility:${"isExtensible"|"preventExtensions"}` | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "host-detach-array-buffer" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
-    "proxy-revocable" | "proxy-revoke" | "define-property" | "define-properties" | "create-object" | "set-property" | "delete-property" | "own-descriptor" | "own-descriptors" | "function-text" | "object-locale-text" | "object-text" | "symbol-for" | "symbol-key-for" | "array-join" | "array-text" | "array-values" | "array-keys" | "array-entries" | "json-stringify" | "json-parse" | "json-raw" | "json-is-raw" | "error-text" | "error-brand" | "array-brand" | "array-from" | "util-format" | "native-require" | `set-composition:${string}` | `collection-iterator:${string}` | "regexp-string-iterator-next" | `iterator-helper:${string}` | "wrap-iterator:next" | "wrap-iterator:return" | "string-iterator" | "string-iterator-next" | "iterator-helper-next" | "iterator-helper-return" | `collection-member:${string}` | "promise-finally-forward" | "species-getter" | "proto-accessor:get" | "proto-accessor:set" | `promise-member:${string}` | `generator-member:${string}` | `agent-member:${string}` | `primitive-value:${string}` | `primitive-text:${string}` | `math-member:${string}` | `atomics-member:${string}` | `primitive-member:${string}`;
+    "proxy-revocable" | "proxy-revoke" | "define-property" | "define-properties" | "create-object" | "set-property" | "delete-property" | "own-descriptor" | "own-descriptors" | "function-text" | "object-locale-text" | "object-text" | "symbol-for" | "symbol-key-for" | "array-join" | "array-text" | "array-values" | "array-keys" | "array-entries" | "json-stringify" | "json-parse" | "json-raw" | "json-is-raw" | "error-text" | "error-brand" | "array-brand" | "array-from" | "util-format" | "native-require" | `set-composition:${string}` | `collection-iterator:${string}` | "regexp-string-iterator-next" | `iterator-helper:${string}` | "wrap-iterator:next" | "wrap-iterator:return" | "string-iterator" | "string-iterator-next" | "iterator-helper-next" | "iterator-helper-return" | `collection-member:${string}` | "promise-finally-forward" | `promise-element:${number}` | "species-getter" | "proto-accessor:get" | "proto-accessor:set" | `promise-member:${string}` | `generator-member:${string}` | `agent-member:${string}` | `primitive-value:${string}` | `primitive-text:${string}` | `math-member:${string}` | `atomics-member:${string}` | `primitive-member:${string}`;
 type Primitive = SourcePrimitive;
 /** Callables and collection-iterator cells reachable from one escaping value;
  * a sink forwards them into one escaping call. */
@@ -1002,6 +1002,8 @@ class SourceValueFlow {
     private readonly typedArrayConstructions = new Map<ts.Node,Set<number>>();
     private readonly atomicsWaitResults = new Map<ts.Node,Cell>();
     private readonly promiseConstructions = new Map<ts.Node,Map<string,Cell>>();
+    /** The List each Promise combinator element function appends its argument to. */
+    private readonly promiseElementSinks = new Map<Operation,Cell>();
     private readonly promiseDestinations = new Map<Cell,Map<Cell,SourcePromiseDestination>>();
     private readonly instanceSources = new Map<ts.Node,Map<string,Cell>>();
     private readonly timerCallbacks = new Map<ts.Node,Map<string,{context:ts.Node;result:Cell}>>();
@@ -8792,6 +8794,56 @@ class SourceValueFlow {
         }
         return result;
     }
+    /** Promise.all, allSettled, race and any with C = %Promise% (ES2026
+     * 27.2.4.1-27.2.4.5): Get(C, "resolve") and its IsCallable check, then
+     * GetIterator(iterable) and, per value, Call(promiseResolve, C, value)
+     * and Invoke(nextPromise, "then", onFulfilled, onRejected). Every abrupt
+     * completion of those steps rejects the result (IfAbruptRejectPromise)
+     * and may close the iterator. The element functions append their
+     * argument to a List: all fulfils with an Array of the values,
+     * allSettled with an Array of {status, value|reason} records, race
+     * settles as the first settled value and any fulfils as the first value
+     * or rejects with an AggregateError whose errors is an Array of the
+     * reasons. The capability resolves the Array through the ordinary
+     * resolve function, so a then reachable from it is Get and called. */
+    private promiseCombinator(member:"all"|"allSettled"|"race"|"any",constructor:Cell,iterable:Cell,context:ts.Node):Cell {
+        let calls=this.promiseConstructions.get(context);if(!calls){calls=new Map();this.promiseConstructions.set(context,calls);}
+        const key="combinator:"+member+":"+constructor.id+":"+iterable.id,prior=calls.get(key);if(prior)return prior;
+        const result=this.newCell(),value=this.newCell(),rejection=this.exceptionCell();calls.set(key,result);
+        this.publish(result,{tag:"promise",value,rejection});
+        const destination=this.promiseDestination(value,rejection,context),[resolve,reject]=this.promiseResolverCells(destination,context);
+        const callback=ts.setTextRange(ts.factory.createEmptyStatement(),context);(callback as ts.Node&{parent:ts.Node}).parent=context;this.exceptionHandlers.set(callback,rejection);
+        const element=(sink:Cell):Cell=>{const operation=`promise-element:${this.promiseElementSinks.size}` as const;this.promiseElementSinks.set(operation,sink);return this.atomCell(this.operation(operation));};
+        const record=(status:string,field:string,sink:Cell):Cell=>{
+            const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true};this.ownerCreations.set(owner,context);this.ownerMutation(owner);
+            const text=this.newCell(),input=this.newCell();this.publish(text,this.primitive(status));this.defineField(owner,"status",text);this.defineField(owner,field,input);
+            this.publish(sink,{tag:"object",owner});return element(input);
+        };
+        let onFulfilled:Cell,onRejected:Cell;
+        if(member==="all"||member==="allSettled"){
+            const values=this.newCell();
+            if(member==="all"){onFulfilled=element(values);onRejected=reject!;}
+            else{onFulfilled=record("fulfilled","value",values);onRejected=record("rejected","reason",values);}
+            this.promiseAssimilation(this.arrayOfValues(context,"promise-"+member,values),callback,destination);
+        }else if(member==="race"){onFulfilled=resolve!;onRejected=reject!;}
+        else{
+            const errors=this.newCell();onFulfilled=resolve!;onRejected=element(errors);
+            // A new AggregateError instance: its own errors (and the
+            // host's members) beside the Array of the reasons.
+            const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.errorPrototype("AggregateError"),nativeInstance:"AggregateError"};
+            this.ownerCreations.set(owner,context);this.ownerMutation(owner);
+            this.defineField(owner,"errors",this.arrayOfValues(context,"promise-any",errors),false);this.publish(rejection,{tag:"object",owner});
+        }
+        const promiseResolve=this.property(constructor,"resolve",callback);
+        this.rule([promiseResolve],()=>{if(this.primitiveKinds(promiseResolve)&~KIND_FUNCTION)this.publish(rejection,this.nativeException(callback,"TypeError"));});
+        // promiseResolve is called once per value the iterator yields.
+        const elements=this.iteratorElements(iterable,callback),next=this.newCell(),callee=this.newCell();
+        this.rule([elements,promiseResolve],()=>{if([...elements.values].some(atom=>atom.tag!=="abrupt"&&atom.tag!=="pending-source"))this.copy(promiseResolve,callee);});
+        this.invoke(callback,callee,constructor,[{cell:elements,spread:false}],next);
+        this.invoke(callback,this.property(next,"then",callback),next,[{cell:onFulfilled,spread:false},{cell:onRejected,spread:false}],this.newCell());
+        this.iteratorCloseEffects(elements,callback);
+        return result;
+    }
     private promiseConstruction(context:ts.Node,executor:Cell):Cell {
         let calls=this.promiseConstructions.get(context);if(!calls){calls=new Map();this.promiseConstructions.set(context,calls);}
         const key="executor:"+executor.id,prior=calls.get(key);if(prior)return prior;
@@ -11915,6 +11967,10 @@ class SourceValueFlow {
                         }
                         this.publish(result,this.primitive(undefined));continue;
                     }
+                    if(atom.tag==="operation"&&atom.operation.startsWith("promise-element:")) {
+                        if(invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
+                        this.copy(argument(0)??omittedArgument,this.promiseElementSinks.get(atom.operation)!);this.publish(result,this.primitive(undefined));continue;
+                    }
                     if(atom.tag==="operation"&&atom.operation==="promise-finally-forward") {
                         this.copy(this.promiseFinallyForward(argument(0)??omittedArgument,argument(2)??omittedArgument,argument(1)??omittedArgument,node),result);continue;
                     }
@@ -11940,6 +11996,10 @@ class SourceValueFlow {
                                 if(member==="resolve")this.copy(this.promiseResolve(input,node),result);
                                 else{let calls=this.promiseConstructions.get(node);if(!calls){calls=new Map();this.promiseConstructions.set(node,calls);}const key="reject:"+input.id;let holder=calls.get(key);if(!holder){holder=this.newCell();calls.set(key,holder);const value=this.newCell(),rejection=this.exceptionCell();this.copy(input,rejection);this.publish(holder,{tag:"promise",value,rejection});}this.copy(holder,result);}
                             }else if(member==="try"||member==="withResolvers")this.copy(this.promiseStaticCapability(member,node,argv),result);
+                            else if((member==="all"||member==="allSettled"||member==="race"||member==="any")&&(argv||invocation.sequence)){
+                                const promise=receivers.find(receiver=>receiver.tag==="builtin"&&receiver.name==="Promise")!;
+                                this.copy(this.promiseCombinator(member,this.atomCell(promise),argument(0)??omittedArgument,node),result);
+                            }
                             else{this.publish(result,this.opaqueObject);this.activateOpaqueEffect(node);}
                             continue;
                         }
