@@ -4411,7 +4411,57 @@ class SourceValueFlow {
         const setterEffects=new Set<Cell>();
         const unrepresented=new Set<Atom>();
         let rule!:Rule;
-        rule=this.rule([base,receiver,...(keys?[keys]:[])],()=>{for(const atom of base.values){
+        const storeInto=(owner:ObjectOwner):void=>{
+                if(owner.immutableOwn)return;
+                if(mode!=="delete"&&owner.arguments)for(const[index,formal]of owner.arguments.mapped)if((key===null||key===index)&&this.keyMayContain(keys,index,rule)){
+                    if(value===this.empty)this.copyWrite((origins??this.executionOrigins(context)),formal.binding,context);else this.copyWrite(value,formal.binding,context);
+                }
+                if(key===null){
+                    const mutation=origins??this.executionOrigins(context);
+                    if(value===this.empty)this.copy(mutation,owner.shape);else this.recordUnknownProperty(owner,mode,context,keys);
+                    if(mode!=="delete")this.copyWrite(value,this.unknownPropertyLocation(owner),context);
+                    // A value-less (opaque) mutation already marks the shape.
+                    if(mode!=="delete"&&value!==this.empty&&this.arrayExotic(owner)&&this.keyMayContain(keys,"length",rule))this.copyWrite(this.arraySetLength(owner,value,context),this.field(owner,"length"),context);
+                    if(mode!=="delete"&&value!==this.empty&&context&&this.typedArrayInstance(owner)&&(!keys||this.keyMayBeCanonicalNumeric(keys,rule)))this.copyWrite(this.coerceCell(value,context,"number"),this.unknownPropertyLocation(owner),context);
+                    if(mode==="set"&&value!==this.empty&&this.keyMayContain(keys,"__proto__",rule))this.unknownSetPrototype(owner,value);
+                    // An ordinary property write never reaches a collection's
+                    // [[SetData]] or [[MapData]]; only unknown code (a
+                    // value-less mutation) may, through the collection's own
+                    // methods.
+                    if(value===this.empty)for(const record of owner.collections?.values()??[])this.copy(mutation,record.shape);
+                }
+                else {
+                    const presence=this.presence(owner,key);
+                    if(context)this.recordPropertyWrite(owner,key,context,base,receiver,mode,value);
+                    if(mode==="set"){const location=this.ownPresence(owner,key);if(!location.initial&&!location.enumerable.values.nonempty)this.publish(location.enumerable,this.primitive(true));}
+                    if(mode==="delete")this.publish(presence,this.primitive(false));
+                    if (!presence.values.nonempty) this.publish(presence,this.primitive(false));
+                    this.publish(presence,this.primitive(true));
+                    const arrayLength=key==="length"&&mode!=="delete"&&this.arrayExotic(owner);
+                    this.copyWrite(arrayLength?this.arraySetLength(owner,value,context):value,this.field(owner,key),context);
+                    // A construction site that may also yield another builtin's
+                    // instance keeps the value that one stores as well.
+                    if(arrayLength&&!owner.listLength&&[...owner.builtinKinds??[]].some(kind=>kind!=="Array"))this.copyWrite(value,this.field(owner,key),context);
+                    // TypedArraySetElement (ES2026 10.4.5.16) converts the value at a
+                    // canonical numeric key: ToNumber or ToBigInt, whose ToPrimitive
+                    // (hint Number) may call the value's own methods.
+                    if(mode!=="delete"&&value!==this.empty&&context&&typeof key==="string"&&(key==="-0"||String(Number(key))===key)&&this.typedArrayInstance(owner))
+                        this.copyWrite(this.coerceCell(value,context,"number"),this.field(owner,key),context);
+                    const index = typeof key === "string" ? Number(key) : NaN;
+                    if (owner.listLength && String(index) === key && Number.isInteger(index) && index >= 0 && index < 0xffffffff) {
+                        const length = owner.listLength;
+                        this.rule([length], () => {
+                            for (const atom of [...length.values]) if (atom.tag === "primitive" && typeof atom.value === "number")
+                                this.publish(length, this.primitive(Math.max(atom.value, index + 1)));
+                        });
+                    }
+                }
+        };
+        rule=this.rule([base,receiver,...(keys?[keys]:[])],()=>{
+            // A [[Set]] stores into the receiver's owners, the same ones for
+            // every base value that reaches a store: they are stored into once.
+            let receiverStore=false;
+            for(const atom of base.values){
             const owner=this.ordinaryOwner(atom);
             if(owner){
                 let store = mode !== "set";
@@ -4462,53 +4512,7 @@ class SourceValueFlow {
                     }
                 }
                 if(!store)continue;
-                const destinations=mode==="set"?[...receiver.values].map(value=>this.ordinaryOwner(value)).filter((value):value is ObjectOwner=>!!value):[owner];
-                for(const owner of destinations){
-                if(owner.immutableOwn)continue;
-                if(mode!=="delete"&&owner.arguments)for(const[index,formal]of owner.arguments.mapped)if((key===null||key===index)&&this.keyMayContain(keys,index,rule)){
-                    if(value===this.empty)this.copyWrite((origins??this.executionOrigins(context)),formal.binding,context);else this.copyWrite(value,formal.binding,context);
-                }
-                if(key===null){
-                    const mutation=origins??this.executionOrigins(context);
-                    if(value===this.empty)this.copy(mutation,owner.shape);else this.recordUnknownProperty(owner,mode,context,keys);
-                    if(mode!=="delete")this.copyWrite(value,this.unknownPropertyLocation(owner),context);
-                    // A value-less (opaque) mutation already marks the shape.
-                    if(mode!=="delete"&&value!==this.empty&&this.arrayExotic(owner)&&this.keyMayContain(keys,"length",rule))this.copyWrite(this.arraySetLength(owner,value,context),this.field(owner,"length"),context);
-                    if(mode!=="delete"&&value!==this.empty&&context&&this.typedArrayInstance(owner)&&(!keys||this.keyMayBeCanonicalNumeric(keys,rule)))this.copyWrite(this.coerceCell(value,context,"number"),this.unknownPropertyLocation(owner),context);
-                    if(mode==="set"&&value!==this.empty&&this.keyMayContain(keys,"__proto__",rule))this.unknownSetPrototype(owner,value);
-                    // An ordinary property write never reaches a collection's
-                    // [[SetData]] or [[MapData]]; only unknown code (a
-                    // value-less mutation) may, through the collection's own
-                    // methods.
-                    if(value===this.empty)for(const record of owner.collections?.values()??[])this.copy(mutation,record.shape);
-                }
-                else {
-                    const presence=this.presence(owner,key);
-                    if(context)this.recordPropertyWrite(owner,key,context,base,receiver,mode,value);
-                    if(mode==="set"){const location=this.ownPresence(owner,key);if(!location.initial&&!location.enumerable.values.nonempty)this.publish(location.enumerable,this.primitive(true));}
-                    if(mode==="delete")this.publish(presence,this.primitive(false));
-                    if (!presence.values.nonempty) this.publish(presence,this.primitive(false));
-                    this.publish(presence,this.primitive(true));
-                    const arrayLength=key==="length"&&mode!=="delete"&&this.arrayExotic(owner);
-                    this.copyWrite(arrayLength?this.arraySetLength(owner,value,context):value,this.field(owner,key),context);
-                    // A construction site that may also yield another builtin's
-                    // instance keeps the value that one stores as well.
-                    if(arrayLength&&!owner.listLength&&[...owner.builtinKinds??[]].some(kind=>kind!=="Array"))this.copyWrite(value,this.field(owner,key),context);
-                    // TypedArraySetElement (ES2026 10.4.5.16) converts the value at a
-                    // canonical numeric key: ToNumber or ToBigInt, whose ToPrimitive
-                    // (hint Number) may call the value's own methods.
-                    if(mode!=="delete"&&value!==this.empty&&context&&typeof key==="string"&&(key==="-0"||String(Number(key))===key)&&this.typedArrayInstance(owner))
-                        this.copyWrite(this.coerceCell(value,context,"number"),this.field(owner,key),context);
-                    const index = typeof key === "string" ? Number(key) : NaN;
-                    if (owner.listLength && String(index) === key && Number.isInteger(index) && index >= 0 && index < 0xffffffff) {
-                        const length = owner.listLength;
-                        this.rule([length], () => {
-                            for (const atom of [...length.values]) if (atom.tag === "primitive" && typeof atom.value === "number")
-                                this.publish(length, this.primitive(Math.max(atom.value, index + 1)));
-                        });
-                    }
-                }
-                }
+                if(mode==="set")receiverStore=true;else storeInto(owner);
             }
             if(atom.tag==="global"){
                 if(key===null){
@@ -4564,7 +4568,9 @@ class SourceValueFlow {
                 // object may run unknown code.
                 if(handler){if(this.isNativeValue(atom)){this.publish(handler,this.nativeException(context!));this.copy(this.nativeThrown,handler);}else this.publish(handler,this.unknown);}
             }
-        }});
+            }
+            if(receiverStore)for(const value of receiver.values){const owner=this.ordinaryOwner(value);if(owner)storeInto(owner);}
+        });
     }
     /** One hint-driven ToPrimitive worklist uses the keyed property and call
      * graph for the exotic hook and ordinary method order. */
