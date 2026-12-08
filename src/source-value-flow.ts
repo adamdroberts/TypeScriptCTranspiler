@@ -2896,39 +2896,17 @@ class SourceValueFlow {
     /** Whether a write `activation` makes after a read in it stays unseen by
      * that read in every invocation: the binding is the activation's own (a
      * fresh one per invocation), or the activation runs at most once. A
-     * binding of an enclosing scope sees an earlier invocation's write. */
-    private ownInvocationWrite(written:SourceWriteOrigin,activation:FunctionOwner|null):boolean {
+     * binding of an enclosing scope sees an earlier invocation's write.
+     * "At most once" is activationBound over every recorded invocation
+     * (direct and value calls, calls through the global object or from
+     * another Script, protocol calls); an escape or unknown code leaves it
+     * unbounded. `rule` watches the records, so a later invocation reruns
+     * the read and makes the write visible. */
+    private ownInvocationWrite(written:SourceWriteOrigin,activation:FunctionOwner|null,rule:Rule):boolean {
         if(!activation)return true;
         const declaration=written.reference?this.bindingSymbol(written.reference)?.valueDeclaration:undefined;
         if(declaration&&this.enclosingActivation(declaration)===activation)return true;
-        return this.runsOnce(activation);
-    }
-    /** A syntactic proof that a function runs at most once: it is called
-     * immediately, or its binding's only reference is the callee of one
-     * call, and that call is at a Script's top level outside any loop. A
-     * function that may also be reached as a value (a callback, a stored or
-     * escaped function) has another reference and is not proven. */
-    private readonly runsOnceAnswers=new WeakMap<FunctionOwner,boolean>();
-    private runsOnce(owner:FunctionOwner):boolean {
-        const known=this.runsOnceAnswers.get(owner);if(known!==undefined)return known;
-        const answer=((): boolean=>{
-            const node=owner.node;if(!node)return false;
-            const once=(call:ts.Node):boolean=>!this.enclosingActivation(call)&&!this.repeatedActivationContext(call)&&!this.dynamicContext(call);
-            let expression:ts.Node=node;while(expression.parent&&ts.isParenthesizedExpression(expression.parent))expression=expression.parent;
-            if((ts.isFunctionExpression(node)||ts.isArrowFunction(node))&&ts.isCallExpression(expression.parent)&&expression.parent.expression===expression)return once(expression.parent);
-            let name:ts.Identifier|undefined;
-            if(ts.isFunctionDeclaration(node))name=node.name;
-            else if((ts.isFunctionExpression(node)||ts.isArrowFunction(node))&&ts.isVariableDeclaration(expression.parent)&&expression.parent.initializer===expression&&ts.isIdentifier(expression.parent.name))name=expression.parent.name;
-            if(!name)return false;
-            const symbol=this.bindingSymbol(name);if(!symbol)return false;
-            const references:ts.Identifier[]=[];
-            const visit=(current:ts.Node):void=>{if(ts.isIdentifier(current)&&current!==name&&this.bindingSymbol(current)===symbol)references.push(current);ts.forEachChild(current,visit);};
-            visit(node.getSourceFile());
-            if(references.length!==1)return false;
-            let reference:ts.Node=references[0]!;while(reference.parent&&ts.isParenthesizedExpression(reference.parent))reference=reference.parent;
-            return ts.isCallExpression(reference.parent)&&reference.parent.expression===reference&&once(reference.parent);
-        })();
-        this.runsOnceAnswers.set(owner,answer);return answer;
+        return this.activationBound(activation,rule,new Set())<=1;
     }
     private readBeforeWrite(read:ts.Node,write:ts.Node,reference?:ts.Identifier):boolean {
         if(this.sourceFile(read)!==this.sourceFile(write))return false;
@@ -3194,11 +3172,11 @@ class SourceValueFlow {
                                     if(written.lexical&&written.location===phase.location&&this.enclosingActivation(written.origin)===phase.scalar.activation&&
                                         !this.repeatedActivationContext(written.origin)&&!this.repeatedActivationContext(context)){
                                         if(!written.event||!phase.scalar.universe.has(written.event)){this.publish(target,this.unknown);visible=false;break;}
-                                        if(phase.scalar.excluded.has(written.event)){visible=false;break;}
+                                        if(phase.scalar.excluded.has(written.event)&&this.ownInvocationWrite(written,phase.scalar.activation,read)){visible=false;break;}
                                     }
                                 }else if(!this.writeVisible(written,context,argumentsRead)||phase.location===written.location&&written.lexical&&
                                     this.enclosingActivation(written.origin)===activation&&!this.repeatedActivationContext(written.origin)&&!this.repeatedActivationContext(context)&&
-                                    this.readBeforeWrite(context,written.origin,written.reference)&&this.ownInvocationWrite(written,activation)){visible=false;break;}
+                                    this.readBeforeWrite(context,written.origin,written.reference)&&this.ownInvocationWrite(written,activation,read)){visible=false;break;}
                             }
                             if(!visible)continue;
                         }
@@ -10950,8 +10928,9 @@ class SourceValueFlow {
             // origin capture. Dynamic/repeated contexts remain conservative.
             const symbol=this.bindingSymbol(node),declaration=symbol?.valueDeclaration,activation=this.enclosingActivation(node);
             // A binding of an enclosing scope is shared by every invocation:
-            // only one that runs once may hide its own later writes here.
-            const location=activation&&declaration&&(this.enclosingActivation(declaration)===activation||this.runsOnce(activation))&&!this.repeatedActivationContext(node)&&
+            // only one that runs once may hide its own later writes here
+            // (ownInvocationWrite decides, as the invocations are recorded).
+            const location=activation&&declaration&&!this.repeatedActivationContext(node)&&
                 [...this.bindingWriteSites.get(symbol!)??[]].some(([site,leaves])=>this.enclosingActivation(site)===activation&&!this.repeatedActivationContext(site)&&[...leaves.values()].some(event=>this.readBeforeWrite(node,site,event.reference)))?binding:undefined;
             this.copy(this.captureRead(this.bindingRead(binding,node),node,false,location),result);
             if (this.bindingMayBeUninitialized(node)) this.publish(result,this.primitive(undefined));
