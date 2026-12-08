@@ -7268,25 +7268,42 @@ class SourceValueFlow {
         }
         return this.wrapForValidIteratorPrototypeCell;
     }
-    /** Iterator.from(O) (sec-iterator.from): GetIteratorFlattenable calls
-     * O's @@iterator (O itself when the method is undefined or null; a
-     * String primitive iterates its code points), reads the iterator's next,
-     * and returns the iterator when it inherits %Iterator.prototype%, else a
-     * wrapper whose next and return call the iterator's. A non-Object,
-     * non-String O, or a non-Object iterator, throws a TypeError. */
+    /** Iterator.from(O) (ES2026 27.1.3.2.1, 7.4.12 GetIteratorFlattenable
+     * with iterate-string-primitives): a non-Object O other than a String
+     * throws a TypeError before anything is read; otherwise O's @@iterator
+     * is called (O itself when the method is undefined or null; a String
+     * primitive's comes from %String.prototype%), a non-Object iterator
+     * throws a TypeError, its next is read, and the result is the iterator
+     * when OrdinaryHasInstance(%Iterator%, iterator) holds, else a wrapper
+     * whose next and return call the iterator's. The Get and Call steps
+     * route their own completions; OrdinaryHasInstance runs program code
+     * only as a Proxy's getPrototypeOf trap along the iterator's chain, and
+     * an iterator unknown code made may be such a Proxy. */
     private iteratorFrom(input:Cell,context:ts.Node):Cell {
         const prior=this.wrappedIterators.get(context);if(prior)return prior;
         const result=this.newCell();this.wrappedIterators.set(context,result);
-        const method=this.property(input,this.wellKnownSymbols.get("iterator")!,context),callee=this.newCell(),returned=this.newCell(),iterator=this.newCell();
-        this.rule([method],()=>{for(const atom of method.values)if(atom===this.primitive(undefined)||atom===this.primitive(null))this.copy(input,iterator);else this.publish(callee,atom);});
-        this.invoke(context,callee,input,[],returned);this.copy(returned,iterator);
+        const handler=this.exceptionHandlers.get(context);
+        const typeError=()=>{this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));};
+        const iterable=this.newCell();
+        this.rule([input],()=>{for(const atom of input.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
+            const string=atom.tag==="unknown-string"||atom.tag==="text-operation"||atom.tag==="primitive"&&typeof atom.value==="string";
+            if(atom.tag==="non-string"||atom.tag==="primitive"&&!string){typeError();continue;}
+            // An unknown value may be any primitive as well as an Object.
+            if(atom.tag==="unknown"&&!atom.object)typeError();
+            this.publish(iterable,atom);
+        }});
+        const method=this.property(iterable,this.wellKnownSymbols.get("iterator")!,context),callee=this.newCell(),returned=this.newCell(),iterator=this.newCell();
+        this.rule([method],()=>{for(const atom of method.values)if(atom===this.primitive(undefined)||atom===this.primitive(null))this.copy(iterable,iterator);else this.publish(callee,atom);});
+        this.invoke(context,callee,iterable,[],returned);this.copy(returned,iterator);
         const objects=this.newCell(),next=this.property(objects,"next",context);
         this.rule([iterator],()=>{for(const atom of iterator.values){
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
-            if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation"){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));continue;}
+            if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation"){typeError();continue;}
             this.publish(objects,atom);this.publish(result,atom);
+            if(handler&&(atom.tag==="opaque-object"||atom.tag==="unknown"))this.publish(handler,this.unknown);
         }});
-        const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.unknown);
+        this.proxyInternalMethod(objects,["getPrototypeOf"],context,true);
         // [[Iterated]] is GetIteratorDirect's record: the iterator and the
         // next method read once here. The wrapper's next and return call
         // through it (wrappedIteratorStep); escapes reach it as a slot.
