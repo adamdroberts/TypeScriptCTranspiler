@@ -1655,19 +1655,13 @@ class SourceValueFlow {
                     this.onActive(node, () => {
                         const iterable=ts.isForOfStatement(node)&&!node.awaitModifier;
                         if(ts.isForInStatement(node))this.proxyInternalMethod(this.cell(node.expression),["ownKeys","getOwnPropertyDescriptor","getPrototypeOf"],node,true);
-                        const value=iterable?this.iteratorElements(this.cell(node.expression),node):this.newCell();
+                        const value=iterable?this.iteratorElements(this.cell(node.expression),node):ts.isForOfStatement(node)?this.asyncIterationValues(this.cell(node.expression),node):this.newCell();
                         // A for-in key is a String: EnumerateObjectProperties
                         // never returns a Symbol key (ES2026 14.7.5.9), so an
                         // array pattern in the head iterates it with
-                        // %String.prototype%[@@iterator]. for await keeps the
-                        // unknown values awaiting a thenable can produce.
-                        if(!iterable)this.publish(value,ts.isForInStatement(node)?this.unknownString:this.unknown);
-                        // for await calls the operand's @@asyncIterator (else @@iterator),
-                        // the iterator's next and return, and awaits each result (a
-                        // thenable's then runs): the operand escapes as an opaque
-                        // native's argument does, and its values stay unknown.
-                        if(ts.isForOfStatement(node)&&node.awaitModifier)this.escapeCallableArgument(this.cell(node.expression),node,false,"argument");
-                        else this.iteratorCloseEffects(value,node);
+                        // %String.prototype%[@@iterator].
+                        if(ts.isForInStatement(node))this.publish(value,this.unknownString);
+                        if(iterable)this.iteratorCloseEffects(value,node);
                         if (ts.isVariableDeclarationList(node.initializer)) for (const declaration of node.initializer.declarations) this.bind(declaration.name, value,undefined,node);
                         else this.writeTarget(node.initializer, value, node);
                     });
@@ -10374,6 +10368,42 @@ class SourceValueFlow {
         this.invoke(context, custom, receiver, [], iterator);
         const elements=this.directIteratorElements(iterator,context);this.copy(elements,result);
         this.iterationActivity.set(result,this.iterationActivity.get(elements)!);this.iterationRecords.set(result,this.iterationRecords.get(elements)!);
+        return result;
+    }
+    /** The values `for await (x of operand)` binds (ES2026 7.4.3
+     * GetIterator(obj, async), 27.1.6 CreateAsyncFromSyncIterator, 14.7.5.7
+     * ForIn/OfBodyEvaluation with iteratorKind async). When the operand's
+     * @@asyncIterator is undefined or null its sync iterator runs and each
+     * value is awaited (AsyncFromSyncIteratorContinuation: PromiseResolve,
+     * so a thenable value's then runs); otherwise that method is called,
+     * each next() result is awaited and must be an Object, and its done and
+     * value are read. An abrupt body closes the iterator: the sync
+     * iterator's return or the async one's, whose result is awaited. Every
+     * abrupt step completes the loop with its exception. */
+    private asyncIterationValues(operand:Cell,context:ts.Node):Cell {
+        const result=this.newCell(),handler=()=>this.exceptionHandlers.get(context);
+        const method=this.property(operand,this.wellKnownSymbols.get("asyncIterator")!,context),sync=this.newCell(),callee=this.newCell();
+        this.rule([method],()=>{for(const atom of method.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            if(atom===this.primitive(undefined)||atom===this.primitive(null))this.copy(operand,sync);else this.publish(callee,atom);
+        }});
+        const elements=this.iteratorElements(sync,context);this.copy(this.promiseAwait(elements,context),result);this.iteratorCloseEffects(elements,context);
+        const iterator=this.newCell(),objects=this.newCell();this.invoke(context,callee,operand,[],iterator);
+        const requireObject=(input:Cell,output:Cell):void=>{this.rule([input],()=>{for(const atom of input.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            if(this.primitiveKinds(this.atomCell(atom))&~(KIND_OBJECT|KIND_FUNCTION)){const target=handler();if(target)this.publish(target,this.nativeException(context,"TypeError"));}
+            if(this.primitiveKinds(this.atomCell(atom))&(KIND_OBJECT|KIND_FUNCTION))this.publish(output,atom);
+        }});};
+        requireObject(iterator,objects);
+        const returned=this.newCell(),records=this.newCell();
+        this.invoke(context,this.property(objects,"next",context),objects,[],returned);
+        requireObject(this.promiseAwait(returned,context),records);
+        // IteratorComplete: Get(done) runs a getter; ToBoolean runs no code.
+        this.property(records,"done",context);
+        this.copy(this.property(records,"value",context),result);
+        const close=this.newCell(),closeMethods=this.property(objects,"return",context),closed=this.newCell();
+        this.rule([closeMethods],()=>{for(const atom of closeMethods.values)if(atom!==this.primitive(undefined)&&atom!==this.primitive(null))this.publish(close,atom);});
+        this.invoke(context,close,objects,[],closed);requireObject(this.promiseAwait(closed,context),this.newCell());
         return result;
     }
     private directIteratorElements(iterator:Cell,context:ts.Node):Cell {
