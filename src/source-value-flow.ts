@@ -649,7 +649,7 @@ interface SourceInvocationRecords {readonly list:SourceInvocationRecord[];readon
 interface FunctionOwner {
     readonly parameters:readonly ts.ParameterDeclaration[];readonly actuals:Map<string,SourceCallArguments>;readonly actualChanges:Cell;arguments?:SourceArgumentsRecord;
     readonly definition: CallableDefinition; readonly node: FunctionNode | null; readonly kind: DynamicFunctionKind; readonly fields: ObjectOwner;
-    readonly yields:Cell;readonly yieldReceives:Cell;readonly yieldThrows:Cell; readonly returns: Cell; readonly throws: Cell; readonly receiver: Cell; readonly active: Cell; readonly sourceText: string;
+    readonly yields:Cell;readonly yieldReceives:Cell;readonly yieldThrows:Cell;readonly yieldReturns:Cell; readonly returns: Cell; readonly throws: Cell; readonly receiver: Cell; readonly active: Cell; readonly sourceText: string;
     /** The NewTarget of every activation: undefined for a call, the construct target for a construction. */
     readonly newTarget: Cell;
     base?: Cell;
@@ -1004,6 +1004,7 @@ class SourceValueFlow {
     private readonly promiseConstructions = new Map<ts.Node,Map<string,Cell>>();
     /** The List each Promise combinator element function appends its argument to. */
     private readonly promiseElementSinks = new Map<Operation,Cell>();
+    private readonly yieldDelegations = new Map<ts.Node,Cell>();
     private readonly promiseDestinations = new Map<Cell,Map<Cell,SourcePromiseDestination>>();
     private readonly instanceSources = new Map<ts.Node,Map<string,Cell>>();
     private readonly timerCallbacks = new Map<ts.Node,Map<string,{context:ts.Node;result:Cell}>>();
@@ -1600,9 +1601,8 @@ class SourceValueFlow {
                     if(owner){
                         if(handler)this.copy(owner.yieldThrows,handler);
                         const input=node.expression?this.cell(node.expression):(()=>{const value=this.newCell();this.publish(value,this.primitive(undefined));return value})();
-                        const yielded=node.asteriskToken?this.iteratorElements(input,node):input;
-                        this.onActive(node,()=>this.copy(owner.kind==="async-generator"?this.promiseAwait(yielded,node):yielded,owner.yields));
-                        if(node.asteriskToken)this.iteratorCloseEffects(yielded,node);
+                        if(node.asteriskToken)this.yieldDelegation(node,owner);
+                        else this.onActive(node,()=>this.copy(owner.kind==="async-generator"?this.promiseAwait(input,node):input,owner.yields));
                     }
                 }
                 if (ts.isVariableDeclaration(node) && node.initializer){this.recordBindingWrites(node.name,node);this.onActive(node, () => this.bind(node.name,this.cell(node.initializer!),undefined,node));}
@@ -9102,8 +9102,11 @@ class SourceValueFlow {
             }
             if(seen.has(atom))continue;seen.add(atom);
             this.copy(atom.yielded,value);this.copy(atom.returned,value);
-            if(completion==="NORMAL")this.copy(input,atom.owner.yieldReceives);
-            if(completion==="RETURN")this.copy(input,value);
+            // A completed generator's next() gives undefined (GeneratorResume
+            // and AsyncGeneratorResumeNext on state completed, ES2026 27.5.3.3,
+            // 27.6.3.x): any generator may already have completed.
+            if(completion==="NORMAL"){this.copy(input,atom.owner.yieldReceives);this.publish(value,this.primitive(undefined));}
+            if(completion==="RETURN"){this.copy(input,value);this.copy(input,atom.owner.yieldReturns);}
             if(completion==="THROW"){this.copy(input,atom.owner.yieldThrows);this.copy(input,rejection);}
             this.copy(atom.owner.throws,rejection);
             if(kind!=="async-generator"){
@@ -9576,7 +9579,7 @@ class SourceValueFlow {
         const activation = ts.isClassLike(node) ? classConstructorMember(node) ?? null : node;
         const constructor = ts.isClassLike(node) && activation ? this.function(activation) : null;
         owner = { definition: node, node: activation,parameters:(activation?.parameters??[]).filter(parameter=>!ts.isIdentifier(parameter.name)||parameter.name.text!=="this"),actuals:new Map(),actualChanges:this.newCell(), kind: functionKindForDeclaration(node), fields: this.owner(node),
-            yields:this.newCell(),yieldReceives:this.newCell(),yieldThrows:this.exceptionCell(), returns: constructor?.returns ?? this.newCell(), throws: constructor?.throws ?? this.exceptionCell(),
+            yields:this.newCell(),yieldReceives:this.newCell(),yieldThrows:this.exceptionCell(),yieldReturns:this.newCell(), returns: constructor?.returns ?? this.newCell(), throws: constructor?.throws ?? this.exceptionCell(),
             receiver: constructor?.receiver ?? this.newCell(), active: constructor?.active ?? this.newCell(), newTarget: constructor?.newTarget ?? this.newCell(), sourceText: (functionNode(node) ? this.dynamicSourceTexts.get(node) : null) ?? callableSourceText(node) ?? "function () { [native code] }" };
         this.functions.set(node, owner);
         // A function or class expression creates its object when it is
@@ -10370,6 +10373,59 @@ class SourceValueFlow {
         this.iterationActivity.set(result,this.iterationActivity.get(elements)!);this.iterationRecords.set(result,this.iterationRecords.get(elements)!);
         return result;
     }
+    /** `yield* operand` (ES2026 15.5.5) in a generator: GetIterator of the
+     * operand (sync, or async: @@asyncIterator, else the sync iterator
+     * through CreateAsyncFromSyncIterator, 27.1.6), then each value the
+     * generator receives is forwarded: next(v) to the iterator's next,
+     * throw(e) to its throw (when it has none the iterator is closed and a
+     * TypeError thrown), return(v) to its return. Each result (awaited for
+     * an async iterator) must be an Object; its value (awaited when it came
+     * through the sync wrapper) is yielded, is the expression's value once
+     * done, or the generator's return value after a forwarded return. */
+    private yieldDelegation(node:ts.YieldExpression,owner:FunctionOwner):Cell {
+        const prior=this.yieldDelegations.get(node);if(prior)return prior;
+        const result=this.newCell();this.yieldDelegations.set(node,result);
+        const input=node.expression?this.cell(node.expression):this.atomCell(this.primitive(undefined)),handler=()=>this.exceptionHandlers.get(node);
+        const objects=(from:Cell):Cell=>{const output=this.newCell();this.rule([from],()=>{for(const atom of from.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            const kinds=this.primitiveKinds(this.atomCell(atom));
+            if(kinds&~(KIND_OBJECT|KIND_FUNCTION)){const target=handler();if(target)this.publish(target,this.nativeException(node,"TypeError"));}
+            if(kinds&(KIND_OBJECT|KIND_FUNCTION))this.publish(output,atom);
+        }});return output;};
+        const call=(callee:Cell,receiver:Cell,args:readonly Cell[]):Cell=>{const returned=this.newCell();this.invoke(node,callee,receiver,args.map(cell=>({cell,spread:false})),returned);return returned;};
+        const delegate=(iterator:Cell,awaitResults:boolean,awaitValues:boolean):void=>{
+            for(const [method,received,returning] of [["next",owner.yieldReceives,false],["throw",owner.yieldThrows,false],["return",owner.yieldReturns,true]] as const){
+                const methods=this.property(iterator,method,node),callee=this.newCell();
+                this.rule([methods],()=>{for(const atom of methods.values){
+                    if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+                    if(atom!==this.primitive(undefined)&&atom!==this.primitive(null)){this.publish(callee,atom);continue;}
+                    // A missing throw closes the iterator, then throws a
+                    // TypeError; a missing return returns the value received.
+                    if(method==="throw"){const target=handler();if(target)this.publish(target,this.nativeException(node,"TypeError"));}
+                }});
+                const returned=call(callee,iterator,[received]),records=objects(awaitResults?this.promiseAwait(returned,node):returned);
+                this.property(records,"done",node);
+                const value=this.property(records,"value",node),settled=awaitValues?this.promiseAwait(value,node):value;
+                this.copy(settled,owner.yields);this.copy(settled,returning?owner.returns:result);
+            }
+            // The close a missing throw performs calls return with no argument.
+            const close=this.newCell(),closers=this.property(iterator,"return",node);
+            this.rule([closers],()=>{for(const atom of closers.values)if(atom!==this.primitive(undefined)&&atom!==this.primitive(null)&&atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.publish(close,atom);});
+            const closed=call(close,iterator,[]);objects(awaitResults?this.promiseAwait(closed,node):closed);
+        };
+        const sync=this.newCell();
+        if(owner.kind==="async-generator"){
+            const method=this.property(input,this.wellKnownSymbols.get("asyncIterator")!,node),callee=this.newCell();
+            this.rule([method],()=>{for(const atom of method.values){
+                if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+                if(atom===this.primitive(undefined)||atom===this.primitive(null))this.copy(input,sync);else this.publish(callee,atom);
+            }});
+            delegate(objects(call(callee,input,[])),true,false);
+        }else this.copy(input,sync);
+        const syncMethod=this.newCell();this.copy(this.iterationMethod(sync,node),syncMethod);
+        delegate(objects(call(syncMethod,sync,[])),false,owner.kind==="async-generator");
+        return result;
+    }
     /** The values `for await (x of operand)` binds (ES2026 7.4.3
      * GetIterator(obj, async), 27.1.6 CreateAsyncFromSyncIterator, 14.7.5.7
      * ForIn/OfBodyEvaluation with iteratorKind async). When the operand's
@@ -11068,7 +11124,7 @@ class SourceValueFlow {
             this.publish(result, { tag: "text-operation", operation: "template", parts: this.convertList(parts,node,"text") });
         } else if(ts.isYieldExpression(node)){
             const owner=this.enclosingActivation(node);
-            if(owner)this.copy(owner.yieldReceives,result);else this.publish(result,this.unknown);
+            if(owner)this.copy(node.asteriskToken?this.yieldDelegation(node,owner):owner.yieldReceives,result);else this.publish(result,this.unknown);
         } else if (ts.isAwaitExpression(node)) {
             this.copy(this.promiseAwait(this.cell(node.expression),node),result);
         } else if (ts.isTaggedTemplateExpression(node)) {
