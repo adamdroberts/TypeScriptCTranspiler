@@ -2129,7 +2129,14 @@ class SourceValueFlow {
         }
         return known.get(root)?.values ?? [];
     }
-    private readonly constructedPrototypeLinks=new WeakMap<ObjectOwner,Set<Cell>>();
+    /** The prototype links made for a constructed instance, by the cells
+     * they read: a dispatch re-runs as its inputs grow, and makes each link
+     * once. */
+    private readonly constructedPrototypeLinks=new WeakMap<ObjectOwner,Set<string>>();
+    private firstPrototypeLink(owner:ObjectOwner,...inputs:readonly Cell[]):boolean {
+        let links=this.constructedPrototypeLinks.get(owner);if(!links){links=new Set();this.constructedPrototypeLinks.set(owner,links);}
+        const key=inputs.map(input=>input.id).join(":");if(links.has(key))return false;links.add(key);return true;
+    }
     private readonly guardedValues=new Map<Cell,Map<string,Cell>>();
     /** The value of input under guards: a cell holding input's facts once
      * every guard condition admits its outcome. Registered as a return transform
@@ -12304,10 +12311,7 @@ class SourceValueFlow {
                                 owner.nativeInstance??=atom.name;owner.prototype??=this.newCell();
                                 const distinct=invocation.construct&&invocation.newTarget&&invocation.newTarget!==invocation.target;
                                 const own=this.property(this.atomCell(atom),"prototype",node),prototype=distinct?this.property(invocation.newTarget!,"prototype",node):own,linked=owner.prototype;
-                                // The dispatch re-runs as its inputs grow; the
-                                // link from one prototype cell is made once.
-                                let links=this.constructedPrototypeLinks.get(owner);if(!links){links=new Set();this.constructedPrototypeLinks.set(owner,links);}
-                                if(!links.has(prototype)){links.add(prototype);
+                                if(this.firstPrototypeLink(owner,prototype)){
                                     this.rule([prototype],()=>{for(const value of prototype.values){
                                         if(value.tag==="abrupt"||value.tag==="pending-source")continue;
                                         if(this.ordinaryOwner(value)||value.tag==="unknown"||value.tag==="opaque-object")this.publish(linked,value);
@@ -12485,7 +12489,10 @@ class SourceValueFlow {
                             this.publish(result!,this.abrupt);
                             continue;
                         }
-                        this.onActive(node,()=>{this.connectActivation(this.sourceActivation(node),atom.owner);if(this.hasInvocationTiming(node))this.publish(this.activationTiming(atom.owner),this.primitive(true));this.recordCallArguments(atom.owner,signature,argv,invocation.sequence,node);});
+                        // The activation edge and argument record are monotone
+                        // and keyed by this callee and argument signature: one
+                        // onActive rule per pair, not one per dispatch run.
+                        if(!handled(atom,signature+":active"))this.onActive(node,()=>{this.connectActivation(this.sourceActivation(node),atom.owner);if(this.hasInvocationTiming(node))this.publish(this.activationTiming(atom.owner),this.primitive(true));this.recordCallArguments(atom.owner,signature,argv,invocation.sequence,node);});
                         if (invocation.construct) {
                             const instance = this.owner(node);
                             this.markPropertyAlgorithm(instance,ts.isClassLike(atom.owner.definition)&&atom.owner.base?"opaque":"ordinary");
@@ -12498,7 +12505,7 @@ class SourceValueFlow {
                             // itself, not every callee the target cell may hold.
                             const own=!invocation.newTarget||invocation.newTarget===invocation.target;
                             const linked=instance.prototype,prototype=this.property(own?this.atomCell(atom):invocation.target,"prototype"),realms=this.executionRealms(atom.owner.definition);
-                            this.rule([prototype,realms],()=>{for(const value of prototype.values){
+                            if(this.firstPrototypeLink(instance,prototype,realms))this.rule([prototype,realms],()=>{for(const value of prototype.values){
                                 if(value.tag==="abrupt")continue;
                                 if(value.tag==="primitive"||value.tag==="non-string"||value.tag==="unknown-string"||value.tag==="text-operation"){for(const realm of realms.values)if(realm.tag==="realm-record")this.copy(this.realmObjectPrototype(realm.realm),linked);}
                                 else this.publish(linked,value);
