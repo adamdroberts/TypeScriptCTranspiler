@@ -47,6 +47,16 @@ test('each call returns what its own arguments select',async()=>{
  }
 },900_000);
 
+// A call whose argument always throws never runs its callee: the guarded
+// returns projected for it complete abruptly instead of staying pending.
+test('a projected call with an argument that always throws completes abruptly',async()=>{
+ for(const guard of ['x === 1','typeof x === "number"','x'])for(const argument of ['v.e[0]','v.e.f','v()']){
+  const source=`function one(x) { if (${guard}) return "1"; return "o"; }\nfunction d(v) { return "G" + one(${argument}); }\n`+
+   `try { eval(d(1) + ";"); } catch (e) {}\ntry { d({e: [1, 2]}); } catch (e) {}\n`;
+  expect({source,admitted:await choices(source)}).toEqual({source,admitted:oracle(source)});
+ }
+},600_000);
+
 test('a long run of calls keeps each result apart',async()=>{
  const depth=200;
  let body='',calls='';

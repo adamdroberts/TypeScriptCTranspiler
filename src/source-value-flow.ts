@@ -2150,7 +2150,17 @@ class SourceValueFlow {
         result=this.newCell();byGuards.set(key,result);
         const target=result;
         let rule!:Rule;
-        rule=this.rule([input,...guards.map(guard=>guard.condition)],()=>{if(this.guardsAllow(guards,rule))this.copy(input,target);});
+        rule=this.rule([input,...guards.map(guard=>guard.condition)],()=>{
+            // A condition whose values are complete and empty never
+            // completes normally (a projected call whose argument always
+            // throws): the path completes abruptly, as a conditional
+            // expression's does, rather than staying pending.
+            for(const guard of guards){
+                const state=this.primitiveState(guard.condition,rule,true);
+                if((!state.pending||state.unresolved)&&state.proof.primitiveComplete&&!state.proof.values.length){this.publish(target,this.abrupt);break;}
+            }
+            if(this.guardsAllow(guards,rule))this.copy(input,target);
+        });
         this.returnTransforms.set(result,{kind:"conversion",inputs:[input,...guards.map(guard=>guard.condition)],evaluate:inputs=>this.guardedValue(inputs[0]!,guards.map((guard,index)=>({condition:inputs[index+1]!,truthy:guard.truthy})))});
         return result;
     }
