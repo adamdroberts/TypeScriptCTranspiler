@@ -947,6 +947,16 @@ function conversionOperands(node: ts.Node): readonly ts.Expression[] | null {
     return null;
 }
 
+/** A statement that never completes normally: return, throw, break or
+ * continue, a block holding one at its top level (its later statements, and
+ * the block, are then never reached normally), or an if statement whose
+ * branches both never do. */
+function completesAbruptly(statement: ts.Statement): boolean {
+    if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement) || ts.isBreakStatement(statement) || ts.isContinueStatement(statement)) return true;
+    if (ts.isBlock(statement)) return statement.statements.some(completesAbruptly);
+    if (ts.isIfStatement(statement)) return !!statement.elseStatement && completesAbruptly(statement.thenStatement) && completesAbruptly(statement.elseStatement);
+    return false;
+}
 function functionNode(node: ts.Node): node is FunctionNode {
     return ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) ||
         ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) || ts.isConstructorDeclaration(node);
@@ -2021,6 +2031,12 @@ class SourceValueFlow {
                 guards.push({condition:this.normalCompletion(this.cell(parent.left)),truthy:true});
             if (ts.isIfStatement(parent) && child !== parent.expression)
                 guards.push({condition:this.cell(parent.expression),truthy:child === parent.thenStatement});
+            // A statement after `if (c) <exits>` in the same list runs only
+            // when c was falsy (truthy when the else branch exits).
+            if (ts.isStatement(child) && !ts.isFunctionDeclaration(child)) {
+                const prefix = this.fallThroughGuards(parent, child);
+                if (prefix) for (const guard of prefix) guards.push(guard);
+            }
             if (ts.isConditionalExpression(parent) && child !== parent.condition)
                 guards.push({condition:this.cell(parent.condition),truthy:child === parent.whenTrue});
             if (ts.isCatchClause(parent) && child === parent.block) {
@@ -2032,6 +2048,29 @@ class SourceValueFlow {
             }
         }
         this.executionGuards.set(node,guards);return guards;
+    }
+    private readonly fallThroughGuardLists = new WeakMap<ts.Node, ReadonlyMap<ts.Node, readonly {condition: Cell; truthy: boolean}[]>>();
+    /** The guards a statement of a statement list inherits from the `if`
+     * statements before it: one whose then branch never completes normally
+     * lets later statements run only when its condition was falsy, one whose
+     * else branch never does only when it was truthy. Computed once per list
+     * as prefixes. */
+    private fallThroughGuards(list: ts.Node, statement: ts.Node): readonly {condition: Cell; truthy: boolean}[] | undefined {
+        if (!ts.isBlock(list) && !ts.isSourceFile(list) && !ts.isModuleBlock(list) && !ts.isCaseClause(list) && !ts.isDefaultClause(list)) return undefined;
+        let lists = this.fallThroughGuardLists.get(list);
+        if (!lists) {
+            const computed = new Map<ts.Node, readonly {condition: Cell; truthy: boolean}[]>();
+            let current: {condition: Cell; truthy: boolean}[] = [];
+            for (const member of list.statements) {
+                computed.set(member, current);
+                if (ts.isIfStatement(member)) {
+                    const thenExits = completesAbruptly(member.thenStatement), elseExits = !!member.elseStatement && completesAbruptly(member.elseStatement);
+                    if (thenExits !== elseExits) current = [...current, {condition: this.cell(member.expression), truthy: elseExits}];
+                }
+            }
+            lists = computed; this.fallThroughGuardLists.set(list, lists);
+        }
+        return lists.get(statement);
     }
     private guardSatisfiedByKnownValue(guard: {condition: Cell; truthy: boolean}): boolean {
         if (guard.truthy && [...guard.condition.values].some(atom => atom.tag === "object" || atom.tag === "function")) return true;
@@ -7614,22 +7653,46 @@ class SourceValueFlow {
             default: return !and;
         }
     }
+    /** Whether a left operand value may pass evaluation to the right
+     * operand: truthy for &&, falsy for ||, null or undefined for ??. An
+     * abrupt left operand evaluates nothing; a text operation decides once
+     * its values are complete (any of them while they are unbounded). */
+    private logicalRightEvaluated(atom: Atom, operator: ts.SyntaxKind, rule: Rule): boolean {
+        const and = operator === ts.SyntaxKind.AmpersandAmpersandToken, or = operator === ts.SyntaxKind.BarBarToken;
+        const passes = (value: Primitive): boolean => and ? !!value : or ? !value : value === null || value === undefined;
+        switch (atom.tag) {
+            case "abrupt": return false;
+            case "primitive": return passes(atom.value);
+            case "text-operation": {
+                const state = this.primitiveState(this.atomCell(atom), rule);
+                if (state.pending && !state.pendingSource) return false;
+                return !state.proof.primitiveComplete || state.proof.values.some(passes);
+            }
+            case "non-string": { const kinds = atom.kinds ?? (KIND_PRIMITIVE & ~KIND_STRING); return and ? !!(kinds & ~(KIND_UNDEFINED | KIND_NULL)) : or ? !!(kinds & ~KIND_SYMBOL) : !!(kinds & (KIND_UNDEFINED | KIND_NULL)); }
+            case "unknown-string": return !(operator === ts.SyntaxKind.QuestionQuestionToken);
+            case "pending-source": case "unknown": return true;
+            // Objects and callables are truthy and never nullish.
+            default: return and;
+        }
+    }
     /** The values of a selected left operand. An abstract primitive passes
      * && only as one of its falsy values, and every primitive kind has
      * finitely many of those (+0, -0, NaN, 0n, "", false, null, undefined),
      * so the selection is exact. A text operation (a comparison, arithmetic,
      * a template) selects its own falsy values once they are complete; it
      * waits while they are pending, as a guard does, and stays whole when
-     * they are unbounded. || and ?? keep the whole value. */
+     * they are unbounded; for || its truthy values and for ?? its values
+     * other than null and undefined, in the same way. Otherwise || and ??
+     * keep the whole value. */
     private logicalLeftSelection(atom: Atom, operator: ts.SyntaxKind, rule: Rule): readonly Atom[] {
-        const and = operator === ts.SyntaxKind.AmpersandAmpersandToken;
-        if (!and) return [atom];
+        const and = operator === ts.SyntaxKind.AmpersandAmpersandToken, or = operator === ts.SyntaxKind.BarBarToken;
         if (atom.tag === "text-operation") {
             const state = this.primitiveState(this.atomCell(atom), rule);
             if (state.pending && !state.pendingSource) return [];
             if (!state.proof.primitiveComplete) return [atom];
-            return state.proof.values.filter(value => !value).map(value => this.primitive(value));
+            return state.proof.values.filter(value => and ? !value : or ? !!value : value !== null && value !== undefined).map(value => this.primitive(value));
         }
+        if (!and) return [atom];
         const kinds = atom.tag === "non-string" ? atom.kinds ?? (KIND_PRIMITIVE & ~KIND_STRING) : atom.tag === "unknown-string" ? KIND_STRING : null;
         if (kinds === null) return [atom];
         const values: Primitive[] = [];
@@ -10544,6 +10607,16 @@ class SourceValueFlow {
         for(let child:ts.Node=node,parent=node.parent;parent;child=parent,parent=parent.parent){
             if(functionNode(parent))break;
             let refined:readonly Atom[]|null=null;
+            // After `if (c) <exits>` in a statement list, c was false.
+            if((ts.isBlock(parent)||ts.isSourceFile(parent)||ts.isCaseOrDefaultClause(parent)||ts.isModuleBlock(parent))&&ts.isStatement(child)){
+                const statements=parent.statements as ts.NodeArray<ts.Statement>;
+                for(let index=statements.indexOf(child as ts.Statement)-1;index>=0&&!refined;index--){
+                    const statement=statements[index]!;if(!ts.isIfStatement(statement))continue;
+                    const thenExits=completesAbruptly(statement.thenStatement),elseExits=!!statement.elseStatement&&completesAbruptly(statement.elseStatement);
+                    if(thenExits!==elseExits)refined=proven(statement.expression,elseExits);
+                }
+                if(refined)return this.refinementBlocked(declaration)?null:refined;
+            }
             if(ts.isIfStatement(parent)&&child!==parent.expression)refined=proven(parent.expression,child===parent.thenStatement);
             else if(ts.isConditionalExpression(parent)&&child!==parent.condition)refined=proven(parent.condition,child===parent.whenTrue);
             else if(ts.isBinaryExpression(parent)&&child===parent.right&&parent.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken)refined=proven(parent.left,true);
@@ -10587,6 +10660,9 @@ class SourceValueFlow {
         const either=(left:Fact,right:Fact):Fact=>left===null||right===null?null:fact([...left.names,...right.names],[...left.guards,...right.guards]);
         const name=(expression:ts.Expression):string|null=>{const value=unwrap(expression);return ts.isStringLiteral(value)||ts.isNoSubstitutionTemplateLiteral(value)?value.text:null;};
         const isNull=(expression:ts.Expression):boolean=>unwrap(expression).kind===ts.SyntaxKind.NullKeyword;
+        // `undefined` (the global binding, not a shadowing declaration) or `void e`.
+        const isUndefined=(expression:ts.Expression):boolean=>{const value=unwrap(expression);
+            return ts.isVoidExpression(value)||ts.isIdentifier(value)&&value.text==="undefined"&&!this.bindingSymbol(value)?.valueDeclaration;};
         // The types `condition` admits where it evaluates to `truthy`, for
         // the binding `same` names (x, or a predicate's parameter).
         const proven=(condition:ts.Expression,truthy:boolean,same:(expression:ts.Expression)=>boolean,depth:number):Fact=>{
@@ -10609,6 +10685,13 @@ class SourceValueFlow {
                     // x == null also holds for undefined and an [[IsHTMLDDA]]
                     // object, whose typeof is "undefined".
                     const names=strict?["null"]:["undefined","null"];
+                    return equal?fact(names):complement(names);
+                }
+                // x === undefined holds only for undefined; an [[IsHTMLDDA]]
+                // object is not === undefined (an unknown object survives a
+                // selection of "object"), and == undefined is == null.
+                if(same(value.left)&&isUndefined(value.right)||same(value.right)&&isUndefined(value.left)){
+                    const names=strict?["undefined"]:["undefined","null"];
                     return equal?fact(names):complement(names);
                 }
                 return null;
@@ -10663,12 +10746,6 @@ class SourceValueFlow {
             }
             return names;
         };
-        const abrupt=(statement:ts.Statement):boolean=>{
-            if(ts.isReturnStatement(statement)||ts.isThrowStatement(statement))return true;
-            if(!ts.isBlock(statement))return false;
-            const last=statement.statements[statement.statements.length-1];
-            return !!last&&(ts.isReturnStatement(last)||ts.isThrowStatement(last));
-        };
         // Every outcome on the path holds at the read: their intersection.
         let known:Fact=null;
         for(let child:ts.Node=node,parent=node.parent;parent;child=parent,parent=parent.parent){
@@ -10677,8 +10754,9 @@ class SourceValueFlow {
                 const statements=parent.statements as ts.NodeArray<ts.Statement>;
                 for(let index=statements.indexOf(child as ts.Statement)-1;index>=0;index--){
                     const statement=statements[index]!;
-                    if(!ts.isIfStatement(statement)||statement.elseStatement||!abrupt(statement.thenStatement))continue;
-                    known=both(known,outcome(statement.expression,false));
+                    if(!ts.isIfStatement(statement))continue;
+                    const thenExits=completesAbruptly(statement.thenStatement),elseExits=!!statement.elseStatement&&completesAbruptly(statement.elseStatement);
+                    if(thenExits!==elseExits)known=both(known,outcome(statement.expression,elseExits));
                 }
             }
             if(ts.isIfStatement(parent)&&child!==parent.expression)known=both(known,outcome(parent.expression,child===parent.thenStatement));
@@ -11107,10 +11185,14 @@ class SourceValueFlow {
                 // The left operand is the result only when its value selects
                 // it: falsy for &&, truthy for ||, not nullish for ??. Objects
                 // and callables are always truthy, so they never pass &&.
-                const left = this.cell(node.left), operator = node.operatorToken.kind;
-                this.copy(this.cell(node.right), result);
-                let rule!: Rule;
-                rule = this.rule([left], () => { for (const atom of left.values) if (this.logicalLeftSelects(atom, operator)) for (const selected of this.logicalLeftSelection(atom, operator, rule)) this.publish(result, selected); });
+                // The right operand is the result only when some left value
+                // does not select itself.
+                const left = this.cell(node.left), operator = node.operatorToken.kind, right = this.cell(node.right);
+                let rule!: Rule, evaluated = false;
+                rule = this.rule([left], () => { for (const atom of left.values) {
+                    if (this.logicalLeftSelects(atom, operator)) for (const selected of this.logicalLeftSelection(atom, operator, rule)) this.publish(result, selected);
+                    if (!evaluated && this.logicalRightEvaluated(atom, operator, rule)) {evaluated = true; this.copy(right, result);}
+                } });
             }
         } else if (ts.isTemplateExpression(node)) {
             const parts: Cell[] = [];
