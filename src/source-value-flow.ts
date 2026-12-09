@@ -2718,8 +2718,19 @@ class SourceValueFlow {
         this.publish(constructed,{tag:"object",owner:this.owner(invocation)});
         visit(returned);visit(thrown);
         const parts:readonly ListPart[]=[{cell:actuals,spread:true,abstractList:true}];
-        this.invoke(invocation,target,actuals,parts,returned);
-        this.invoke(invocation,target,constructed,parts,returned,true);
+        // Each escaped callable is invoked through its own constant callee
+        // cell. One dispatch over the growing set re-ran for every callee
+        // whenever another escaped, which is quadratic in the escapes; the
+        // dispatch treats callee values independently, so the per-callee
+        // dispatches yield the same union and each re-runs only as its own
+        // arguments grow.
+        const dispatched=new Set<Atom>();
+        this.rule([target],()=>{for(const atom of target.values){
+            if(dispatched.has(atom))continue;dispatched.add(atom);
+            const callee=this.atomCell(atom);
+            this.invoke(invocation,callee,actuals,parts,returned);
+            this.invoke(invocation,callee,constructed,parts,returned,true);
+        }});
         return {visit,thrown};
     }
     private escapeUnknownCode(context:ts.Node):Cell {
