@@ -1186,14 +1186,38 @@ class SourceValueFlow {
      * frame. Function.prototype.caller reads from this set or null. */
     private readonly legacyCallerSets=new Map<FunctionOwner,Cell>();
     private readonly stackCallerSets=new Map<ts.Node,Cell>();
+    private readonly programAccessorCells=new Map<Cell,Cell>();
+    /** The accessor functions in `slot` other than a non-strict function's
+     * own legacy "caller"/"arguments" accessors. A native reached through
+     * an escape calls a getter only under a protocol key, which neither
+     * is; reaching them would hand every escape the stack's functions. */
+    private programAccessors(slot:Cell):Cell {
+        let cell=this.programAccessorCells.get(slot);if(cell)return cell;
+        cell=this.newCell();this.programAccessorCells.set(slot,cell);const target=cell;
+        this.rule([slot],()=>{for(const atom of slot.values)if(atom.tag!=="operation"||!atom.operation.startsWith("legacy-function-accessor:"))this.publish(target,atom);});
+        return cell;
+    }
+    private readonly legacyArgumentsSnapshots=new Map<FunctionOwner,SourceArgumentsRecord>();
+    /** Every call site at which each function became active. The argument
+     * records (`actuals`) are keyed by argument signature, so two sites
+     * passing the same cells share one record and one context. */
+    private readonly activeCallSites=new Map<FunctionOwner,{sites:Set<ts.Node>;changes:Cell}>();
+    private callSites(owner:FunctionOwner):{sites:Set<ts.Node>;changes:Cell} {
+        let record=this.activeCallSites.get(owner);if(!record){record={sites:new Set(),changes:this.newCell()};this.activeCallSites.set(owner,record);}
+        return record;
+    }
+    private recordCallSite(owner:FunctionOwner,node:ts.Node):void {
+        const record=this.callSites(owner);if(record.sites.has(node))return;record.sites.add(node);
+        this.publish(record.changes,{tag:"descriptor",identity:node});
+    }
     private legacyCallersOf(owner:FunctionOwner):Cell {
         let cell=this.legacyCallerSets.get(owner);if(cell)return cell;
         const set=this.newCell();this.legacyCallerSets.set(owner,set);
-        const seen=new Set<SourceCallArguments>();
-        this.rule([owner.actualChanges],()=>{
-            for(const record of owner.actuals.values()){
-                if(seen.has(record))continue;seen.add(record);
-                const enclosing=this.enclosingFunctionOwner(record.context);
+        const seen=new Set<ts.Node>(),record=this.callSites(owner);
+        this.rule([record.changes],()=>{
+            for(const site of record.sites){
+                if(seen.has(site))continue;seen.add(site);
+                const enclosing=this.enclosingFunctionOwner(site);
                 if(!enclosing)continue;
                 if(legacyCallerValue(enclosing))this.publish(set,{tag:"function",owner:enclosing});
                 this.copy(this.legacyCallersOf(enclosing),set);
@@ -2560,7 +2584,7 @@ class SourceValueFlow {
             // without its timing filter) may hold unknown members.
             if(!sourceCallbacksOnly&&!opaque&&[...owner.shape.values].some(value=>value.tag==="unknown"&&!value.native)){opaque=true;this.pushEscapeReach(result,this.opaqueReachMarker);}
             for(const [key,property] of owner.own?.entries()??[])if(!skipped(key))for(const write of property.writes.values())visit(write.values,storedAt(key));
-            for(const accessor of owner.accessors.values())if(this.accessorDefinitions.has(accessor.get)){visit(accessor.get,nested);if(setters)visit(accessor.set,nested);}
+            for(const accessor of owner.accessors.values())if(this.accessorDefinitions.has(accessor.get)){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
             // Values stored under a computed key: read only when every key
             // the location may hold is a canonical numeric one.
             const location=this.unknownPropertyLocations.get(owner);
@@ -2598,7 +2622,7 @@ class SourceValueFlow {
                 for(const value of initial)this.linkEscapeReach(this.escapeAtomReach(value,field,sourceCallbacksOnly,"argument"),result);
                 visit(this.writtenGlobalField(field,initial));
             }
-            for(const accessor of owner.accessors.values()){visit(accessor.get,nested);if(setters)visit(accessor.set,nested);}
+            for(const accessor of owner.accessors.values()){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
             if(owner.prototype)visit(owner.prototype,kind==="elements"?"elements":nested);
             if(owner.proxy){visit(owner.proxy.target);visit(owner.proxy.handler);}
             for(const record of owner.collections?.values()??[]){
@@ -3456,17 +3480,21 @@ class SourceValueFlow {
     }
     /** One actual-list collection supplies the arguments owner, including
      * unknown extents. Only rightmost simple sloppy formals can be mapped. */
-    private argumentsBinding(fn:FunctionOwner):Cell {
-        if(fn.arguments)return fn.arguments.value;
+    /** The arguments object of a call to `fn`. With `snapshot`, the object
+     * a non-strict function's legacy `arguments` accessor returns: a fresh,
+     * unmapped copy of the active call's arguments whose `callee` is a data
+     * property, so writes to it never reach `fn`'s parameters. */
+    private argumentsBinding(fn:FunctionOwner,snapshot=false):Cell {
+        const cached=snapshot?this.legacyArgumentsSnapshots.get(fn):fn.arguments;if(cached)return cached.value;
         const context=ts.setTextRange(ts.factory.createEmptyStatement(),fn.definition);(context as ts.Node&{parent:ts.Node}).parent=fn.node?.body??fn.definition;
         const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true,closedIndices:true};
         this.sourceObjectOwners.add(owner);this.ownerCreations.set(owner,context);this.ownerMutation(owner);this.markPropertyAlgorithm(owner,"ordinary");
-        const length=this.field(owner,"length"),value=this.newCell(),record:SourceArgumentsRecord={owner,value,length,mapped:new Map(),seen:new Set()};fn.arguments=record;owner.arguments=record;
+        const length=this.field(owner,"length"),value=this.newCell(),record:SourceArgumentsRecord={owner,value,length,mapped:new Map(),seen:new Set()};if(snapshot)this.legacyArgumentsSnapshots.set(fn,record);else fn.arguments=record;owner.arguments=record;
         const presence=this.ownPresence(owner,"length");presence.initial=true;this.publish(presence.facts,this.primitive(true));this.publish(presence.enumerable,this.primitive(false));
         this.publish(value,{tag:"object",owner});
         const iterator=this.newCell();this.publish(iterator,this.operation("array-values"));this.defineField(owner,this.wellKnownSymbols.get("iterator")!,iterator,false);
-        const simple=fn.parameters.every(parameter=>ts.isIdentifier(parameter.name)&&!parameter.initializer&&!parameter.dotDotDotToken),mapped=simple&&!isStrictCodeContext(fn.definition);
-        if(mapped)this.defineField(owner,"callee",this.cell(fn.definition),false);
+        const simple=fn.parameters.every(parameter=>ts.isIdentifier(parameter.name)&&!parameter.initializer&&!parameter.dotDotDotToken),mapped=simple&&!snapshot&&!isStrictCodeContext(fn.definition);
+        if(mapped||snapshot)this.defineField(owner,"callee",this.cell(fn.definition),false);
         else{const thrower=this.newCell();this.publish(thrower,this.operation("throw-type-error"));this.defineAccessor(owner,"callee","get",thrower);this.defineAccessor(owner,"callee","set",thrower);const presence=this.ownPresence(owner,"callee");presence.initial=true;this.publish(presence.facts,this.primitive(true));this.publish(presence.enumerable,this.primitive(false));}
         const parameters=new Map<number,Cell>(),names=new Set<string>();
         if(mapped)for(let index=fn.parameters.length-1;index>=0;index--){const name=fn.parameters[index]!.name as ts.Identifier;if(names.has(name.text))continue;names.add(name.text);parameters.set(index,this.binding(name));}
@@ -9389,8 +9417,11 @@ class SourceValueFlow {
                     }
                     const constructor=this.newCell();this.publish(constructor,this.intrinsic("constructor","ordinary",atom.realm));this.defineField(owner,"constructor",constructor,false);
                     const method=this.newCell();this.publish(method,this.realmOperation(atom.realm??this.currentRealm,"ordinary-has-instance"));this.defineField(owner,this.wellKnownSymbols.get("hasInstance")!,method,false);this.markReadonly(owner,this.wellKnownSymbols.get("hasInstance")!);
+                    // AddRestrictedFunctionProperties(%Function.prototype%)
+                    // (ES2026 10.2.4): "caller" and "arguments" are accessors
+                    // whose getter and setter are both %ThrowTypeError%.
                     for(const name of runtimeFunctionRestrictedProperties){
-                        for(const mode of ["get","set"] as const){const accessor=this.newCell();this.publish(accessor,this.realmOperation(atom.realm??this.currentRealm,`legacy-function-accessor:${name as "caller"|"arguments"}:${mode}`));this.defineAccessor(owner,name,mode,accessor);}
+                        for(const mode of ["get","set"] as const){const accessor=this.newCell();this.publish(accessor,this.realmOperation(atom.realm??this.currentRealm,"throw-type-error"));this.defineAccessor(owner,name,mode,accessor);}
                         const presence=this.ownPresence(owner,name);presence.initial=true;this.publish(presence.enumerable,this.primitive(false));
                     }
                 }
@@ -9723,6 +9754,14 @@ class SourceValueFlow {
             this.sourceObjectOwners.add(prototypeOwner);this.markPropertyAlgorithm(prototypeOwner,"ordinary");
             this.copy(this.opaqueMutation,prototypeOwner.shape);this.publish(prototype,{tag:"object",owner:prototypeOwner});this.defineField(owner.fields,"prototype",prototype,false);
             if(owner.kind==="ordinary")this.defineField(prototypeOwner,"constructor",this.cell(node),false);
+        }
+        // A non-strict function that is a constructor owns the legacy
+        // "caller" and "arguments" accessors (non-enumerable, configurable),
+        // shared by every such function of the Realm, as the runtime installs
+        // them; %Function.prototype%'s own are %ThrowTypeError%.
+        if(legacyCallerReceiver(owner))for(const legacy of runtimeFunctionRestrictedProperties){
+            for(const mode of ["get","set"] as const){const accessor=this.newCell();this.publish(accessor,this.realmOperation(this.currentRealm,`legacy-function-accessor:${legacy as "caller"|"arguments"}:${mode}`));this.defineAccessor(owner.fields,legacy,mode,accessor);}
+            const presence=this.ownPresence(owner.fields,legacy);presence.initial=true;this.publish(presence.enumerable,this.primitive(false));
         }
         if (ts.isClassLike(node)) {
             const prototype: ObjectOwner = {fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.newCell()};
@@ -12184,8 +12223,9 @@ class SourceValueFlow {
                     }
                     if(atom.tag==="operation"&&atom.operation.startsWith("legacy-function-accessor:")){
                         // Function.prototype.caller/arguments read on non-strict normal
-                        // functions (caller: null or any non-strict function; arguments: an
-                        // arguments object or null) and throw TypeError on every other
+                        // functions (caller: null or any non-strict function; arguments: null or
+                        // a fresh arguments object of the receiver's active call) and throw
+                        // TypeError on every other
                         // receiver; neither runs user code.
                         const mode=atom.operation.slice(atom.operation.lastIndexOf(":")+1),caller=atom.operation.includes(":caller:"),handler=this.exceptionHandlers.get(node);
                         if(invocation.construct){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node));continue;}
@@ -12193,7 +12233,7 @@ class SourceValueFlow {
                         for(const target of invocation.receiver.values){
                             if(target.tag==="pending-source"||target.tag==="abrupt")continue;
                             const legacy=target.tag==="function"?legacyCallerReceiver(target.owner):target.tag==="unknown"||target.tag==="opaque-object"?null:false;
-                            if(legacy!==false){if(mode!=="get")this.publish(result,this.primitive(undefined));else{this.publish(result,this.primitive(null));if(!caller)this.publish(result,this.unknown);else this.copy(target.tag==="function"?this.legacyCallersOf(target.owner):this.stackCallers(node),result);}}
+                            if(legacy!==false){if(mode!=="get")this.publish(result,this.primitive(undefined));else{this.publish(result,this.primitive(null));if(!caller){if(target.tag==="function")this.copy(this.argumentsBinding(target.owner,true),result);else this.publish(result,this.unknown);}else this.copy(target.tag==="function"?this.legacyCallersOf(target.owner):this.stackCallers(node),result);}}
                             if(legacy!==true){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node,"TypeError",atom.realm));}
                         }
                         continue;
@@ -12513,7 +12553,7 @@ class SourceValueFlow {
                         // The activation edge and argument record are monotone
                         // and keyed by this callee and argument signature: one
                         // onActive rule per pair, not one per dispatch run.
-                        if(!handled(atom,signature+":active"))this.onActive(node,()=>{this.connectActivation(this.sourceActivation(node),atom.owner);if(this.hasInvocationTiming(node))this.publish(this.activationTiming(atom.owner),this.primitive(true));this.recordCallArguments(atom.owner,signature,argv,invocation.sequence,node);});
+                        if(!handled(atom,signature+":active"))this.onActive(node,()=>{this.connectActivation(this.sourceActivation(node),atom.owner);if(this.hasInvocationTiming(node))this.publish(this.activationTiming(atom.owner),this.primitive(true));this.recordCallArguments(atom.owner,signature,argv,invocation.sequence,node);this.recordCallSite(atom.owner,node);});
                         if (invocation.construct) {
                             const instance = this.owner(node);
                             this.markPropertyAlgorithm(instance,ts.isClassLike(atom.owner.definition)&&atom.owner.base?"opaque":"ordinary");
