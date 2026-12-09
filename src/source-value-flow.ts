@@ -1120,6 +1120,11 @@ class SourceValueFlow {
     private readonly projectedAtomPhases = new WeakMap<Atom,SourcePhaseSet>();
     private readonly phaseSetRoots = new Map<SourceProjectionPhase,SourcePhaseSet>();
     private readonly bindingDefaults = new Map<Cell,Map<Cell,Cell>>();
+    /** Cells a return projection rebuilds over one call's own inputs.
+     * A capture projection (a read's view at an earlier time) also replays
+     * the "projection" kind; the other kinds it follows through their copy
+     * edges, as replaying them under every capture constraint set costs more
+     * than it filters (conversions, guarded returns, typeof results). */
     private readonly returnTransforms = new Map<Cell,{kind:"projection"|"allocation"|"binding-read"|"conversion";inputs:readonly Cell[];evaluate:(inputs:readonly Cell[])=>Cell}>();
     private readonly normalResults = new Map<Cell, Atom>();
     private readonly exceptionHandlers = new Map<ts.Node, Cell>();
@@ -2126,7 +2131,7 @@ class SourceValueFlow {
     }
     private readonly guardedValues=new Map<Cell,Map<string,Cell>>();
     /** The value of input under guards: a cell holding input's facts once
-     * every guard condition admits its outcome. Registered as a projection
+     * every guard condition admits its outcome. Registered as a return transform
      * so a return projection rebuilds it over one call's own conditions. */
     private guardedValue(input:Cell,guards:readonly {condition:Cell;truthy:boolean}[]):Cell {
         let byGuards=this.guardedValues.get(input);
@@ -2138,7 +2143,7 @@ class SourceValueFlow {
         const target=result;
         let rule!:Rule;
         rule=this.rule([input,...guards.map(guard=>guard.condition)],()=>{if(this.guardsAllow(guards,rule))this.copy(input,target);});
-        this.returnTransforms.set(result,{kind:"projection",inputs:[input,...guards.map(guard=>guard.condition)],evaluate:inputs=>this.guardedValue(inputs[0]!,guards.map((guard,index)=>({condition:inputs[index+1]!,truthy:guard.truthy})))});
+        this.returnTransforms.set(result,{kind:"conversion",inputs:[input,...guards.map(guard=>guard.condition)],evaluate:inputs=>this.guardedValue(inputs[0]!,guards.map((guard,index)=>({condition:inputs[index+1]!,truthy:guard.truthy})))});
         return result;
     }
     private guardsAllow(guards: readonly {condition: Cell; truthy: boolean}[], rule: Rule): boolean {
@@ -10824,7 +10829,7 @@ class SourceValueFlow {
             for(const [mask,name]of [[KIND_UNDEFINED,"undefined"],[KIND_NULL|KIND_OBJECT,"object"],[KIND_BOOLEAN,"boolean"],[KIND_NUMBER,"number"],[KIND_BIGINT,"bigint"],[KIND_STRING,"string"],[KIND_SYMBOL,"symbol"],[KIND_FUNCTION,"function"]] as const)
                 if(kinds&mask)this.publish(result,this.text(name));
         });
-        this.returnTransforms.set(result,{kind:"projection",inputs:[operand],evaluate:inputs=>this.typeofValue(inputs[0]!)});
+        this.returnTransforms.set(result,{kind:"conversion",inputs:[operand],evaluate:inputs=>this.typeofValue(inputs[0]!)});
         return result;
     }
     private readonly narrowedValues=new Map<Cell,Map<ReadonlySet<string>,Map<string,Cell>>>();
@@ -10837,7 +10842,7 @@ class SourceValueFlow {
         let result=byGuards.get(key);if(result)return result;
         result=this.newCell();byGuards.set(key,result);
         this.narrowByType(source,result,names,guards);
-        this.returnTransforms.set(result,{kind:"projection",inputs:[source,...guards.map(guard=>guard.callee)],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:guards[index]!.definition})))});
+        this.returnTransforms.set(result,{kind:"conversion",inputs:[source,...guards.map(guard=>guard.callee)],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:guards[index]!.definition})))});
         return result;
     }
     private narrowByType(source:Cell,target:Cell,names:ReadonlySet<string>,guards:readonly {callee:Cell;definition:ts.FunctionDeclaration}[]=[]):void {
@@ -11045,7 +11050,7 @@ class SourceValueFlow {
         if (ts.isTypeOfExpression(node)) {
             const operand=this.cell(node.expression);
             this.copy(this.typeofValue(operand),result);
-            this.returnTransforms.set(result,{kind:"projection",inputs:[operand],evaluate:inputs=>this.typeofValue(inputs[0]!)});
+            this.returnTransforms.set(result,{kind:"conversion",inputs:[operand],evaluate:inputs=>this.typeofValue(inputs[0]!)});
             return;
         }
         if (ts.isRegularExpressionLiteral(node)) {
@@ -11073,7 +11078,7 @@ class SourceValueFlow {
                 const callees=typeNames.guards.map(guard=>this.cell(guard.call.expression));
                 this.narrowByType(result,narrowed,names,callees.map((callee,index)=>({callee,definition:definitions[index]!})));
                 // A return projection narrows each call's own read.
-                this.returnTransforms.set(narrowed,{kind:"projection",inputs:[result,...callees],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:definitions[index]!})))});
+                this.returnTransforms.set(narrowed,{kind:"conversion",inputs:[result,...callees],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:definitions[index]!})))});
             }
             const binding=this.binding(node);
             if(ambient){let absence!:Rule;absence=this.rule([binding],()=>{
