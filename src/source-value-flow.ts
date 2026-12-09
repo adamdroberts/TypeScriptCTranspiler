@@ -630,7 +630,7 @@ interface SourceCollectionRecord {readonly kind:CollectionKind;readonly entries:
 interface SourceSetLikeRecord {readonly object:Cell;readonly size:Cell;readonly has:Cell;readonly keys:Cell;readonly normal:Cell;}
 interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node;keys:Cell}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
 interface SourcePrivateSlot {readonly kind:"field"|"method"|"accessor";readonly value:Cell;readonly get:Cell;readonly set:Cell;}
-interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node}; iterated?:{iterator:Cell;next:Cell}; }
+interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
 interface SourceDescriptorRecord {readonly normal:Cell;readonly fields:Map<string,{present:Cell;value:Cell}>;}
 interface SourceJSONRecord {readonly value:Atom;readonly children:Map<string,SourceJSONRecord>;readonly source:string|null;readonly array:boolean;}
 interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly sequence:ArgumentSequence|null;readonly context:ts.Node;}
@@ -5241,7 +5241,7 @@ class SourceValueFlow {
                         }
                     }else mask|=KIND_STRING;
                 }else if(atom.tag==="unknown"||atom.tag==="pending-source")mask|=KIND_ALL;
-                else if(atom.tag==="function"||atom.tag==="bound"||atom.tag==="promise-resolver"||atom.tag==="operation"||atom.tag==="intrinsic"&&(atom.domain==="constructor"||atom.domain==="prototype"&&atom.kind==="ordinary")||atom.tag==="builtin"&&atom.normalResult!=="not-callable")mask|=KIND_FUNCTION;
+                else if(atom.tag==="function"||atom.tag==="bound"||atom.tag==="promise-resolver"||atom.tag==="operation"||atom.tag==="intrinsic"&&(atom.domain==="constructor"||atom.domain==="prototype"&&atom.kind==="ordinary")||atom.tag==="builtin"&&atom.normalResult!=="not-callable"||atom.tag==="object"&&atom.owner.proxy?.callable)mask|=KIND_FUNCTION;
                 else mask|=KIND_OBJECT;
             }
             kinds.set(task.cell,mask);
@@ -5860,21 +5860,30 @@ class SourceValueFlow {
         // ProxyCreate throws unless both operands are Objects, so the Proxy
         // records only their Object values: a primitive never becomes its
         // target or handler.
-        const objectsOf=(input:Cell):Cell=>{
+        const objectsOf=(input:Cell,mask:number):Cell=>{
             const objects=this.newCell(),singles=new Map<Atom,Cell>();
             this.rule([input],()=>{for(const atom of input.values){
                 if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
                 let single=singles.get(atom);if(!single){single=this.newCell();singles.set(atom,single);this.publish(single,atom);}
-                if(this.primitiveKinds(single)&(KIND_OBJECT|KIND_FUNCTION))this.publish(objects,atom);
+                if(this.primitiveKinds(single)&mask)this.publish(objects,atom);
             }});
             return objects;
         };
-        const result=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),proxy:{target:objectsOf(target),handler:objectsOf(handler),context}};
+        // ProxyCreate gives the Proxy [[Call]] exactly when its target is
+        // callable (ES2026 10.5.15 steps 6-7), and `typeof` and IsCallable
+        // read that slot: one owner stands for the Proxies over callable
+        // targets and one for the others, each holding only those targets.
+        const result=this.newCell(),handlers=objectsOf(handler,KIND_OBJECT|KIND_FUNCTION);
         // A revocable Proxy's revoke sets [[ProxyHandler]] to null, after
         // which every internal method throws a TypeError: its handler may be
         // null, whose trap reads throw there.
-        if(revocable)this.publish(owner.proxy!.handler,this.primitive(null));
-        calls.set(key,result);this.ownerCreations.set(owner,context);this.sourceObjectOwners.add(owner);this.ownerMutation(owner);this.markPropertyAlgorithm(owner,"opaque");
+        if(revocable)this.publish(handlers,this.primitive(null));
+        const owners=([false,true] as const).map(callable=>{
+            const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),proxy:{target:objectsOf(target,callable?KIND_FUNCTION:KIND_OBJECT),handler:handlers,context,callable}};
+            this.ownerCreations.set(owner,context);this.sourceObjectOwners.add(owner);this.ownerMutation(owner);this.markPropertyAlgorithm(owner,"opaque");
+            return owner;
+        });
+        calls.set(key,result);
         if(!this.proxyCreated){this.proxyCreated=true;for(const pending of this.pendingProxyMethods.splice(0))this.installProxyInternalMethod(pending.objects,pending.traps,pending.context,pending.chain);}
         this.returnTransforms.set(result,{kind:"allocation",inputs:[target,handler],evaluate:inputs=>this.proxyCreate(inputs[0]!,inputs[1]!,context,revocable)});
         const fail=()=>{this.publish(result,this.abrupt);const caught=this.exceptionHandlers.get(context);if(caught)this.publish(caught,this.nativeException(context,"TypeError"));};
@@ -5890,7 +5899,10 @@ class SourceValueFlow {
             if(targets&KIND_PRIMITIVE)fail();
             if(!(targets&objects))return;
             if(handlers&KIND_PRIMITIVE)fail();
-            if(handlers&objects)this.publish(result,{tag:"object",owner});
+            if(handlers&objects){
+                if(targets&KIND_OBJECT)this.publish(result,{tag:"object",owner:owners[0]!});
+                if(targets&KIND_FUNCTION)this.publish(result,{tag:"object",owner:owners[1]!});
+            }
         });
         return result;
     }
