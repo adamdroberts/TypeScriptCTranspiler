@@ -3113,8 +3113,9 @@ class SourceValueFlow {
         // composition of phases (an accumulator such as `trace += x` read in
         // many callbacks, each read re-projecting the others' views) would
         // otherwise make one view per set of phases. A phase only filters, so
-        // the view under fewer phases, or the operation itself, over-approximates.
-        if(constraints.phases.length>1)return atom;
+        // the view under the current read's phase alone over-approximates
+        // the composition, and there is one such view per phase.
+        if(constraints.phases.length>1)constraints=this.captureConstraintSet([constraints.phases[0]!]);
         let views=this.capturedAtoms.get(source);if(!views){views=new Map();this.capturedAtoms.set(source,views);}
         let projected=views.get(constraints);
         if(!projected){
