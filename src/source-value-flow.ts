@@ -2124,6 +2124,23 @@ class SourceValueFlow {
         }
         return known.get(root)?.values ?? [];
     }
+    private readonly guardedValues=new Map<Cell,Map<string,Cell>>();
+    /** The value of input under guards: a cell holding input's facts once
+     * every guard condition admits its outcome. Registered as a projection
+     * so a return projection rebuilds it over one call's own conditions. */
+    private guardedValue(input:Cell,guards:readonly {condition:Cell;truthy:boolean}[]):Cell {
+        let byGuards=this.guardedValues.get(input);
+        if(!byGuards){byGuards=new Map();this.guardedValues.set(input,byGuards);}
+        const key=guards.map(guard=>`${guard.condition.id}:${guard.truthy?1:0}`).join(",");
+        let result=byGuards.get(key);
+        if(result)return result;
+        result=this.newCell();byGuards.set(key,result);
+        const target=result;
+        let rule!:Rule;
+        rule=this.rule([input,...guards.map(guard=>guard.condition)],()=>{if(this.guardsAllow(guards,rule))this.copy(input,target);});
+        this.returnTransforms.set(result,{kind:"projection",inputs:[input,...guards.map(guard=>guard.condition)],evaluate:inputs=>this.guardedValue(inputs[0]!,guards.map((guard,index)=>({condition:inputs[index+1]!,truthy:guard.truthy})))});
+        return result;
+    }
     private guardsAllow(guards: readonly {condition: Cell; truthy: boolean}[], rule: Rule): boolean {
         for (const guard of guards) {
             this.watchText(rule,guard.condition);
@@ -4738,6 +4755,7 @@ class SourceValueFlow {
         if (!conversions) {conversions = new Map(); contexts.set(context, conversions);}
         const previous = conversions.get(hint); if (previous) return previous;
         const result = this.newCell(); conversions.set(hint, result);
+        this.returnTransforms.set(result,{kind:"conversion",inputs:[source],evaluate:inputs=>this.primitiveConversion(inputs[0]!,context,hint)});
         const replayed = this.replayDepth > 0;
         const selected = new Set<Atom>();
         let rule!: Rule;
@@ -9768,16 +9786,14 @@ class SourceValueFlow {
         else if (node.body) {
             const completion = owner.completion = functionBodyCompletions(node.body);
             if (!completion.complete) {this.publish(owner.returns, this.unknown); this.publish(owner.throws, this.unknown);}
+            // A guarded return value reaches the result through a cell that
+            // a return projection rebuilds over each invocation's own
+            // condition values, so one invocation's taken branch does not
+            // return for every other one.
             for (const value of completion.returns) {
                 if (value) {
                     const input=this.cell(value),guards=this.guards(value);
-                    if(!guards.length)this.copy(input,owner.returns);
-                    else {
-                        let rule!:Rule;
-                        rule=this.rule([input,...guards.map(guard=>guard.condition)],()=>{
-                            if(this.guardsAllow(guards,rule))this.copy(input,owner.returns);
-                        });
-                    }
+                    this.copy(guards.length?this.guardedValue(input,guards):input,owner.returns);
                 }
                 else this.publish(owner.returns, this.primitive(undefined));
             }
@@ -10790,6 +10806,39 @@ class SourceValueFlow {
      * unknown or native object may be the host's [[IsHTMLDDA]] object, whose
      * typeof is "undefined" (B.3.6), so "undefined" keeps it. */
     private readonly narrowedReads=new WeakMap<Cell,Cell>();
+    private readonly typeofValues=new Map<Cell,Cell>();
+    /** The type names `typeof` yields for operand's values, one cell per
+     * operand so a return projection rebuilds it on each call's operand. */
+    private typeofValue(operand:Cell):Cell {
+        const prior=this.typeofValues.get(operand);if(prior)return prior;
+        const result=this.newCell();this.typeofValues.set(operand,result);
+        let rule!:Rule;
+        rule=this.rule([operand],()=>{
+            this.watchText(rule,operand);
+            // typeof GetValue(reference): an operand that completes
+            // abruptly (a member read of an unresolvable base) completes
+            // the typeof expression abruptly; it never yields a type name.
+            if(operand.values.has(this.abrupt))this.publish(result,this.abrupt);
+            const kinds=this.primitiveKinds(operand);
+            for(const [mask,name]of [[KIND_UNDEFINED,"undefined"],[KIND_NULL|KIND_OBJECT,"object"],[KIND_BOOLEAN,"boolean"],[KIND_NUMBER,"number"],[KIND_BIGINT,"bigint"],[KIND_STRING,"string"],[KIND_SYMBOL,"symbol"],[KIND_FUNCTION,"function"]] as const)
+                if(kinds&mask)this.publish(result,this.text(name));
+        });
+        this.returnTransforms.set(result,{kind:"projection",inputs:[operand],evaluate:inputs=>this.typeofValue(inputs[0]!)});
+        return result;
+    }
+    private readonly narrowedValues=new Map<Cell,Map<ReadonlySet<string>,Map<string,Cell>>>();
+    /** source narrowed to the types names lists, under the same predicate
+     * guards; one cell per input, type set and callee cells. */
+    private narrowedValue(source:Cell,names:ReadonlySet<string>,guards:readonly {callee:Cell;definition:ts.FunctionDeclaration}[]):Cell {
+        let byNames=this.narrowedValues.get(source);if(!byNames){byNames=new Map();this.narrowedValues.set(source,byNames);}
+        let byGuards=byNames.get(names);if(!byGuards){byGuards=new Map();byNames.set(names,byGuards);}
+        const key=guards.map(guard=>guard.callee.id).join(",");
+        let result=byGuards.get(key);if(result)return result;
+        result=this.newCell();byGuards.set(key,result);
+        this.narrowByType(source,result,names,guards);
+        this.returnTransforms.set(result,{kind:"projection",inputs:[source,...guards.map(guard=>guard.callee)],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:guards[index]!.definition})))});
+        return result;
+    }
     private narrowByType(source:Cell,target:Cell,names:ReadonlySet<string>,guards:readonly {callee:Cell;definition:ts.FunctionDeclaration}[]=[]):void {
         const split=names.has("null")||names.has(SPLIT_WITHOUT_NULL),selected=new Set<Atom>(),passed=new Set<Atom>();this.narrowedReads.set(target,source);
         this.rule([source,...guards.map(guard=>guard.callee)],()=>{
@@ -10993,17 +11042,9 @@ class SourceValueFlow {
         }
         if (ts.isVoidExpression(node)) { this.publish(result, this.primitive(undefined)); return; }
         if (ts.isTypeOfExpression(node)) {
-            const operand=this.cell(node.expression);let rule!:Rule;
-            rule=this.rule([operand],()=>{
-                this.watchText(rule,operand);
-                // typeof GetValue(reference): an operand that completes
-                // abruptly (a member read of an unresolvable base) completes
-                // the typeof expression abruptly; it never yields a type name.
-                if(operand.values.has(this.abrupt))this.publish(result,this.abrupt);
-                const kinds=this.primitiveKinds(operand);
-                for(const [mask,name]of [[KIND_UNDEFINED,"undefined"],[KIND_NULL|KIND_OBJECT,"object"],[KIND_BOOLEAN,"boolean"],[KIND_NUMBER,"number"],[KIND_BIGINT,"bigint"],[KIND_STRING,"string"],[KIND_SYMBOL,"symbol"],[KIND_FUNCTION,"function"]] as const)
-                    if(kinds&mask)this.publish(result,this.text(name));
-            });
+            const operand=this.cell(node.expression);
+            this.copy(this.typeofValue(operand),result);
+            this.returnTransforms.set(result,{kind:"projection",inputs:[operand],evaluate:inputs=>this.typeofValue(inputs[0]!)});
             return;
         }
         if (ts.isRegularExpressionLiteral(node)) {
@@ -11025,7 +11066,14 @@ class SourceValueFlow {
             const refined=ambient?null:this.strictEqualityRefinement(node);
             if(refined){for(const atom of refined)this.publish(result,atom);return;}
             const typeNames=ambient?null:this.typeofRefinement(node);
-            if(typeNames){const narrowed=result;result=this.newCell();this.narrowByType(result,narrowed,typeNames.names,typeNames.guards.map(guard=>({callee:this.cell(guard.call.expression),definition:guard.definition})));}
+            if(typeNames){
+                const narrowed=result,names=typeNames.names,definitions=typeNames.guards.map(guard=>guard.definition);
+                result=this.newCell();
+                const callees=typeNames.guards.map(guard=>this.cell(guard.call.expression));
+                this.narrowByType(result,narrowed,names,callees.map((callee,index)=>({callee,definition:definitions[index]!})));
+                // A return projection narrows each call's own read.
+                this.returnTransforms.set(narrowed,{kind:"projection",inputs:[result,...callees],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:definitions[index]!})))});
+            }
             const binding=this.binding(node);
             if(ambient){let absence!:Rule;absence=this.rule([binding],()=>{
                 if(!this.presenceClosed){this.presenceRules.add(absence);return;}
