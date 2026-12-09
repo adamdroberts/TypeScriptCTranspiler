@@ -2129,6 +2129,7 @@ class SourceValueFlow {
         }
         return known.get(root)?.values ?? [];
     }
+    private readonly constructedPrototypeLinks=new WeakMap<ObjectOwner,Set<Cell>>();
     private readonly guardedValues=new Map<Cell,Map<string,Cell>>();
     /** The value of input under guards: a cell holding input's facts once
      * every guard condition admits its outcome. Registered as a return transform
@@ -12303,11 +12304,16 @@ class SourceValueFlow {
                                 owner.nativeInstance??=atom.name;owner.prototype??=this.newCell();
                                 const distinct=invocation.construct&&invocation.newTarget&&invocation.newTarget!==invocation.target;
                                 const own=this.property(this.atomCell(atom),"prototype",node),prototype=distinct?this.property(invocation.newTarget!,"prototype",node):own,linked=owner.prototype;
-                                this.rule([prototype],()=>{for(const value of prototype.values){
-                                    if(value.tag==="abrupt"||value.tag==="pending-source")continue;
-                                    if(this.ordinaryOwner(value)||value.tag==="unknown"||value.tag==="opaque-object")this.publish(linked,value);
-                                    else this.copy(own,linked);
-                                }});
+                                // The dispatch re-runs as its inputs grow; the
+                                // link from one prototype cell is made once.
+                                let links=this.constructedPrototypeLinks.get(owner);if(!links){links=new Set();this.constructedPrototypeLinks.set(owner,links);}
+                                if(!links.has(prototype)){links.add(prototype);
+                                    this.rule([prototype],()=>{for(const value of prototype.values){
+                                        if(value.tag==="abrupt"||value.tag==="pending-source")continue;
+                                        if(this.ordinaryOwner(value)||value.tag==="unknown"||value.tag==="opaque-object")this.publish(linked,value);
+                                        else this.copy(own,linked);
+                                    }});
+                                }
                             }
                         }
                         this.publish(result!,{tag:"object",owner});
