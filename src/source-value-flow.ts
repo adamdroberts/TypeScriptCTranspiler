@@ -13019,8 +13019,16 @@ class SourceValueFlow {
                                         for(const origins of [...(this.evaluationOrigins.get(contextKey)??[]),...(this.evaluationOrigins.get(sharedKey)??[])])
                                             this.copy(this.executionOrigins(node),origins);
                                     });
-                                    if (!generated.length) this.publish(result!,this.pendingSource);
-                                    if (this.invalidEvaluations.has(contextKey)||this.invalidEvaluations.has(sharedKey)) {
+                                    const invalid=this.invalidEvaluations.has(contextKey)||this.invalidEvaluations.has(sharedKey);
+                                    if (!generated.length) {
+                                        this.publish(result!,this.pendingSource);
+                                        // A source not yet generated may parse or not and may
+                                        // throw: its completion, normal or abrupt, is pending,
+                                        // so a handler waits on it as a guard on the result does.
+                                        const handler=this.exceptionHandlers.get(node);
+                                        if(handler&&!invalid)this.onActive(node,()=>this.publish(handler,this.pendingSource));
+                                    }
+                                    if (invalid) {
                                         // PerformEval step: an eval code that fails to parse
                                         // throws a SyntaxError before any evaluation.
                                         const handler = this.exceptionHandlers.get(node);
