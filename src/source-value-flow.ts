@@ -925,6 +925,25 @@ let sourceAnalysisWarned=false;
 export function setSourceAnalysisWarningWriter(writer:((message:string)=>void)|undefined):void {
     sourceAnalysisWarningWriter=writer;sourceAnalysisWarned=false;
 }
+/** The names a Script's top-level let, const and class declarations bind in
+ * its Realm's global declarative record (LexicallyDeclaredNames of the
+ * ScriptBody, GlobalDeclarationInstantiation, ES2026 16.1.7). */
+function scriptLexicalDeclarationNames(source:ts.SourceFile):string[] {
+    const names:string[]=[];
+    for (const statement of source.statements) {
+        if (ts.isClassDeclaration(statement) && statement.name) names.push(statement.name.text);
+        if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.BlockScoped)) continue;
+        for (const declaration of statement.declarationList.declarations) {
+            const pending: ts.BindingName[] = [declaration.name];
+            while (pending.length) {
+                const name = pending.pop()!;
+                if (ts.isIdentifier(name)) names.push(name.text);
+                else for (const element of name.elements) if (!ts.isOmittedExpression(element)) pending.push(element.name);
+            }
+        }
+    }
+    return names;
+}
 function reportSourceAnalysisExhaustion(message:string):void {
     if(sourceAnalysisWarned)return;sourceAnalysisWarned=true;
     (sourceAnalysisWarningWriter??(text=>process.stderr.write(text)))(message);
@@ -1155,6 +1174,11 @@ class SourceValueFlow {
     private readonly fsModules = new Map<string,{value:Cell;owner:ObjectOwner}>();
     private readonly fsExportValues = new Map<string,Cell>();
     private readonly globalLexicals = new Map<string,{value:Cell;mutable:boolean}>();
+    /** Reads of a global var or unresolved global name, by name, and the
+     * Script evaluations in the current Realm that declare a global lexical
+     * of that name: each pair is linked by shadowGlobalRead. */
+    private readonly shadowableGlobalReads = new Map<string,{node:ts.Identifier;result:Cell}[]>();
+    private readonly shadowingScriptCallers = new Map<string,ts.Node[]>();
     /** Names a generated Script declares with let, const or class at its top
      * level: in a Realm such a Script runs in, they are that Realm's global
      * lexical bindings, not its global object's properties. */
@@ -1534,18 +1558,7 @@ class SourceValueFlow {
             }
             const file = entry.entry ? program.getSourceFile(path.resolve(entry.entry)) : undefined;
             if (!file) continue;
-            if (entry.kind === "script") for (const statement of file.statements) {
-                if (ts.isClassDeclaration(statement) && statement.name) this.scriptLexicalNames.add(statement.name.text);
-                if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.BlockScoped)) continue;
-                for (const declaration of statement.declarationList.declarations) {
-                    const pending: ts.BindingName[] = [declaration.name];
-                    while (pending.length) {
-                        const name = pending.pop()!;
-                        if (ts.isIdentifier(name)) this.scriptLexicalNames.add(name.text);
-                        else for (const element of name.elements) if (!ts.isOmittedExpression(element)) pending.push(element.name);
-                    }
-                }
-            }
+            if (entry.kind === "script") for (const name of scriptLexicalDeclarationNames(file)) this.scriptLexicalNames.add(name);
             if (entry.kind === "direct" || entry.kind === "indirect" || entry.kind === "script") {
                 const environment: EvaluationEnvironment = {source:file,direct:entry.kind === "direct",...(entry.kind === "script"?{script:true}:{}),realms:this.newCell(),callers:new Map(),references:new Map(),declarations:new Map()};
                 this.evaluationEnvironments.set(file,environment);
@@ -3692,6 +3705,10 @@ class SourceValueFlow {
             if(environment.direct!==direct||!!environment.script!==script)continue;
             if(script)this.instantiateScriptDeclarations(environment.source);
             if(!this.connectGeneratedEnvironment(environment,caller,realm))continue;
+            if(script&&realm===this.currentRealm)for(const name of scriptLexicalDeclarationNames(environment.source)){
+                let callers=this.shadowingScriptCallers.get(name);if(!callers){callers=[];this.shadowingScriptCallers.set(name,callers);}callers.push(caller);
+                for(const read of this.shadowableGlobalReads.get(name)??[])this.shadowGlobalRead(read,caller,name);
+            }
             if(direct&&isStrictCodeContext(caller))continue;
             for(const[name,declaration]of environment.declarations){
                 const binding=declaration.annexB?this.annexBVarBinding(declaration.node)??this.binding(declaration.node):this.binding(declaration.node);
@@ -11231,6 +11248,18 @@ class SourceValueFlow {
             const location=activation&&declaration&&!this.repeatedActivationContext(node)&&
                 [...this.bindingWriteSites.get(symbol!)??[]].some(([site,leaves])=>this.enclosingActivation(site)===activation&&!this.repeatedActivationContext(site)&&[...leaves.values()].some(event=>this.readBeforeWrite(node,site,event.reference)))?binding:undefined;
             this.copy(this.captureRead(this.bindingRead(binding,node),node,false,location),result);
+            // A global var or function that a Script's lexical declaration
+            // may shadow: an eval-declared var is a deletable global object
+            // property, so a later Script's `let`/`const`/`class` of the name
+            // is admitted (GlobalDeclarationInstantiation, ES2026 16.1.7) and
+            // ResolveBinding then finds the declarative record first. Each
+            // evaluation of such a Script reaches this read unless the read
+            // provably runs before it (shadowGlobalRead).
+            if(!this.evaluationGlobalTargets.has(node)&&(ambient||this.globalVarScoped(node))){
+                const read={node,result};
+                let reads=this.shadowableGlobalReads.get(node.text);if(!reads){reads=[];this.shadowableGlobalReads.set(node.text,reads);}reads.push(read);
+                for(const caller of this.shadowingScriptCallers.get(node.text)??[])this.shadowGlobalRead(read,caller,node.text);
+            }
             if (this.bindingMayBeUninitialized(node)) this.publish(result,this.primitive(undefined));
             for (const base of this.withBindingObjects(node)) this.copy(this.property(base, node.text, node), result);
             if (ambient && !this.evaluationGlobalTargets.has(node) && !this.evaluationEnvironments.has(this.sourceFile(node)) && !this.globalLexicals.has(node.text)) {
@@ -13312,6 +13341,25 @@ class SourceValueFlow {
      * the external binding to treat as an input otherwise, or null when the
      * name has a source (a write, a declaration, an eval's declaration or a
      * caller environment) or the code never runs. */
+    /** A read sees the global lexical a Script evaluated at `caller`
+     * declares unless it runs before that evaluation: in the same source and
+     * activation, earlier in evaluation order (as for an eval declaration,
+     * evaluationDeclarationUnavailable). */
+    private shadowGlobalRead(read:{node:ts.Identifier;result:Cell},caller:ts.Node,name:string):void {
+        if(this.sourceFile(caller)===this.sourceFile(read.node)&&this.enclosingActivation(caller)===this.enclosingActivation(read.node)&&this.evaluationOrder.before(read.node,caller))return;
+        this.copy(this.realmLexical(this.currentRealm,name),read.result);
+    }
+    /** Whether every declaration of the name `node` reads is var-scoped
+     * at the top level of a Script or eval code (a var or a function
+     * declaration outside any function): a global object property. */
+    private globalVarScoped(node:ts.Identifier):boolean {
+        const declarations=this.bindingSymbol(node)?.declarations??[];
+        return declarations.length>0&&declarations.every(declaration=>{
+            if(ts.isFunctionDeclaration(declaration))return ts.isSourceFile(declaration.parent);
+            if(!ts.isVariableDeclaration(declaration)||!ts.isVariableDeclarationList(declaration.parent)||(declaration.parent.flags&ts.NodeFlags.BlockScoped))return false;
+            return !this.enclosingActivation(declaration)&&!ts.isExternalModule(declaration.getSourceFile());
+        });
+    }
     private absentAmbientReference(node:ts.Identifier,cell:Cell):Cell|"unresolvable"|null {
         const origins=this.sourceOrigins.get(this.sourceFile(node));
         if(origins&&!origins.values.nonempty)return null;
