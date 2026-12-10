@@ -964,6 +964,18 @@ function functionNode(node: ts.Node): node is FunctionNode {
 function callableDefinition(node: ts.Node): node is CallableDefinition {
     return functionNode(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node);
 }
+/** Whether `read` of `key` on `atom` publishes values fixed by the atom and
+ * key alone, watching no cell: a String's length or one of its own indices,
+ * a completion marker, or a nullish base (which throws). */
+function constantRead(atom:Atom,key:SourcePropertyKey):boolean {
+    if(atom.tag==="abrupt"||atom.tag==="pending-source")return true;
+    if(atom.tag!=="primitive")return false;
+    if(atom.value===null||atom.value===undefined)return true;
+    if(typeof atom.value!=="string"||typeof key!=="string")return false;
+    if(key==="length")return true;
+    const index=Number(key);
+    return Number.isSafeInteger(index)&&index>=0&&String(index)===key&&index<atom.value.length;
+}
 /** Non-strict normal functions: the only receivers on which
  * Function.prototype.caller/arguments read instead of throwing. */
 function legacyCallerReceiver(owner: FunctionOwner): boolean {
@@ -2757,6 +2769,14 @@ class SourceValueFlow {
         }});
         return {visit,thrown};
     }
+    /** Whether a builtin's receiver and arguments hold only native values
+     * and primitives (no program object, function or unknown code's value):
+     * whatever it returns from them is then itself a native value. */
+    private nativeOnlyInputs(receiver:Cell,args:readonly Cell[]|null):boolean {
+        if(args===null)return false;
+        const native=(atom:Atom)=>atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="abrupt"||atom.tag==="pending-source"||(atom.tag==="unknown"&&!!atom.native);
+        return [receiver,...args].every(cell=>[...cell.values].every(native));
+    }
     private escapeUnknownCode(context:ts.Node):Cell {
         context=this.escapeContext(context);
         let cell=this.escapeUnknownCodeCells.get(context);if(!cell){cell=this.newCell();this.escapeUnknownCodeCells.set(context,cell);}
@@ -4123,7 +4143,9 @@ class SourceValueFlow {
                 else if(Number(key)<text.length){this.publish(value,this.primitive(text[Number(key)]));this.defineField(owner,key,value,true);this.markReadonly(owner,key);}
                 else this.publish(this.presence(owner,key),this.primitive(false));
             }
-            if(state.unresolved){this.publish(value,this.unknown);this.copy(value,this.field(owner,key));this.publish(this.presence(owner,key),this.primitive(true));this.publish(this.presence(owner,key),this.primitive(false));}
+            // An unresolved text still gives a String wrapper a Number
+            // "length" and one-code-unit index Strings (10.4.3.5).
+            if(state.unresolved){this.publish(value,key==="length"?this.nonStringKinds(KIND_NUMBER):this.unknownString);this.copy(value,this.field(owner,key));this.publish(this.presence(owner,key),this.primitive(true));this.publish(this.presence(owner,key),this.primitive(false));}
         });
     }
     private ownerKeys(owner:ObjectOwner,rule:Rule):(SourcePropertyKey|null)[]|null|undefined {
@@ -4859,7 +4881,11 @@ class SourceValueFlow {
                     if (visited.has(current)) continue; visited.add(current);
                     this.watch(rule, current.shape);
                     ready &&= this.definitionsReady(current, rule);
-                    opaque ||= this.opaqueShape(current,context);
+                    // Only unknown code makes the lookup opaque. A native's
+                    // mutation (native origins) stores native values or
+                    // program values that escaped to it, so the method found
+                    // is a native conversion or runs through its escape.
+                    if (!opaque && this.opaqueShape(current,context)) { if (this.opaqueShape(current,context,false,true)) opaque = true; else nativeParent = true; }
                     if (current.prototype) {
                         this.watch(rule, current.prototype);
                         ready &&= current.prototype.values.nonempty;
@@ -4886,7 +4912,7 @@ class SourceValueFlow {
                 // methods: some primitive of the hinted kind, without effects.
                 if (nativeParent) {
                     this.nativePrimitive(result, hint);
-                    const handler = this.exceptionHandlers.get(context); if (handler) this.publish(handler, this.unknown);
+                    const handler = this.exceptionHandlers.get(context); if (handler) {this.publish(handler, context ? this.nativeException(context) : this.nativeUnknown); this.copy(this.nativeThrown, handler);}
                 }
                 if (!ready || selected.has(atom)) continue;
                 selected.add(atom);
@@ -8096,15 +8122,17 @@ class SourceValueFlow {
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
             const owner=this.ordinaryOwner(atom),boxed=owner?.boxed?.get(kind!),kinds=this.primitiveKinds(cell(atom));
             if(boxed)this.copy(boxed,payload);else if(!(kinds&~mask))this.publish(payload,atom);
-            // thisNumberValue and its kin on a native value read its internal
-            // slot (a wrapper of the method's kind) or throw a TypeError; they
-            // run no code.
-            else if(this.isNativeValue(atom)){
+            // thisNumberValue and its kin read the receiver's internal slot
+            // (a wrapper of the method's kind) or throw a TypeError; they run
+            // no code on any receiver, a native value or one unknown code
+            // made (ES2026 21.1.3 thisNumberValue, 22.1.3 thisStringValue,
+            // 20.3.3 thisBooleanValue, 21.2.3 thisBigIntValue, 20.4.3
+            // thisSymbolValue).
+            else if(this.isNativeValue(atom)||atom.tag==="unknown"||atom.tag==="opaque-object"){
                 if(kind==="boolean"){this.publish(payload,this.primitive(true));this.publish(payload,this.primitive(false));}
                 else this.publish(payload,kind==="string"?this.unknownString:this.nonStringKinds(mask));
                 this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));
             }
-            else if(atom.tag==="unknown"||atom.tag==="opaque-object"){this.publish(result,this.unknown);this.activateOpaqueEffect(context);}
             else {this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context));}
         }});
         if(role==="primitive-value")this.copy(payload,result);
@@ -8811,7 +8839,11 @@ class SourceValueFlow {
                 for(const key of own?.named??[])add(key);
             }
             const names=this.ownerKeys(owner,rule);
-            if(names===null){opaque=true;generic=true;}
+            // A String wrapper whose text is not proven still owns only its
+            // index keys (one-code-unit Strings), "length" and the members
+            // the program gave it (10.4.3): unknown indices, not unknown code.
+            if(names===null&&this.primitiveStringFields.has(owner)){unknownKeys=true;locations.add(this.stringIndexValues());add("length");}
+            else if(names===null){opaque=true;generic=true;}
             else if(names===undefined)unresolved=true;
             for(const key of names??[...owner.fields.keys(),...owner.accessors.keys()])add(key);
             const location=this.unknownPropertyLocations.get(owner);if(location)locations.add(location.value);
@@ -8843,7 +8875,19 @@ class SourceValueFlow {
         const role=ownOnly+":"+receiver.id,prior=roles.get(role);if(prior)return prior;
         const result = this.newCell();roles.set(role,result);
         this.returnTransforms.set(result,{kind:"projection",inputs:[base,receiver],evaluate:inputs=>this.property(inputs[0]!,key,context,ownOnly,inputs[1]!)});
-        const rule = this.rule([base], () => { for (const atom of base.values) this.read(atom, receiver, key, result, context && this.exceptionHandlers.get(context), rule, context,ownOnly); });
+        // Each base value is read by its own rule, which watches only what
+        // that value's read depends on: the base's growth reads only the new
+        // values, and a dependency's change re-reads only the values that
+        // watch it. One rule over every value re-read all of them whenever
+        // any grew, quadratic in a base that accumulates values. A read whose
+        // result is fixed by the value and key alone needs no rule.
+        const started=new Set<Atom>();
+        this.rule([base], () => { for (const atom of base.values) {
+            if(started.has(atom))continue;started.add(atom);
+            if(constantRead(atom,key)){this.read(atom, receiver, key, result, context && this.exceptionHandlers.get(context), undefined, context,ownOnly);continue;}
+            let each!:Rule;
+            each=this.rule([],()=>this.read(atom, receiver, key, result, context && this.exceptionHandlers.get(context), each, context,ownOnly));
+        } });
         return result;
     }
     private instanceofSource(value:Cell,target:Cell,context:ts.Node):Cell {
@@ -9602,15 +9646,22 @@ class SourceValueFlow {
                 !(typeof key === "string" && (runtimeObjectPrototypeMethods.has(key) || key === "constructor" ||
                     current.normalResult !== "not-callable" && (runtimeFunctionPrototypeMethods.has(key) || runtimeFunctionRestrictedProperties.includes(key))))) {
                 // The original member is itself native; a value a program stored
-                // there is a separate fact of the field.
-                this.publish(result, this.nativeUnknown); if (handler) this.publish(handler, this.unknown);
+                // there is a separate fact of the field. A native getter throws
+                // a native error or what a program callable it reaches throws:
+                // every such callable is called through an escape, whose thrown
+                // values reach nativeThrown.
+                this.publish(result, this.nativeUnknown);
+                if (handler) {this.publish(handler, context ? this.nativeException(context) : this.nativeUnknown); this.copy(this.nativeThrown, handler);}
             }
             // A builtin's instance may natively own a member the analysis does
             // not represent (an Error's message): its value is native, beside
             // whatever the program itself stores there.
             const nativePrototype=this.nativePrototypeOwners.get(owner),accessors=nativePrototype===undefined?undefined:runtimeNativePrototypeAccessors.get(nativePrototype);
             if(handler&&accessors&&!ownOnly&&(typeof key!=="string"||accessors.has(key)))this.publish(handler,context?this.nativeException(context,"TypeError"):this.nativeUnknown);
-            if(owner.nativeInstance!==undefined&&nativeInstanceOwns(owner.nativeInstance,key)){
+            // A String wrapper whose [[StringData]] is represented
+            // (primitiveStringFields) has its `length` and index members
+            // from stringField, exact or typed by 10.4.3.5, not native.
+            if(owner.nativeInstance!==undefined&&nativeInstanceOwns(owner.nativeInstance,key)&&!this.primitiveStringFields.has(owner)){
                 // An accessor with a primitive result gives that type
                 // (NATIVE_PROTOTYPE_ACCESSOR_RESULTS); any other member is native.
                 const kind=typeof key==="string"?NATIVE_PROTOTYPE_ACCESSOR_RESULTS.get(owner.nativeInstance)?.get(key):undefined;
@@ -12115,7 +12166,10 @@ class SourceValueFlow {
                                 const payload=this.ordinaryOwner(value)?.boxed?.get(memberKind);
                                 if(payload){this.watch(rule,payload);const kinds=this.primitiveKinds(payload);if(kinds&normalKinds)valid=true;if(kinds&~normalKinds)invalid=true;}
                                 else if(this.ordinaryOwner(value)||value.tag==="function"||value.tag==="bound")invalid=true;
-                                else{valid=true;invalid=true;this.publish(result,this.unknown);this.activateOpaqueEffect(node);if(handler)this.publish(handler,this.unknown);}
+                                // Any other receiver (a native value, or one unknown
+                                // code made) may hold the slot or not; reading it
+                                // runs no code.
+                                else{valid=true;invalid=true;}
                             }
                             if(invalid){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
                             if(valid&&numericArguments.length){
@@ -12503,7 +12557,7 @@ class SourceValueFlow {
                                 this.publish(result!, this.primitive(false));
                                 this.publish(result!, this.primitive(true));
                             } else this.publish(result!, atom.normalResult === "non-string" ? this.nonString :
-                                atom.normalResult === "object" ? this.opaqueObject : this.unknown);
+                                atom.normalResult === "object" ? this.opaqueObject : this.nativeOnlyInputs(invocation.receiver, argv ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : null)) ? this.nativeUnknown : this.unknown);
                         }
                         const handler = this.exceptionHandlers.get(node);
                         if (handler) {
@@ -12516,7 +12570,9 @@ class SourceValueFlow {
                             // may throw anything. A result category cannot erase
                             // its exceptions.
                             const escapes = !!argumentKind && atom.normalResult !== "primitive-string" && (argv !== null || !!invocation.sequence);
-                            if (atom.normalResult === "unknown" || !escapes && (argv === null || atom.normalResult !== "primitive-string" && argv.some(argument =>
+                            const nativeInputs = this.nativeOnlyInputs(invocation.receiver, argv ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : null));
+                            if (nativeInputs) {this.publish(handler, this.nativeException(node)); this.copy(this.nativeThrown, handler);}
+                            else if (atom.normalResult === "unknown" || !escapes && (argv === null || atom.normalResult !== "primitive-string" && argv.some(argument =>
                                 [...argument.values].some(value => value.tag !== "primitive" && value.tag !== "non-string"))))
                                 this.publish(handler, this.unknown);
                             else if (escapes) this.copy(this.escapeUnknownCode(node), handler);
@@ -12884,7 +12940,12 @@ class SourceValueFlow {
                         }
                         if(atom.operation==="string-codes:unit"||atom.operation==="string-codes:point"){
                             const coding=atom.operation==="string-codes:unit"?"unit":"point";
-                            if(!argv){this.publish(result,this.unknownString);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));}
+                            // An argument List of unknown length: each element is
+                            // converted (ToNumber, or ToNumber then the code point
+                            // check) in order, so the elements' conversions are the
+                            // only code that runs.
+                            if(!argv&&invocation.sequence){this.publish(result,this.unknownString);const converted=this.convertList([this.allArgumentValues(invocation.sequence)],node,coding==="unit"?"number":"code-point");for(const cell of converted)this.watch(rule,cell);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));}
+                            else if(!argv){this.publish(result,this.unknownString);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));}
                             else this.publish(result,{tag:"text-operation",operation:"string-codes",coding,parts:this.convertList(argv,node,coding==="unit"?"number":"code-point")});
                         }
                         if (atom.operation === "function-text") {
