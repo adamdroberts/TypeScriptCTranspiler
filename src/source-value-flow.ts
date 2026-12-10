@@ -1032,6 +1032,7 @@ class SourceValueFlow {
     private readonly timerCallbacks = new Map<ts.Node,Map<string,{context:ts.Node;result:Cell}>>();
     private readonly primitiveBoxes = new Map<ts.Node,Map<string,Cell>>();
     private readonly primitiveStringFields = new WeakMap<ObjectOwner,{input:Cell;keys:Set<SourcePropertyKey>}>();
+    private readonly baseValueStreams = new WeakMap<Cell,{seen:Atom[];known:Set<Atom>;subscribers:((atom:Atom)=>void)[]}>();
     private readonly ownerFieldEffects = new WeakMap<ObjectOwner,Cell>();
     private readonly unknownPropertyLocations = new Map<ObjectOwner,UnknownOwnPropertyRecord>();
     private readonly ownerRealms = new WeakMap<ObjectOwner,SourceRealmRecord>();
@@ -8880,15 +8881,32 @@ class SourceValueFlow {
         // values, and a dependency's change re-reads only the values that
         // watch it. One rule over every value re-read all of them whenever
         // any grew, quadratic in a base that accumulates values. A read whose
-        // result is fixed by the value and key alone needs no rule.
-        const started=new Set<Atom>();
-        this.rule([base], () => { for (const atom of base.values) {
-            if(started.has(atom))continue;started.add(atom);
-            if(constantRead(atom,key)){this.read(atom, receiver, key, result, context && this.exceptionHandlers.get(context), undefined, context,ownOnly);continue;}
+        // result is fixed by the value and key alone needs no rule. Every
+        // read of one base shares its value stream (baseValues), so the
+        // base's growth walks its values once, not once per key read on it.
+        this.baseValues(base,atom=>{
+            if(constantRead(atom,key)){this.read(atom, receiver, key, result, context && this.exceptionHandlers.get(context), undefined, context,ownOnly);return;}
             let each!:Rule;
             each=this.rule([],()=>this.read(atom, receiver, key, result, context && this.exceptionHandlers.get(context), each, context,ownOnly));
-        } });
+        });
         return result;
+    }
+    /** Calls `each` once for every value `base` holds or later gains. One
+     * rule per base walks its values and hands each new one to every
+     * subscriber; a later subscriber first receives the values seen so far. */
+    private baseValues(base:Cell,each:(atom:Atom)=>void):void {
+        let stream=this.baseValueStreams.get(base);
+        if(!stream){
+            const created={seen:[] as Atom[],known:new Set<Atom>(),subscribers:[] as ((atom:Atom)=>void)[]};stream=created;this.baseValueStreams.set(base,created);
+            this.rule([base],()=>{for(const atom of base.values){
+                if(created.known.has(atom))continue;created.known.add(atom);created.seen.push(atom);
+                // A subscriber added while this value is delivered has
+                // already received it from `seen`.
+                for(let index=0,count=created.subscribers.length;index<count;index++)created.subscribers[index]!(atom);
+            }});
+        }
+        stream.subscribers.push(each);
+        for(let index=0,count=stream.seen.length;index<count;index++)each(stream.seen[index]!);
     }
     private instanceofSource(value:Cell,target:Cell,context:ts.Node):Cell {
         let calls=this.instanceSources.get(context);if(!calls){calls=new Map();this.instanceSources.set(context,calls);}
