@@ -2970,12 +2970,26 @@ class SourceValueFlow {
     private repeatedActivationContext(context:ts.Node):boolean {
         return this.hasInvocationTiming(context,"repeated");
     }
+    /** Effect/context pairs already found visible, by effect, then context:
+     * bit 1 without, bit 2 with argumentsRead. Every fact effectVisible
+     * reads only grows during a solve (activation origins, invocation
+     * timings, dynamic contexts) and each growth can only reveal an effect,
+     * never hide it, so a visible answer stays visible. */
+    private readonly visibleEffects=new Map<ts.Node,Map<ts.Node,number>>();
     private effectVisible(atom: Atom, context?: ts.Node, argumentsRead = false): boolean {
         if (atom.tag !== "unknown" || !atom.origin || !context) return true;
+        const bit=argumentsRead?2:1;
+        let contexts=this.visibleEffects.get(atom.origin);
+        if(contexts&&((contexts.get(context)??0)&bit))return true;
+        if(!this.computeEffectVisible(atom,atom.origin,context,argumentsRead))return false;
+        if(!contexts){contexts=new Map();this.visibleEffects.set(atom.origin,contexts);}
+        contexts.set(context,(contexts.get(context)??0)|bit);
+        return true;
+    }
+    private computeEffectVisible(atom: Atom, effect: ts.Node, context: ts.Node, argumentsRead: boolean): boolean {
         // A protocol running in a job can observe writes after registration.
         // Its source offset is not an upper bound on the visible effects.
         if(this.hasInvocationTiming(context,"deferred"))return true;
-        const effect = atom.origin;
         const roots=this.scriptOrder.get(this.sourceFile(context));
         if(this.sourceFile(effect)===this.sourceFile(context)&&roots&&roots.first!==roots.last)return true;
         const activation=this.enclosingActivation(context);
