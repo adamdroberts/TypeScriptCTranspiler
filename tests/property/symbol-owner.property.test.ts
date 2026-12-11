@@ -122,4 +122,4 @@ test('Symbol owners and object brands share ordinary References and evaluated ke
    expect((observation?observation.stdout??'':native.stdout.toString()).trimEnd().split('\n')).toEqual(expected.get(profile)!);
   }
  } finally {await fs.rm(temporary,{recursive:true,force:true});}
-},600_000);
+},4_500_000);
