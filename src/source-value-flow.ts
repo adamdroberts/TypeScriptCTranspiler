@@ -761,6 +761,13 @@ const LOOP_COUNTER_VALUE_LIMIT = 512;
  * operation instead (logicalLeftSelection): a cycle through the selection
  * would otherwise list a new, longer String on every pass. */
 const LOGICAL_SELECTION_VALUE_LIMIT = 512;
+/** Distinct input cells one promise allocation site (a context and the
+ * family of its key) takes before later inputs share one merged input
+ * (boundedSiteInput). A return projection re-evaluates the site per actual
+ * input cell, and a promise it allocates can reach the site again as a new
+ * input (an overridden Promise.prototype.then calling a handler that returns
+ * Promise.resolve(x)), so the allocations would otherwise never close. */
+const PROMISE_SITE_INPUT_LIMIT = 32;
 /** Constructors whose [[Call]] creates the same instance their
  * [[Construct]] does, NewTarget being the active function (ES2026 20.5.1.1
  * Error, 20.5.6.1.1 NativeError, 20.5.7.1.1 AggregateError, 23.1.1.1 Array). */
@@ -1166,6 +1173,8 @@ class SourceValueFlow {
     private readonly opaqueAsyncResolutions=new WeakMap<object,{returned:Cell;resolved:SourcePromiseDestination}>();
     private readonly escapeContexts=new WeakMap<ts.Node,ts.Node>();
     private readonly promiseReactions = new Map<ts.Node,Map<string,Cell>>();
+    private readonly finallyPreviousOutcomes = new Map<ts.Node,Map<string,Cell>>();
+    private readonly promiseSiteInputs = new WeakMap<Map<string,Cell>,Map<string,{count:number;merged?:Cell}>>();
     private readonly sourceCells = new WeakMap<SourceFacts,Cell>();
     private readonly formalInputs = new Map<Cell,Set<Cell>>();
     private readonly propertyReads = new Map<Cell,Map<SourcePropertyKey,Map<ts.Node|undefined,Map<string,Cell>>>>();
@@ -9388,8 +9397,20 @@ class SourceValueFlow {
     /** PromiseResolve keeps an intrinsic Promise whose constructor matches;
      * all other values enter the same resolver/thenable graph. Await and the
      * native static resolve member share this identity and effect boundary. */
+    /** The input a promise allocation site keys its call by: the input
+     * itself for the first PROMISE_SITE_INPUT_LIMIT distinct inputs of that
+     * family, then one merged cell that every later input flows into. */
+    private boundedSiteInput(calls:Map<string,Cell>,family:string,input:Cell):Cell {
+        if(calls.has(family+input.id))return input;
+        let families=this.promiseSiteInputs.get(calls);if(!families){families=new Map();this.promiseSiteInputs.set(calls,families);}
+        let entry=families.get(family);if(!entry){entry={count:0};families.set(family,entry);}
+        if(entry.merged===input)return input;
+        if(entry.count<PROMISE_SITE_INPUT_LIMIT){entry.count++;return input;}
+        entry.merged??=this.newCell();this.copy(input,entry.merged);return entry.merged;
+    }
     private promiseResolve(input:Cell,context:ts.Node):Cell {
         let calls=this.promiseConstructions.get(context);if(!calls){calls=new Map();this.promiseConstructions.set(context,calls);}
+        input=this.boundedSiteInput(calls,"resolve:",input);
         const key="resolve:"+input.id,prior=calls.get(key);if(prior)return prior;
         const result=this.newCell(),adopted=this.newCell(),seen=new Set<Atom>();calls.set(key,result);
         this.returnTransforms.set(result,{kind:"allocation",inputs:[input],evaluate:inputs=>this.promiseResolve(inputs[0]!,context)});
@@ -9424,7 +9445,16 @@ class SourceValueFlow {
 
     private promiseFinallyForward(handler:Cell,previous:Cell,rejected:Cell,context:ts.Node):Cell {
         let calls=this.promiseReactions.get(context);if(!calls){calls=new Map();this.promiseReactions.set(context,calls);}
-        const key="finally:"+handler.id+":"+previous.id+":"+rejected.id,prior=calls.get(key);if(prior)return prior;
+        // One forward per site, handler and state, like the reaction whose
+        // single result it settles: the preserved value merges every
+        // previous outcome. A forward per previous cell allocated a fresh
+        // promise for each one, and a then that re-enters the reaction with
+        // that promise (an overridden Promise.prototype.then) supplied a new
+        // previous cell every time.
+        const key="finally:"+handler.id+":"+rejected.id,prior=calls.get(key);
+        let previousOutcomes=this.finallyPreviousOutcomes.get(context);if(!previousOutcomes){previousOutcomes=new Map();this.finallyPreviousOutcomes.set(context,previousOutcomes);}
+        if(prior){this.copy(previous,previousOutcomes.get(key)!);return prior;}
+        const merged=this.newCell();previousOutcomes.set(key,merged);this.copy(previous,merged);previous=merged;
         const result=this.newCell(),value=this.newCell(),rejection=this.exceptionCell(),returned=this.newCell();calls.set(key,result);
         const callback=ts.setTextRange(ts.factory.createEmptyStatement(),context);(callback as ts.Node&{parent:ts.Node}).parent=context;this.exceptionHandlers.set(callback,rejection);
         this.publish(result,{tag:"promise",value,rejection});this.invoke(callback,handler,this.empty,[],returned);
@@ -9440,6 +9470,7 @@ class SourceValueFlow {
         const callbackContext=this.invocationContext(context,{deferred:true});
         this.exceptionHandlers.set(callbackContext,rejection);
         const seen=new Set<Atom>(),atomCells=new Map<Atom,Cell>(),cell=(atom:Atom)=>{let value=atomCells.get(atom);if(!value){value=this.newCell();atomCells.set(atom,value);this.publish(value,atom)}return value};
+        const routes=[{input:this.newCell(),handler:fulfilled,rejected:false},{input:this.exceptionCell(),handler:rejected,rejected:true}];
         this.rule([receiver],()=>{for(const promise of receiver.values){
             if(promise.tag!=="promise"){
                 if(promise.tag==="pending-source")this.publish(result,promise);
@@ -9472,21 +9503,28 @@ class SourceValueFlow {
                     });void watch;
                 }
             }});
-            for(const route of [{input:promise.value,handler:fulfilled,rejected:false},{input:promise.rejection,handler:rejected,rejected:true}]){
-                const callee=this.newCell(),returned=this.newCell();
-                this.rule([route.input,route.handler,ready],()=>{
-                    if(!ready.values.has(this.primitive(true)))return;
-                    if(![...route.input.values].some(atom=>atom.tag!=="abrupt"&&atom.tag!=="pending-source"))return;
-                    for(const handler of route.handler.values){
-                        const kinds=this.primitiveKinds(cell(handler));
-                        if(kinds&KIND_FUNCTION)this.publish(callee,handler);
-                        if(kinds&~KIND_FUNCTION)this.copy(route.input,route.rejected?rejection:value);
-                    }
-                });
-                this.invoke(callbackContext,callee,this.empty,[{cell:route.input,spread:false}],returned);
-                this.promiseAssimilation(returned,callbackContext,this.promiseDestination(value,rejection,context));
-            }
+            // Once this promise's species is settled, its outcomes join the
+            // reaction's one input per route.
+            let joined=false;this.rule([ready],()=>{if(joined||!ready.values.has(this.primitive(true)))return;joined=true;this.copy(promise.value,routes[0]!.input);this.copy(promise.rejection,routes[1]!.input);});
         }});
+        // One handler call per route for every promise this reaction may be
+        // on, like its one result: the handler takes the joined outcomes. A
+        // call per receiver promise multiplied the handler calls by the
+        // promises a re-entering then (an overridden Promise.prototype.then)
+        // brings to the reaction.
+        for(const route of routes){
+            const callee=this.newCell(),returned=this.newCell();
+            this.rule([route.input,route.handler],()=>{
+                if(![...route.input.values].some(atom=>atom.tag!=="abrupt"&&atom.tag!=="pending-source"))return;
+                for(const handler of route.handler.values){
+                    const kinds=this.primitiveKinds(cell(handler));
+                    if(kinds&KIND_FUNCTION)this.publish(callee,handler);
+                    if(kinds&~KIND_FUNCTION)this.copy(route.input,route.rejected?rejection:value);
+                }
+            });
+            this.invoke(callbackContext,callee,this.empty,[{cell:route.input,spread:false}],returned);
+            this.promiseAssimilation(returned,callbackContext,this.promiseDestination(value,rejection,context));
+        }
         return result;
     }
 

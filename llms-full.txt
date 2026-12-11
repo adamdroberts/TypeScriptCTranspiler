@@ -744,6 +744,8 @@ For readers planning to modify the emitter:
 - `runtime/tsc_runtime.h` — the authoritative list of runtime capabilities.
 - `stdlib/lib.core.d.ts` — the authoritative list of what TS the checker will accept.
 
+Promise allocations in the source-value analysis are finite per site. A promise reaction has one result and calls its handlers once per route (fulfilled, rejected) with the joined outcomes of every promise it may be on; a finally forward is one per site, handler and state, with its previous outcomes merged; a `Promise.resolve` site keys at most `PROMISE_SITE_INPUT_LIMIT` (32) distinct input cells before later inputs share one merged input. A program `then` that forwards to %then% (an overridden Promise.prototype.then) re-enters a single reaction with every promise the model allocates, so per-input allocation would never reach a fixpoint; `tests/property/overridden-then-finally.property.test.ts` requires closure under a small cell budget and sound eval proposals.
+
 ---
 
 ## File: `docs/cli.md`
