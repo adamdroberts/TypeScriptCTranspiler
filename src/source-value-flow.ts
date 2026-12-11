@@ -4651,7 +4651,7 @@ class SourceValueFlow {
                 if(key===null){
                     const domain=keys?this.computedKeyDomain(keys):null;
                     if(domain&&!domain.numeric){for(const name of domain.keys)if(typeof name==="string"&&!this.immutableGlobalBinding(name))this.copyWrite(value,this.realmBinding(atom.realm,name),context);}
-                    else this.copy((origins??this.executionOrigins(context)),this.globalMutation);
+                    else this.copy((origins??this.executionOrigins(context)),this.realmMutation(atom.realm));
                 }
                 else if (typeof key === "string" && !this.immutableGlobalBinding(key)) this.copyWrite(value,this.realmBinding(atom.realm,key),context);
             }
@@ -6531,6 +6531,18 @@ class SourceValueFlow {
         const keys=this.newCell();this.publish(keys,this.primitive(key));this.globalKeyEvents.set(identity,{mode,context,keys});
         for(const owner of this.realmOwners)this.recordUnknownProperty(owner,mode,context,keys);
     }
+    /** The origins of writes of unknown keys to one Realm's global object
+     * (a native's or unknown callee's mutation of a receiver or argument that
+     * is that global object): they reach only that Realm's global bindings
+     * and its global object's shape (each Realm has its own global object,
+     * ES2026 9.3). globalMutation holds those of unrepresented objects, which
+     * may be any Realm's global object. */
+    private realmMutation(realm:SourceRealmRecord):Cell {
+        let cell=this.realmMutations.get(realm);
+        if(!cell){cell=this.newCell();this.realmMutations.set(realm,cell);this.globalKeyMutationCells.add(cell);}
+        return cell;
+    }
+    private readonly realmMutations=new Map<SourceRealmRecord,Cell>();
     private globalKeyMutation(key:string):Cell {
         let cell=this.globalKeyMutations.get(key);
         if(!cell){cell=this.newCell();this.globalKeyMutations.set(key,cell);this.globalKeyMutationCells.add(cell);}
@@ -6689,7 +6701,7 @@ class SourceValueFlow {
     private realmBinding(realm:SourceRealmRecord,key:string):Cell {
         if(realm===this.currentRealm)return this.globalBinding(key);
         let cell=realm.bindings.get(key);if(cell){if(realm.owner)this.attachField(realm.owner,key,cell);return cell;}
-        cell=this.newCell();this.propertyLocations.add(cell);realm.bindings.set(key,cell);if(!this.immutableGlobalBinding(key)){this.copy(this.globalMutation,cell);this.copy(this.globalKeyMutation(key),cell);}
+        cell=this.newCell();this.propertyLocations.add(cell);realm.bindings.set(key,cell);if(!this.immutableGlobalBinding(key)){this.copy(this.globalMutation,cell);this.copy(this.realmMutation(realm),cell);this.copy(this.globalKeyMutation(key),cell);}
         if(key==="globalThis")this.publish(cell,realm.global);
         else if(key==="$262")this.publish(cell,realm.record);
         else if(key==="eval")this.publish(cell,this.realmOperation(realm,"eval"));
@@ -6713,7 +6725,7 @@ class SourceValueFlow {
         let cell = this.currentRealm.bindings.get(key);
         if (!cell) {
             cell = this.newCell();this.propertyLocations.add(cell);this.currentRealm.bindings.set(key,cell);
-            if (!this.immutableGlobalBinding(key)) {this.copy(this.globalMutation,cell);this.copy(this.globalKeyMutation(key),cell);}
+            if (!this.immutableGlobalBinding(key)) {this.copy(this.globalMutation,cell);this.copy(this.realmMutation(this.currentRealm),cell);this.copy(this.globalKeyMutation(key),cell);}
             if(runtimeCallbackTimerDescriptors.has(key))this.publish(cell,this.operation(`callback-timer:${key}`));
             if (key === "fs") this.copy(this.fsModule(false,false),cell);
             if (key === "Function") this.publish(cell,this.intrinsic("constructor","ordinary"));
@@ -9378,7 +9390,7 @@ class SourceValueFlow {
                 // stores a property, it does not hand the object to native code.
                 this.markPropertyAlgorithm(atom.realm.owner,"ordinary");
                 atom.realm.owner.prototype=this.realmObjectPrototype(atom.realm);
-                this.copy(this.globalMutation,atom.realm.owner.shape);
+                this.copy(this.globalMutation,atom.realm.owner.shape);this.copy(this.realmMutation(atom.realm),atom.realm.owner.shape);
                 this.realmOwners.push(atom.realm.owner);
                 for(const event of this.globalKeyEvents.values())this.recordUnknownProperty(atom.realm.owner,event.mode,event.context,event.keys);
                 for(const[key,binding]of atom.realm.bindings)this.attachField(atom.realm.owner,key,binding);
