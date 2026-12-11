@@ -7,6 +7,7 @@ import ts from "typescript";
 import {compile} from "../../src/compile";
 import {sourceEvaluationInvocations} from "../../src/source-value-flow";
 import {parseHostObservation} from "../test262/protocol";
+import {finiteEvalScriptSourceGraph} from "../test262/native-host";
 function program(source:string):ts.Program {
  const name="source.js",options={allowJs:true,noLib:true,target:ts.ScriptTarget.ESNext};
  const host=ts.createCompilerHost(options);host.getSourceFile=file=>file===name?ts.createSourceFile(file,source,ts.ScriptTarget.ESNext,true,ts.ScriptKind.JS):undefined;
@@ -45,7 +46,11 @@ test("function completion records retain fall-through, bare returns and abrupt s
   const oracle=nodeReferenceSync(['node','-e','const values=[];require("node:vm").runInNewContext(process.argv[1],{eval:value=>values.push(value)});require("node:fs").writeSync(1,JSON.stringify(values))',source],{stdout:'pipe',stderr:'pipe'});expect({code:oracle.exitCode,stderr:oracle.stderr.toString()}).toEqual({code:0,stderr:''});
   const expected:string[]=JSON.parse(oracle.stdout.toString()),calls=sourceEvaluationInvocations(program(source));
   expect({source,choices:calls.find(call=>call.node.getText().includes('String(run())'))?.choices}).toEqual({source,choices:expect.any(Array)});
-  const admitted=calls.flatMap(call=>call.choices??[]);expect({source,missing:expected.filter(value=>!admitted.includes(value)),choices:calls.map(call=>call.choices)}).toEqual({source,missing:[],choices:expect.any(Array)});
+  // An eval whose source is not generated yet has a pending completion, so
+  // the catch block's eval is decided by the discovery loop the compiler
+  // runs, not by one solve: every source evaluation reaches must be admitted.
+  const graph=finiteEvalScriptSourceGraph([{path:'/virtual/function-completion/main.js',source,goal:'script'}],[],'test262');
+  const admitted=graph.directEvalSources.map(entry=>entry.source);expect({source,error:graph.error,missing:expected.filter(value=>!admitted.includes(value))}).toEqual({source,error:null,missing:[]});
  }
  for(const source of retainedSources){
   const calls=sourceEvaluationInvocations(program(source));expect({source,choices:calls.find(call=>call.node.getText()==='eval(C.toString())')?.choices}).toEqual({source,choices:['class C {}']});

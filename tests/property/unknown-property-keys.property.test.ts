@@ -99,12 +99,15 @@ test('Array exotic constructions take unknown non-length keys by the ordinary al
    const calls=await invocations(directory,item.name,item.source);
    expect({name:item.name,choices:calls.map(call=>call.choices)}).toEqual({name:item.name,choices:[[item.value]]});
   }
-  const length=run+'var a=new Array(0);a['+lengthKey+']={valueOf(){return 0;}};print(run("137;"));';
-  expect(reference(length)).toBe('137\n');
-  expect((await invocations(directory,'length',length)).map(call=>call.choices)).toEqual([null]);
-  const defineLength=run+'var a=new Array(0);Object.defineProperty(a,'+lengthKey+',{value:{valueOf(){return 0;}}});print(run("151;"));';
-  expect(reference(defineLength)).toBe('151\n');
-  expect((await invocations(directory,'define-length',defineLength)).map(call=>call.choices)).toEqual([null]);
+  // A key that may be "length" converts the value (ArraySetLength), so its
+  // valueOf may run: a proof must keep the source that valueOf writes as well
+  // as the one it leaves, or stay unknown.
+  for(const [name,write] of [['length',(value:string)=>'a['+lengthKey+']='+value],['define-length',(value:string)=>'Object.defineProperty(a,'+lengthKey+',{value:'+value+'})']] as const){
+   const source=run+'var s="137;";var a=new Array(0);'+write('{valueOf(){s="157;";return 0;}}')+';print(run(s));';
+   expect(['137\n','157\n']).toContain(reference(source));
+   for(const choices of (await invocations(directory,name,source)).map(call=>call.choices))
+    expect({name,sound:choices===null||choices.includes('137;')&&choices.includes('157;')}).toEqual({name,sound:true});
+  }
  }finally{await rm(directory,{recursive:true,force:true});}
 });
 function program():string {

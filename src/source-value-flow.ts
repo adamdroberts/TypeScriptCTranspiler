@@ -76,6 +76,11 @@ export interface EvaluationInvocation {
     /** Eval retains non-String values; evalScript converts primitives to text.
      * Null keeps the existing unknown-source diagnostic/registry boundary. */
     readonly choices: readonly string[] | null;
+    /** For a source still waiting on a completion a later solve decides
+     * (choices null because a pending-source value reaches it): the Strings
+     * it may already evaluate. Discovery generates them, so the completions
+     * they wait on are decided in the next solve. */
+    readonly pendingChoices?: readonly string[];
 }
 
 type FunctionNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction |
@@ -13817,7 +13822,18 @@ class SourceValueFlow {
                     ? [...new Set(primitives.filter(value => operation !== "eval" || typeof value === "string").map(String))]
                     : operation !== "eval" ? ["undefined"] : [];
                 const choices = listed && listed.length > evalSourceChoiceLimit() ? null : listed;
-                return { node: invocation.node, operation, direct: invocation.direct, choices,...(this.domain?{domain:this.domain}:{}) };
+                // A source whose only obstacle is a pending value (an
+                // ungenerated eval's completion reaching it, say through the
+                // catch block of that eval's caller) lists what it already
+                // knows; otherwise the pending completion and the source wait
+                // on each other and discovery never generates either.
+                const readiness = unresolved && !this.unresolvedPrivate && !unknown && source ? this.primitiveReadiness(source) : undefined;
+                const pendingChoices = new Set<string>();
+                if (readiness?.pendingSource && !readiness.unresolved) {
+                    for (const value of primitives) if (typeof value === "string") pendingChoices.add(value);
+                    for (const outcome of this.primitiveCompletions(source!)) if (outcome.kind === "normal" && typeof outcome.value === "string") pendingChoices.add(outcome.value);
+                }
+                return { node: invocation.node, operation, direct: invocation.direct, choices,...(pendingChoices.size && pendingChoices.size <= evalSourceChoiceLimit() ? {pendingChoices:[...pendingChoices]} : {}),...(this.domain?{domain:this.domain}:{}) };
             })],
         };
     }

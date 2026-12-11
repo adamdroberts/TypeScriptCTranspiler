@@ -58,11 +58,8 @@ export function evaluationSourceRequests(program: ts.Program, entries: SourceVal
     const requests = new Map<string, EvalSourceRequest>(), unresolved = [], referrers = new Map<string, Set<string>>();
     const invocations = sourceEvaluationInvocations(program, entries);
     for (const invocation of invocations) {
-        if (invocation.choices === null) {
-            unresolved.push({ node: invocation.node, direct: invocation.direct, operation: invocation.operation });
-            continue;
-        }
-        for (const source of invocation.choices) {
+        if (invocation.choices === null) unresolved.push({ node: invocation.node, direct: invocation.direct, operation: invocation.operation });
+        for (const source of invocation.choices ?? invocation.pendingChoices ?? []) {
             const file = invocation.node.getSourceFile();
             const strictCaller = invocation.direct && ts.isCallExpression(invocation.node) && directEvalIsStrict(invocation.node, strictContexts.get(file.fileName) ?? sourceFileIsStrict(file));
             const request = evalSourceRequest(invocation.operation === "agent-start" ? "agent" : invocation.operation === "eval-script" ? "script" : invocation.direct ? "direct" : "indirect",
