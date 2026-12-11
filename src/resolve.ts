@@ -18,6 +18,7 @@ import {
     type DynamicRequireManifest,
 } from "./dynamic-require";
 import { resolveCommonJsRequireModuleName } from "./commonjs-resolve";
+import { recordTypeScriptImportElision,typeScriptElided } from "./typescript-import-elision";
 import { dynamicImportReferrer } from "./eval-context";
 import {
     dynamicImportCalls,
@@ -82,6 +83,9 @@ export function buildModuleGraph(
         initializationEntries?: readonly string[];
     } = {},
 ): ModuleGraph {
+    // TypeScript's import elision settles before any module edge or link
+    // record is read: an elided declaration requests no module.
+    recordTypeScriptImportElision(program);
     const modules = new Map<string, ModuleInfo>();
     const fileToModuleId = new Map<string, string>();
     const entryDir = path.dirname(entry);
@@ -116,7 +120,7 @@ export function buildModuleGraph(
         if(info.sourceFailure)continue;
         const requests=new Map<string,ModuleRequest>();
         for(const statement of moduleSourceOriginal(info.sf).statements){
-            if(!ts.isImportDeclaration(statement)&&!ts.isExportDeclaration(statement)||isTypeOnlyModuleEdge(statement))continue;
+            if(!ts.isImportDeclaration(statement)&&!ts.isExportDeclaration(statement)||isTypeOnlyModuleEdge(statement)||typeScriptElided(statement))continue;
             const parsed=moduleRequestFromDeclaration(statement);
             // An invalid request (duplicate attribute key, non-string value)
             // is the module's early SyntaxError, reported by its source

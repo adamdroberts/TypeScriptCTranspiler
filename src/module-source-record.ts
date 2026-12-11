@@ -11,6 +11,7 @@ import {validateJsonSyntax} from './json-syntax';
 import {moduleNamespaceBinding,type ModuleExportRecord} from './module-export-resolution';
 import {moduleRequestFromDeclaration,moduleRequestKey,type ModuleRequest} from './module-request';
 import {isAmbientSourceDeclaration} from './source-bindings';
+import {typeScriptElided} from './typescript-import-elision';
 
 export interface ModuleSourceFailure {
     readonly node:ts.Node;
@@ -116,15 +117,15 @@ export function moduleLinkRecord(source:ts.SourceFile,path:string):ModuleLinkRec
     const modifier=(node:ts.Node,kind:ts.SyntaxKind)=>!!(ts.canHaveModifiers(node)?ts.getModifiers(node):undefined)?.some(modifier=>modifier.kind===kind);
     for(const statement of source.statements){
         if(isAmbientSourceDeclaration(statement)||!ts.isImportDeclaration(statement)&&!ts.isExportDeclaration(statement))continue;
-        if(ts.isImportDeclaration(statement)?statement.importClause?.isTypeOnly:statement.isTypeOnly)continue;
+        if((ts.isImportDeclaration(statement)?statement.importClause?.isTypeOnly:statement.isTypeOnly)||typeScriptElided(statement))continue;
         const parsed=moduleRequestFromDeclaration(statement as ts.ImportDeclaration|ts.ExportDeclaration);
         if(!parsed?.request)continue;
         const key=moduleRequestKey(parsed.request),request=requests.get(key)??parsed.request;requests.set(key,request);declarations.set(statement as ts.ImportDeclaration|ts.ExportDeclaration,request);
         if(!ts.isImportDeclaration(statement)||!statement.importClause)continue;
         const clause=statement.importClause,add=(name:string,importName:ModuleBindingEntry['importName'])=>{const entry:ModuleBindingEntry={moduleRequest:request,importName};imports.set(name,entry);record.imports.push(entry);};
-        if(clause.name)add(clause.name.text,'default');
-        if(clause.namedBindings&&ts.isNamespaceImport(clause.namedBindings)){add(clause.namedBindings.name.text,moduleNamespaceBinding);record.namespaceDeclarations.set(key,clause.namedBindings);}
-        else if(clause.namedBindings)for(const element of clause.namedBindings.elements)if(!element.isTypeOnly)add(element.name.text,(element.propertyName??element.name).text);
+        if(clause.name&&!typeScriptElided(clause))add(clause.name.text,'default');
+        if(clause.namedBindings&&ts.isNamespaceImport(clause.namedBindings)){if(!typeScriptElided(clause.namedBindings)){add(clause.namedBindings.name.text,moduleNamespaceBinding);record.namespaceDeclarations.set(key,clause.namedBindings);}}
+        else if(clause.namedBindings)for(const element of clause.namedBindings.elements)if(!element.isTypeOnly&&!typeScriptElided(element))add(element.name.text,(element.propertyName??element.name).text);
     }
     record.requestedModules.push(...requests.values());
     // TypeScript type declarations of this module: exporting one exports a type.
@@ -146,11 +147,11 @@ export function moduleLinkRecord(source:ts.SourceFile,path:string):ModuleLinkRec
     for(const statement of source.statements){
         if(isAmbientSourceDeclaration(statement))continue;
         if(ts.isExportAssignment(statement)&&!statement.isExportEquals){record.localExports.set('default','*default*');record.bindings.set('*default*',statement);}
-        else if(ts.isExportDeclaration(statement)&&!statement.isTypeOnly){
+        else if(ts.isExportDeclaration(statement)&&!statement.isTypeOnly&&!typeScriptElided(statement)){
             const request=declarations.get(statement);
             if(!statement.exportClause){if(request)record.starExports.push(request);}
             else if(ts.isNamespaceExport(statement.exportClause)){if(request){record.indirectExports.set(statement.exportClause.name.text,{moduleRequest:request,importName:moduleNamespaceBinding});record.namespaceDeclarations.set(moduleRequestKey(request),statement.exportClause);}}
-            else for(const element of statement.exportClause.elements)if(!element.isTypeOnly){const name=(element.propertyName??element.name).text;if(request)record.indirectExports.set(element.name.text,{moduleRequest:request,importName:name});else exportLocal(element.name.text,name);}
+            else for(const element of statement.exportClause.elements)if(!element.isTypeOnly&&!typeScriptElided(element)){const name=(element.propertyName??element.name).text;if(request)record.indirectExports.set(element.name.text,{moduleRequest:request,importName:name});else exportLocal(element.name.text,name);}
         }else if(ts.isVariableStatement(statement)){
             const pending:(ts.VariableDeclaration|ts.BindingElement)[]=[...statement.declarationList.declarations];
             while(pending.length){const declaration=pending.pop()!;if(ts.isIdentifier(declaration.name)){record.bindings.set(declaration.name.text,declaration);if(modifier(statement,ts.SyntaxKind.ExportKeyword))exportLocal(declaration.name.text,declaration.name.text);}else for(const element of declaration.name.elements)if(!ts.isOmittedExpression(element))pending.push(element);}

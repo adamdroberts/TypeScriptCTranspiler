@@ -58,8 +58,9 @@ test('TypeScript namespace members and type exports link and run',async()=>{
   // interface stay bindings; a module namespace object has no keys for types.
   // (A module namespace object of a module that exports a value namespace
   // fails closed: namespaces have no runtime object yet.)
-  // A named re-export `export { Type } from` of a type is a link error in Bun
-  // and Node, and fails to compile here.
+  // A named re-export `export { Type } from` of a type is dropped by
+  // TypeScript 7's emit (import elision; isolated per-file transpilers such
+  // as Bun's keep it and fail to link), so the program links and runs.
   await writeFile(join(directory,'types.ts'),'export interface Shape { size: number }\nexport type Label = string;\n'+
    'export namespace OnlyTypes { export interface Inner { x: number } }\n'+
    'export interface Merged { kind: string }\nexport class Merged { kind = "merged"; }\ninterface Local { y: number }\nexport { Local };\n');
@@ -83,8 +84,9 @@ test('TypeScript namespace members and type exports link and run',async()=>{
   const namedEntry=join(directory,'named-main.ts'),namedDiagnostics:string[]=[];
   await writeFile(namedEntry,'import "./named-type-reexport";\nconsole.log(1);\n');
   const named=await compile({entry:namedEntry,output:join(directory,'named.out'),buildDir:join(directory,'named-build'),diagnosticWriter:message=>namedDiagnostics.push(message)});
-  expect({code:named.exitCode,diagnostic:namedDiagnostics.join('\n').includes('cannot resolve indirect export "Shape"')}).toEqual({code:named.exitCode||1,diagnostic:true});
-  expect(named.exitCode).not.toBe(0);
+  expect({code:named.exitCode,diagnostics:namedDiagnostics}).toEqual({code:0,diagnostics:[]});
+  const namedNative=Bun.spawnSync([join(directory,'named.out')],{stdout:'pipe',stderr:'pipe',timeout:60_000});
+  expect({code:namedNative.exitCode,stdout:namedNative.stdout.toString()}).toEqual({code:0,stdout:'1\n'});
   // The ECMAScript rule still applies outside a namespace body.
   const invalid=join(directory,'invalid.mjs'),diagnostics:string[]=[];
   await writeFile(invalid,'{ export const x = 1; }\n');

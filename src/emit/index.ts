@@ -14,6 +14,7 @@ import {moduleLinkRecord} from "../module-source-record";
 import { ecmaDirectivePrologueHasUseStrict, ecmaParseGoal, literalPropertyKey } from "../ecmascript-source";
 import { sourceUnitFormat } from "../program";
 import { typeScriptModuleFormat } from "../source-unit-format";
+import { typeScriptElided } from "../typescript-import-elision";
 import { runtimeGlobalBindings, runtimeUtilExports, runtimeFsExports, runtimePathPosixOperations, runtimeBufferExports, runtimeChildProcessOperations } from "../global-bindings";
 import { canonicalParameterBindingSymbol, isAmbientSourceDeclaration, sourceDeclarationIntroducesBinding } from "../source-bindings";
 import { timersPromiseOperations, callbackTimerOperations } from "../timers-promises-operations";
@@ -96,6 +97,7 @@ import type { RuntimeCodeManifest } from "../runtime-code-aot";
 import type { FunctionConstructorEntry } from "../function-constructor-source";
 import { functionConstructorRuntimeKind, functionKindForDeclaration } from "../function-constructor-source";
 import type { ModuleGraph, ModuleInfo } from "../resolve";
+import { moduleLoadFailures } from "../resolve";
 import { validateJsonSyntax } from "../json-syntax";
 import {
     dynamicImportSpecifiersFromCall,
@@ -665,6 +667,7 @@ class Emitter {
     private readonly enumStorageDeclarations = new Set<ts.EnumDeclaration>();
     private readonly namespaceInstantiationFacts = new Map<ts.ModuleDeclaration, boolean>();
     private readonly valueImportAliasFacts = new Map<ts.ImportEqualsDeclaration, boolean>();
+    private failedModuleIds: ReadonlySet<string> | undefined;
     private readonly namespaceSegments = new Map<ts.ModuleDeclaration, NamespaceSegmentPlan>();
     private readonly namespaceLocals = new Map<ts.ModuleDeclaration, Map<ts.Symbol, ModuleVarBindingPlan>>();
     private readonly namespaceStorageBySource = new Map<ts.SourceFile, Array<{ value: string; root: string }>>();
@@ -12429,14 +12432,15 @@ class Emitter {
         const importer = statement.getSourceFile();
         if (this.isJavaScriptSourceFile(importer) || typeScriptModuleFormat(importer.fileName) !== "commonjs") return null;
         const clause = statement.importClause;
-        if (!clause || clause.isTypeOnly) return null;
+        if (!clause || clause.isTypeOnly || typeScriptElided(statement)) return null;
         const existing = this.commonJsTypeScriptImportHolders.get(statement);
         if (existing) return existing;
-        let hasDefault = !!clause.name, hasOther = false, star = false;
+        // The helper follows the bindings TypeScript's import elision keeps.
+        let hasDefault = !!clause.name && !typeScriptElided(clause), hasOther = false, star = false;
         if (clause.namedBindings) {
-            if (ts.isNamespaceImport(clause.namedBindings)) star = true;
+            if (ts.isNamespaceImport(clause.namedBindings)) star = !typeScriptElided(clause.namedBindings);
             else for (const element of clause.namedBindings.elements) {
-                if (element.isTypeOnly) continue;
+                if (element.isTypeOnly || typeScriptElided(element)) continue;
                 if ((element.propertyName ?? element.name).text === "default") hasDefault = true; else hasOther = true;
             }
         }
@@ -18492,7 +18496,10 @@ class Emitter {
 
     private resolvedModuleInfoForDeclaration(declaration: ts.ImportDeclaration | ts.ExportDeclaration): ModuleInfo | null {
         const request = this.moduleRequestForDeclaration(declaration);
-        if (!request) return null;
+        // A type-only declaration, and one TypeScript's emit elides, requests
+        // no module.
+        if (!request || typeScriptElided(declaration) ||
+            (ts.isImportDeclaration(declaration) ? declaration.importClause?.isTypeOnly : declaration.isTypeOnly)) return null;
         const importerId = this.graph.fileToModuleId.get(declaration.getSourceFile().fileName);
         const importer = importerId ? this.graph.modules.get(importerId) : undefined;
         const targetId = importer?.resolvedModuleRequests.get(moduleRequestKey(request));
@@ -19229,6 +19236,11 @@ class Emitter {
     private populateModuleNamespacePlan(plan: ModuleNamespacePlan): void {
         const moduleInfo = this.graph.modules.get(plan.moduleId);
         if (!moduleInfo) unsupported(plan.source, "module namespace source is outside the AOT module graph");
+        // A module that fails to load or link (itself or through a request)
+        // never evaluates, so its namespace is never observable and reads no
+        // binding of its original source.
+        this.failedModuleIds ??= new Set(moduleLoadFailures(this.graph).keys());
+        if (this.failedModuleIds.has(plan.moduleId)) { plan.exports = []; return; }
         let exportNames:string[];
         try {
             exportNames=exportedModuleNames<ModuleRequest, EmitterModuleExportRecord>(this.moduleExportRecord(moduleInfo),
@@ -21227,13 +21239,13 @@ class Emitter {
             add("arguments",object,root,"NULL",false,false);
         }
         for (const statement of sf.statements) {
-            if (!ts.isImportDeclaration(statement) || !statement.importClause || statement.importClause.isTypeOnly) continue;
+            if (!ts.isImportDeclaration(statement) || !statement.importClause || statement.importClause.isTypeOnly || typeScriptElided(statement)) continue;
             const clause = statement.importClause;
             const names: ts.Identifier[] = [];
-            if (clause.name) names.push(clause.name);
+            if (clause.name && !typeScriptElided(clause)) names.push(clause.name);
             if (clause.namedBindings) {
-                if (ts.isNamespaceImport(clause.namedBindings)) names.push(clause.namedBindings.name);
-                else for (const element of clause.namedBindings.elements) if (!element.isTypeOnly) names.push(element.name);
+                if (ts.isNamespaceImport(clause.namedBindings)) { if (!typeScriptElided(clause.namedBindings)) names.push(clause.namedBindings.name); }
+                else for (const element of clause.namedBindings.elements) if (!element.isTypeOnly && !typeScriptElided(element)) names.push(element.name);
             }
             for (const name of names) {
                 const imported = this.commonJsImportForIdentifier(name);
@@ -28240,6 +28252,8 @@ class Emitter {
             return;
         }
         if (stmt.kind === ts.SyntaxKind.EmptyStatement) return;
+        // A type declaration in a block has no runtime semantics.
+        if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) return;
         // A module, namespace-body or Script enum reached through a
         // statement graph (a module with top-level await) initializes its
         // binding as in the straight-line module body.
