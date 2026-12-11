@@ -751,6 +751,11 @@ const KNOWN_PRIMITIVE_TUPLES = 64;
  * at 1024, in about 13 minutes at 600 and 2 minutes at 256. 512 keeps the
  * documented 512-value counter (tests/property/loop-counter-source) exact. */
 const LOOP_COUNTER_VALUE_LIMIT = 512;
+/** Distinct values one logical expression (`a || b`, `a && b`, `a ?? b`)
+ * lists from a text operation it selects part of, before it keeps the whole
+ * operation instead (logicalLeftSelection): a cycle through the selection
+ * would otherwise list a new, longer String on every pass. */
+const LOGICAL_SELECTION_VALUE_LIMIT = 512;
 /** Constructors whose [[Call]] creates the same instance their
  * [[Construct]] does, NewTarget being the active function (ES2026 20.5.1.1
  * Error, 20.5.6.1.1 NativeError, 20.5.7.1.1 AggregateError, 23.1.1.1 Array). */
@@ -7913,13 +7918,35 @@ class SourceValueFlow {
      * they are unbounded; for || its truthy values and for ?? its values
      * other than null and undefined, in the same way. Otherwise || and ??
      * keep the whole value. */
-    private logicalLeftSelection(atom: Atom, operator: ts.SyntaxKind, rule: Rule): readonly Atom[] {
+    /** The values each logical expression's selections have listed
+     * (logicalLeftSelection's bound). */
+    private readonly logicalSelections = new Map<ts.Node, Set<Primitive>>();
+    private logicalLeftSelection(atom: Atom, operator: ts.SyntaxKind, rule: Rule, node: ts.Node): readonly Atom[] {
         const and = operator === ts.SyntaxKind.AmpersandAmpersandToken, or = operator === ts.SyntaxKind.BarBarToken;
         if (atom.tag === "text-operation") {
             const state = this.primitiveState(this.atomCell(atom), rule);
             if (state.pending && !state.pendingSource) return [];
             if (!state.proof.primitiveComplete) return [atom];
-            return state.proof.values.filter(value => and ? !value : or ? !!value : value !== null && value !== undefined).map(value => this.primitive(value));
+            const selected = state.proof.values.filter(value => and ? !value : or ? !!value : value !== null && value !== undefined);
+            // Every value selects the operand: the operation itself is the
+            // result. Listing its values instead would turn a cyclic text
+            // (a field that receives `"y" + e` where e's toString reads that
+            // field) into a new complete String each pass, an unbounded
+            // chain; the operation keeps the cycle visible to its proof.
+            if (selected.length === state.proof.values.length) return [atom];
+            // Otherwise the selection lists its values, up to a bound per
+            // logical expression: a cycle through one that drops a falsy value
+            // (`"" + (c ? "" : "y" + e)`) grows a new String each pass. Past
+            // the bound the whole operation is the result (fail closed: the
+            // dropped values are kept, never a value the program lacks).
+            let listed = this.logicalSelections.get(node);
+            if (!listed) {listed = new Set(); this.logicalSelections.set(node, listed);}
+            for (const value of selected) {
+                if (listed.has(value)) continue;
+                if (listed.size >= LOGICAL_SELECTION_VALUE_LIMIT) return [atom];
+                listed.add(value);
+            }
+            return selected.map(value => this.primitive(value));
         }
         if (!and) return [atom];
         const kinds = atom.tag === "non-string" ? atom.kinds ?? (KIND_PRIMITIVE & ~KIND_STRING) : atom.tag === "unknown-string" ? KIND_STRING : null;
@@ -11598,7 +11625,7 @@ class SourceValueFlow {
                 const left = this.cell(node.left), operator = node.operatorToken.kind, right = this.cell(node.right);
                 let rule!: Rule, evaluated = false;
                 rule = this.rule([left], () => { for (const atom of left.values) {
-                    if (this.logicalLeftSelects(atom, operator)) for (const selected of this.logicalLeftSelection(atom, operator, rule)) this.publish(result, selected);
+                    if (this.logicalLeftSelects(atom, operator)) for (const selected of this.logicalLeftSelection(atom, operator, rule, node)) this.publish(result, selected);
                     if (!evaluated && this.logicalRightEvaluated(atom, operator, rule)) {evaluated = true; this.copy(right, result);}
                 } });
             }
