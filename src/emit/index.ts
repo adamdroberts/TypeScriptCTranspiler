@@ -650,6 +650,10 @@ class Emitter {
     private commonJsExportReferences = new Map<string,Map<string,ts.Identifier>>();
     private commonJsExportReferenceOwners = new WeakMap<ts.Node,{info:ModuleInfo;name:string}>();
     private commonJsSourceFileFacts = new WeakMap<ts.SourceFile, boolean>();
+    /** The object TypeScript's CommonJS emit reads an import declaration's
+     * bindings from (its `m_1`): module.exports, __importDefault of it or
+     * __importStar of it, made once per declaration. */
+    private commonJsTypeScriptImportHolders = new Map<ts.ImportDeclaration, { value: string; root: string; kind: "module" | "default" | "star"; info: ModuleInfo }>();
     private commonJsRequireSources: Set<ts.SourceFile> | null = null;
     private requireDestructureTypes = new Map<ts.Symbol, CType>();
     /** Exact emitted C storage chosen for a source binding. */
@@ -12415,7 +12419,51 @@ class Emitter {
             declarations.every(declaration => this.isAmbientDeclaration(declaration) || this.isGlobalObjectExpandoDeclaration(declaration));
     }
 
-    private commonJsImportForIdentifier(id: ts.Identifier): { info: ModuleInfo; name: string | null } | null {
+    /** A TypeScript file emitted as CommonJS imports a CommonJS module as
+     * TypeScript 7 emits it (esModuleInterop is always on): a declaration
+     * with a namespace import, or with a default and another binding, reads
+     * from __importStar(module.exports); one with only a default from
+     * __importDefault(module.exports); one with only other names from
+     * module.exports itself. */
+    private commonJsTypeScriptImportHolder(statement: ts.ImportDeclaration, info: ModuleInfo): { value: string; root: string; kind: "module" | "default" | "star"; info: ModuleInfo } | null {
+        const importer = statement.getSourceFile();
+        if (this.isJavaScriptSourceFile(importer) || typeScriptModuleFormat(importer.fileName) !== "commonjs") return null;
+        const clause = statement.importClause;
+        if (!clause || clause.isTypeOnly) return null;
+        const existing = this.commonJsTypeScriptImportHolders.get(statement);
+        if (existing) return existing;
+        let hasDefault = !!clause.name, hasOther = false, star = false;
+        if (clause.namedBindings) {
+            if (ts.isNamespaceImport(clause.namedBindings)) star = true;
+            else for (const element of clause.namedBindings.elements) {
+                if (element.isTypeOnly) continue;
+                if ((element.propertyName ?? element.name).text === "default") hasDefault = true; else hasOther = true;
+            }
+        }
+        const holder = { value: this.freshTemp("_cjs_import_holder"), root: this.freshTemp("_cjs_import_holder_root"),
+            kind: star || hasDefault && hasOther ? "star" as const : hasDefault ? "default" as const : "module" as const, info };
+        this.commonJsTypeScriptImportHolders.set(statement, holder);
+        return holder;
+    }
+
+    /** Each holder is made where the module body starts, after the imported
+     * module has been evaluated, and keeps its identity. */
+    private emitCommonJsTypeScriptImportHolders(evaluation: CBuf, sf: ts.SourceFile): void {
+        for (const statement of sf.statements) {
+            if (!ts.isImportDeclaration(statement) || !ts.isStringLiteralLike(statement.moduleSpecifier)) continue;
+            const info = this.resolvedModuleInfoForDeclaration(statement);
+            if (!info || !this.isCommonJsSourceFile(info.sf)) continue;
+            const holder = this.commonJsTypeScriptImportHolder(statement, info);
+            if (!holder) continue;
+            this.agentStorage.declare("tsc_value_t", holder.value);
+            this.agentStorage.declare("void* volatile", holder.root);
+            const owner = this.commonJsModuleValue(info, false).c;
+            const value = holder.kind === "star" ? `tsc_commonjs_ts_import_star(${owner})` : holder.kind === "default" ? `tsc_commonjs_ts_import_default(${owner})` : owner;
+            evaluation.line(`${holder.value} = ${value}; ${holder.root} = tsc_value_gc_root(${holder.value});`);
+        }
+    }
+
+    private commonJsImportForIdentifier(id: ts.Identifier): { info: ModuleInfo; name: string | null; holder?: string } | null {
         const symbol = this.checker.getSymbolAtLocation(id);
         const declaration = (symbol?.declarations ?? []).find(node =>
             ts.isImportSpecifier(node) || ts.isImportClause(node) || ts.isNamespaceImport(node));
@@ -12429,11 +12477,17 @@ class Emitter {
             const target=this.moduleImportBindingForSymbol(symbol);
             return target?this.commonJsExportReferenceOwners.get(target)??null:null;
         }
+        const holder = this.commonJsTypeScriptImportHolder(statement, info);
         return { info, name: ts.isNamespaceImport(declaration) ? null :
-            ts.isImportSpecifier(declaration) ? (declaration.propertyName ?? declaration.name).text : "default" };
+            ts.isImportSpecifier(declaration) ? (declaration.propertyName ?? declaration.name).text : "default",
+            ...(holder ? { holder: holder.value } : {}) };
     }
 
-    private commonJsImportedValue(imported: { info: ModuleInfo; name: string | null }): { c: string; ty: CType } {
+    private commonJsImportedValue(imported: { info: ModuleInfo; name: string | null; holder?: string }): { c: string; ty: CType } {
+        // TypeScript's CommonJS emit reads each binding from the
+        // declaration's holder at every reference; the namespace is it.
+        if (imported.holder) return imported.name === null ? { c: imported.holder, ty: T_VALUE } :
+            { c: `tsc_value_get_prop(${imported.holder}, ${this.stringLit(imported.name)})`, ty: T_VALUE };
         const owner = this.commonJsModuleValue(imported.info, false);
         if (imported.name === null) return { c: `tsc_commonjs_namespace(${owner.c})`, ty: T_VALUE };
         // As in Bun, an ES module's default import of CommonJS is module.exports
@@ -12587,6 +12641,7 @@ class Emitter {
             this.emitModuleDefaultExportDeclarationInstantiation(instantiationBuf, sf);
             this.emitTopLevelLexicalInitializationStateInstantiation(instantiationBuf, sf);
             this.emitCommonJsModuleBinding(instantiationBuf, sf, modId);
+            this.emitCommonJsTypeScriptImportHolders(initBuf, sf);
             if (this.isSourceModuleEnvironment(sf)) this.emitSourceModuleEnvironment(instantiationBuf, initBuf, sf);
             else this.emitModuleFunctionCellInstantiation(instantiationBuf, sf);
             // Named source types join the same dependency collection as

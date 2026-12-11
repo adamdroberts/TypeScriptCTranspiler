@@ -382,6 +382,82 @@ tsc_value_t tsc_commonjs_namespace(tsc_value_t exports) {
     return tsc_value_object(namespace_object);
 }
 
+/* TypeScript 7's CommonJS import helpers. TypeScript 6.0 deprecated
+ * `esModuleInterop: false` and 7 removed it, so a TypeScript file emitted as
+ * CommonJS imports through __importDefault and __importStar, as TypeScript
+ * emits them:
+ *   __importDefault(mod): mod && mod.__esModule ? mod : { default: mod }
+ *   __importStar(mod): mod && mod.__esModule ? mod : a fresh object holding,
+ *     for each own String key of mod but "default", mod's own descriptor when
+ *     it is a non-writable, non-configurable data property and otherwise an
+ *     enumerable getter that reads mod[key] (__createBinding), then a
+ *     non-writable enumerable "default" whose value is mod (__setModuleDefault).
+ * Each call makes a new object; the emitter calls each once per import
+ * declaration. */
+static bool commonjs_ts_es_module(tsc_value_t mod) {
+    if (!tsc_value_is_truthy(mod)) return false;
+    return tsc_value_is_truthy(tsc_value_get_prop(mod, tsc_str_from_lit("__esModule", 10)));
+}
+tsc_value_t tsc_commonjs_ts_import_default(tsc_value_t mod) {
+    if (commonjs_ts_es_module(mod)) return mod;
+    void* volatile mod_root = tsc_value_gc_root(mod);
+    tsc_value_t holder = tsc_value_object(tsc_object_new());
+    void* volatile holder_root = tsc_value_gc_root(holder);
+    tsc_value_define_property(holder, tsc_str_from_lit("default", 7), mod);
+    (void)mod_root; (void)holder_root;
+    return holder;
+}
+typedef struct { tsc_value_t mod; void* mod_root; tsc_str_t* key; } commonjs_ts_binding_t;
+static tsc_value_t commonjs_ts_binding_get(void* env, tsc_value_t this_arg, tsc_array_t* args) {
+    (void)this_arg; (void)args;
+    const commonjs_ts_binding_t* binding = (const commonjs_ts_binding_t*)env;
+    return tsc_value_get_prop(binding->mod, binding->key);
+}
+tsc_value_t tsc_commonjs_ts_import_star(tsc_value_t mod) {
+    if (commonjs_ts_es_module(mod)) return mod;
+    void* volatile mod_root = tsc_value_gc_root(mod);
+    tsc_value_t holder = tsc_value_object(tsc_object_new());
+    void* volatile holder_root = tsc_value_gc_root(holder);
+    tsc_str_t* default_name = tsc_str_from_lit("default", 7);
+    if (!tsc_value_is_nullish(mod)) {
+        tsc_value_t object = tsc_value_to_object(mod);
+        void* volatile object_root = tsc_value_gc_root(object);
+        tsc_array_t* volatile keys = tsc_value_own_keys(object);
+        tsc_str_t* get_name = tsc_str_from_lit("get", 3), *writable_name = tsc_str_from_lit("writable", 8);
+        tsc_str_t* configurable_name = tsc_str_from_lit("configurable", 12);
+        for (size_t index = 0; keys && index < keys->len; index++) {
+            tsc_str_t* key = TSC_ARR(tsc_str_t*, keys, index);
+            if (!key || key->symbol_key || tsc_str_eq(key, default_name)) continue;
+            tsc_value_t descriptor = tsc_value_get_own_property_computed_descriptor(mod, tsc_value_string(key));
+            void* volatile descriptor_root = tsc_value_gc_root(descriptor);
+            // mod has no truthy __esModule here, so an accessor always takes
+            // a getter; a data property keeps its descriptor only when it is
+            // neither writable nor configurable.
+            bool getter = !tsc_value_is_object(descriptor) || tsc_value_has_prop(descriptor, get_name) ||
+                tsc_value_is_truthy(tsc_value_get_prop(descriptor, writable_name)) ||
+                tsc_value_is_truthy(tsc_value_get_prop(descriptor, configurable_name));
+            if (getter) {
+                commonjs_ts_binding_t* binding = TSC_GC_MALLOC(sizeof(*binding));
+                binding->mod = mod; binding->mod_root = tsc_value_gc_root(mod); binding->key = key;
+                tsc_value_t get = tsc_value_function_closure_named(commonjs_ts_binding_get, binding, 0, tsc_str_from_lit("get", 3));
+                void* volatile get_root = tsc_value_gc_root(get);
+                descriptor = tsc_value_object(tsc_object_new());
+                descriptor_root = tsc_value_gc_root(descriptor);
+                tsc_value_define_property(descriptor, tsc_str_from_lit("enumerable", 10), tsc_value_bool(true));
+                tsc_value_define_property(descriptor, get_name, get);
+                (void)get_root;
+            }
+            if (!tsc_value_define_computed_property_descriptor(holder, tsc_value_string(key), descriptor))
+                tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr("Cannot redefine property"));
+            (void)descriptor_root;
+        }
+        (void)object_root;
+    }
+    tsc_value_define_property_desc(holder, default_name, mod, true, false, true, true, true, false, true);
+    (void)mod_root; (void)holder_root;
+    return holder;
+}
+
 void tsc_module_namespace_finalize(tsc_object_t* object) {
     if (!object || !object->is_module_namespace || !object->extensible) return;
     if (!tsc_value_define_symbol_property_desc(

@@ -1644,6 +1644,8 @@ bool tsc_module_namespace_define(tsc_object_t* object, tsc_str_t* key, tsc_acces
 void tsc_module_namespace_finalize(tsc_object_t* object);
 tsc_value_t tsc_commonjs_default(tsc_value_t exports);
 tsc_value_t tsc_commonjs_namespace(tsc_value_t exports);
+tsc_value_t tsc_commonjs_ts_import_default(tsc_value_t mod);
+tsc_value_t tsc_commonjs_ts_import_star(tsc_value_t mod);
 bool tsc_object_set(tsc_object_t* o, tsc_str_t* key, tsc_value_t value);
 bool tsc_object_set_receiver(tsc_object_t* o, tsc_str_t* key, tsc_value_t value, tsc_value_t receiver);
 bool tsc_object_define(tsc_object_t* o, tsc_str_t* key, tsc_value_t value, bool writable, bool enumerable, bool configurable);

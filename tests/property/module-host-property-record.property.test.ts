@@ -29,9 +29,11 @@ test('CommonJS owner import profile survives preflight against explicit TypeScri
   const fixture=join(process.cwd(),'tests/e2e/cases/commonjs_module_owner');
   for(const name of ['owner.cjs','local.cjs','package.json'])await copyFile(join(fixture,name),join(root,name));
   const source=await readFile(join(fixture,'in.ts'),'utf8'),expected=await readFile(join(fixture,'expected.stdout'),'utf8');
-  // This is the existing native CommonJS import profile, not Node's ESM
-  // namespace/default interop. The adapter is explicit and independently run.
-  const erased=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ESNext,module:ts.ModuleKind.CommonJS,esModuleInterop:false}}).outputText;
+  // main.ts is in a CommonJS package scope, so TypeScript emits it as
+  // CommonJS with TypeScript 7's always-on esModuleInterop (__importDefault,
+  // __importStar); owner.cjs marks itself __esModule. The adapter is explicit
+  // and independently run.
+  const erased=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ESNext,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText;
   const reference=join(root,'reference.cjs');await writeFile(reference,erased);
   const oracle=nodeReferenceSync(['node','-e','const fs=require("node:fs");console.log=(...values)=>fs.writeSync(1,values.map(String).join(" ")+"\\n");require(process.argv[1]);',reference],{stdout:'pipe',stderr:'pipe',timeout:120000});
   expect({code:oracle.exitCode,stderr:oracle.stderr.toString(),stdout:oracle.stdout.toString()}).toEqual({code:0,stderr:'',stdout:expected});
