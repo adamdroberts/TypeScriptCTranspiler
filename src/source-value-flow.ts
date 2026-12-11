@@ -2980,10 +2980,16 @@ class SourceValueFlow {
         if(this.sourceFile(effect)===this.sourceFile(context)&&roots&&roots.first!==roots.last)return true;
         const activation=this.enclosingActivation(context);
         if(activation&&activation.kind==="ordinary"&&!this.activationTimed(activation)&&!this.repeatedActivationContext(context)&&!this.dynamicContext(effect)){
-            const origins=[...activation.active.values];
-            if(origins.length&&origins.every(origin=>origin.tag==="unknown"&&origin.origin&&origin.origin!==effect&&
-                (!this.dynamicContext(origin.origin)||ts.isCallExpression(origin.origin)&&!this.enclosingActivation(origin.origin))&&
-                !this.effectVisible(atom,origin.origin,true)))return false;
+            // The activation's origins are read in place: this check
+            // publishes nothing, so the set cannot grow while it runs.
+            const origins=activation.active.values;
+            if(origins.nonempty){
+                let hidden=true;
+                for(const origin of origins)if(!(origin.tag==="unknown"&&origin.origin&&origin.origin!==effect&&
+                    (!this.dynamicContext(origin.origin)||ts.isCallExpression(origin.origin)&&!this.enclosingActivation(origin.origin))&&
+                    !this.effectVisible(atom,origin.origin,true))){hidden=false;break;}
+                if(hidden)return false;
+            }
         }
         // Unrepresented or overlapping activations remain opaque. A repeated
         // root phase still finishes before the next surrounding source phase.
@@ -3021,8 +3027,12 @@ class SourceValueFlow {
     /** Store edges commit after their RHS. Other effects of the same
      * operation can happen earlier while resolving a reference or key. */
     private writeVisible(write:SourceWriteOrigin,context:ts.Node,argumentsRead:boolean):boolean {
-        const actor=this.enclosingActivation(write.origin),origins=actor?[...actor.active.values]:[];
-        if(origins.length&&origins.every(origin=>!this.effectVisible(origin,context,argumentsRead)))return false;
+        const actor=this.enclosingActivation(write.origin);
+        if(actor?.active.values.nonempty){
+            let hidden=true;
+            for(const origin of actor.active.values)if(this.effectVisible(origin,context,argumentsRead)){hidden=false;break;}
+            if(hidden)return false;
+        }
         if(!this.effectVisible(write,context,argumentsRead))return false;
         const file=this.sourceFile(context),roots=this.scriptOrder.get(file);
         if(!this.dynamicContext(context)&&!this.dynamicContext(write.origin)&&!this.sourceOrigins.has(file)&&
