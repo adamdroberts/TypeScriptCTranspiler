@@ -2498,6 +2498,18 @@ class SourceValueFlow {
         if(!origins){origins=this.conditionalEffectOrigins(node,callee,atom=>atom.tag==="unknown"||atom.tag==="opaque-object");this.opaqueCallOrigins.set(node,origins);}
         return origins===this.executionOrigins(node)?undefined:origins;
     }
+    /** A conversion intrinsic (Number, BigInt, Symbol) called with an
+     * abstract argument List. From a native escape (escapeGraph) the List
+     * holds only native values: converting one (ToPrimitive, ES2026 7.1.1)
+     * runs only methods of objects that already reached a native, and that
+     * escape invokes every such callable itself, so the call is no unknown
+     * code; it completes abruptly with a native TypeError or RangeError, or
+     * with what those methods throw, which reaches the escape's handler.
+     * Any other abstract List may hold arbitrary values: unknown code. */
+    private abstractConversionEffect(node:ts.Node,handler:Cell|undefined):void {
+        if(this.nativeEscapeInvocations.has(node)){if(handler)this.publish(handler,this.nativeException(node));return;}
+        if(handler)this.publish(handler,this.unknown);this.activateOpaqueEffect(node);
+    }
     private opaqueEffect(context?: ts.Node): void {
         this.opaqueEffectFrom(this.executionOrigins(context));
     }
@@ -3340,7 +3352,11 @@ class SourceValueFlow {
                         // target needs no repeated visibility proof on later reruns.
                         if(atom.tag!=="text-operation"&&target.values.ownHas(atom))continue;
                         if(origins&&atom.tag!=="unknown"||constraints.phases.some(phase=>!phase.activationOnly&&!this.effectVisible(atom,phase.context,phase.argumentsRead)))continue;
-                        if(atom.tag==="unknown"&&atom.origin&&target.values.ownUnknownCount()>=CAPTURE_ORIGIN_BOUND){this.publish(target,this.unknown);continue;}
+                        // Past the bound a view keeps one origin-free atom of the
+                        // same kind: a native value widens to the shared native
+                        // value (it may still alias only objects that reached a
+                        // native), not to unknown program code.
+                        if(atom.tag==="unknown"&&atom.origin&&target.values.ownUnknownCount()>=CAPTURE_ORIGIN_BOUND){this.publish(target,atom.native?this.nativeUnknown:this.unknown);continue;}
                         this.publish(target,atom.tag==="text-operation"?this.captureAtom(atom,constraints):atom);
                     }
                     for(const [facts,kind]of source.values.sources){cells.push(this.sourceCells.get(facts)!);modes.push(origins||kind==="origin"?1:2);}
@@ -9140,7 +9156,10 @@ class SourceValueFlow {
                     // constructors and resolvers can access captured source
                     // locations, so those locations retain an opaque effect.
                     this.opaqueCallableCaptures(cell,context);
-                }else if(atom.tag!=="builtin"||atom.name!=="Promise"){
+                }else if((atom.tag!=="builtin"||atom.name!=="Promise")&&!this.isNativeValue(atom)){
+                    // A native species constructs a native or a program
+                    // callable that reached a native and runs through that
+                    // native's escape: no unknown code.
                     this.opaqueEffect(context);
                 }
             }
@@ -9194,7 +9213,13 @@ class SourceValueFlow {
             const owner=this.ordinaryOwner(atom);
             if(!owner){
                 this.publish(value,atom);
-                if(atom.tag==="unknown"||atom.tag==="opaque-object"){
+                // A native value's then (Promise Resolve Functions, ES2026
+                // 27.2.1.3.2 steps 9-15) is a native or a program callable
+                // that reached a native and runs through that native's
+                // escape: no unknown code; it throws a native error or what
+                // such a callable throws, which reaches nativeThrown.
+                if(this.isNativeValue(atom)){this.publish(rejection,this.nativeException(context));this.copy(this.nativeThrown,rejection);}
+                else if(atom.tag==="unknown"||atom.tag==="opaque-object"){
                     this.publish(rejection,this.unknown);this.activateOpaqueEffect(context);
                 }
                 continue;
@@ -10236,6 +10261,18 @@ class SourceValueFlow {
             }
             for(const atom of text.values)if(atom.tag==="abrupt"||atom.tag==="pending-source")this.publish(result,atom);
             if(state.proof.primitiveComplete||state.pending&&!state.unresolved)return;
+            // With no callable reviver JSON.parse (ES2026 25.5.1) runs no
+            // program code: ParseText of any String gives a fresh tree of
+            // ordinary objects, arrays and primitives, or a SyntaxError. Its
+            // objects inherit this Realm's %Object.prototype% and
+            // %Array.prototype%, whose program members a later access of the
+            // native value may call: they run through an escape here.
+            if(reviver.values.nonempty&&[...reviver.values].every(atom=>atom.tag==="primitive")){
+                this.publish(result,this.nativeUnknown);this.publish(result,this.unknownString);this.publish(result,this.nonString);
+                const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"SyntaxError"));
+                this.escapeCallableArgument(this.objectPrototype(),context);this.escapeCallableArgument(this.arrayPrototype(),context);
+                return;
+            }
             this.publish(result,this.unknown);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.unknown);this.activateOpaqueEffect(context);
         });
         return result;
@@ -11791,7 +11828,16 @@ class SourceValueFlow {
                         // An unmodelled member of a builtin (`Iterator.from`, a static the
                         // model has no operation for) is a native too: its receiver holds
                         // only builtin values, so it cannot be user code.
-                        const builtinMember=this.isNativeValue(atom)||atom.tag==="unknown"&&!proxy&&invocation.receiver!==this.empty&&invocation.receiver.values.nonempty&&
+                        // A Proxy whose [[ProxyHandler]] values are all native
+                        // values: its call or construct trap (ES2026 10.5.12-13)
+                        // is read from such a value, so it is a native or a
+                        // program callable that reached a native and runs
+                        // through that native's escape; with no trap the target
+                        // receives the call above. Either way it is no unknown
+                        // code, and it is called as a native with the handler,
+                        // the target and the call's receiver and arguments.
+                        const nativeProxy=!!proxy&&proxy.handler.values.nonempty&&[...proxy.handler.values].every(value=>this.isNativeValue(value)||value===this.primitive(null));
+                        const builtinMember=this.isNativeValue(atom)||nativeProxy||atom.tag==="unknown"&&!proxy&&invocation.receiver!==this.empty&&invocation.receiver.values.nonempty&&
                             [...invocation.receiver.values].every(value=>value.tag==="builtin"||value.tag==="intrinsic"||value.tag==="operation"||this.isNativeValue(value));
                         const directCallees:ReadonlySet<number>|"all"|undefined=atom.tag==="operation"&&!GLOBAL_EFFECT_OPERATIONS.has(atom.operation)?NATIVE_DIRECT_CALLEE_POSITIONS.get(atom.operation)??"all":builtinMember?"all":undefined;
                         const arrayEffect=atom.tag==="operation"?NATIVE_ARRAY_RECEIVER_EFFECTS.get(atom.operation):undefined;
@@ -12394,17 +12440,31 @@ class SourceValueFlow {
                         if(invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));continue;}
                         const member=atom.operation.slice("promise-member:".length);
                         if(runtimePromiseMethods.get(member)?.static){
-                            this.watch(rule,invocation.receiver);
-                            const receivers=[...invocation.receiver.values];if(!receivers.length)continue;
+                            // In `C.member(...)` the receiver is a value of C
+                            // whose prototype chain supplies the member: on any
+                            // other value the call throws a TypeError before
+                            // the static runs (Call, ES2026 7.3.14).
+                            const receiver=this.staticMemberCallKey(node)===member?this.memberReceiver(invocation.receiver,member,node):invocation.receiver;
+                            this.watch(rule,receiver);
+                            const receivers=[...receiver.values];if(!receivers.length)continue;
                             // NewPromiseCapability(C) throws TypeError before
                             // any call when C is not a constructor: a primitive,
                             // a native function or namespace member (an
                             // operation atom such as eval or Math.max) or a
                             // non-constructor global never escapes as a receiver.
-                            const nonConstructor=(receiver:Atom):boolean=>receiver.tag==="primitive"||receiver.tag==="operation"||receiver.tag==="builtin"&&NON_CONSTRUCTOR_BUILTINS.has(receiver.name);
+                            // A non-callable ordinary object (not a Proxy) is no
+                            // constructor either (IsConstructor, ES2026 7.2.4).
+                            const nonConstructor=(receiver:Atom):boolean=>receiver.tag==="primitive"||receiver.tag==="operation"||receiver.tag==="builtin"&&NON_CONSTRUCTOR_BUILTINS.has(receiver.name)||
+                                receiver.tag==="object"&&!this.ordinaryOwner(receiver)?.proxy;
                             if(receivers.some(nonConstructor)){const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
-                            if(receivers.some(receiver=>!nonConstructor(receiver)&&(receiver.tag!=="builtin"||receiver.name!=="Promise"))){
-                                this.publish(result,this.unknown);this.opaqueCallableCaptures(invocation.receiver,node);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.unknown);
+                            const others=receivers.filter(receiver=>!nonConstructor(receiver)&&(receiver.tag!=="builtin"||receiver.name!=="Promise"));
+                            // NewPromiseCapability(C) of a native C constructs a
+                            // native or a program callable that reached a native
+                            // and runs through that native's escape: no unknown
+                            // code; its throw is a native error or nativeThrown.
+                            if(others.length&&others.every(other=>this.isNativeValue(other))){this.publish(result,this.nativeUnknown);const handler=this.exceptionHandlers.get(node);if(handler){this.publish(handler,this.nativeException(node));this.copy(this.nativeThrown,handler);}}
+                            else if(others.length){
+                                this.publish(result,this.unknown);this.opaqueCallableCaptures(receiver,node);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.unknown);
                             }
                             if(!receivers.some(receiver=>receiver.tag==="builtin"&&receiver.name==="Promise"))continue;
                             if(member==="resolve"||member==="reject"){
@@ -12557,7 +12617,7 @@ class SourceValueFlow {
                         if (NUMERIC_CONVERSIONS.has(atom.name)) {
                             const handler = this.exceptionHandlers.get(node);
                             if(invocation.construct){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node));continue;}
-                            if (!argv) {this.publish(result, invocation.construct ? this.opaqueObject : this.nonString); if (handler) this.publish(handler, this.unknown); this.activateOpaqueEffect(node); continue;}
+                            if (!argv) {this.publish(result, invocation.construct ? this.opaqueObject : this.nonString); this.abstractConversionEffect(node, handler); continue;}
                             if (atom.name === "Number" && argv.length === 0) {if (!invocation.construct) this.publish(result, this.primitive(0)); continue;}
                             const converted = this.coerceCell(argv[0] ?? omittedArgument, node, atom.name); this.watchText(rule, converted);
                             if (!invocation.construct) this.copy(converted, result);
@@ -12567,7 +12627,7 @@ class SourceValueFlow {
                             const handler = this.exceptionHandlers.get(node);
                             if (invocation.construct) {this.publish(result, this.abrupt); if (handler) this.publish(handler, this.nativeException(node)); continue;}
                             this.normalResults.set(result, this.nonString);
-                            if (!argv) {this.publish(result, this.nonString); if (handler) this.publish(handler, this.unknown); this.activateOpaqueEffect(node); continue;}
+                            if (!argv) {this.publish(result, this.nonString); this.abstractConversionEffect(node, handler); continue;}
                             let allocations = this.symbolAllocations.get(node);
                             if (!allocations) {allocations = new Map(); this.symbolAllocations.set(node, allocations);}
                             const descriptions: (string | undefined)[] = [];
