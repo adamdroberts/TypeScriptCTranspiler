@@ -9129,12 +9129,13 @@ class SourceValueFlow {
      * undefined (C need not call the executor), in which case calling it
      * throws the TypeError IsCallable demands. An abrupt Construct reaches
      * the caller's handler. */
-    /** A program constructor whose instances are ordinary objects: a
-     * function that is no class. A class may derive %Promise%, whose
-     * super() instances are not yet represented with promise state, so
-     * its capabilities keep the opaque path. */
+    /** A program constructor whose NewPromiseCapability the analysis
+     * models: a function or a class (with or without its own constructor).
+     * A class deriving %Promise% constructs the promise its super() creates:
+     * super() binds that promise as this and the construct result is that
+     * binding, so its capability promise carries promise state. */
     private ordinaryCapabilityConstructor(atom:Atom):boolean {
-        return atom.tag==="function"&&!!atom.owner.node&&!ts.isClassLike(atom.owner.node)&&!ts.isConstructorDeclaration(atom.owner.node);
+        return atom.tag==="function"&&(!!atom.owner.node||ts.isClassLike(atom.owner.definition));
     }
     private promiseCapability(constructor:Cell,context:ts.Node):{promise:Cell;resolve:Cell;reject:Cell;called:Cell} {
         let capabilities=this.promiseCapabilities.get(context);if(!capabilities){capabilities=new Map();this.promiseCapabilities.set(context,capabilities);}
@@ -9280,11 +9281,10 @@ class SourceValueFlow {
             if(valid.values.has(this.primitive(true))){
                 this.publish(normal,this.primitive(true));
                 if(atom.tag==="function"||atom.tag==="bound"){
-                    // An ordinary program species builds the derived promise
-                    // through NewPromiseCapability (promiseReaction). Another
-                    // (a class, whose %Promise% super() instance is not yet
-                    // represented, or a bound function) is not modelled: its
-                    // captured locations keep an opaque effect.
+                    // A program species (a function or a class) builds the
+                    // derived promise through NewPromiseCapability
+                    // (promiseReaction). Another (a bound function) is not
+                    // modelled: its captured locations keep an opaque effect.
                     if(!this.ordinaryCapabilityConstructor(atom))this.opaqueCallableCaptures(cell,context);
                     let programs=this.promiseProgramSpecies.get(normal);if(!programs){programs=this.newCell();this.promiseProgramSpecies.set(normal,programs);}
                     this.publish(programs,atom);
@@ -11673,6 +11673,11 @@ class SourceValueFlow {
             const callee = ts.isCallExpression(node) && node.questionDotToken ? this.nonNullish(this.cell(target)) : this.cell(target);
             this.invoke(node,superOwner?.base ?? callee,receiver,parts,result,ts.isNewExpression(node) || !!superOwner,
                 ts.isCallExpression(node) && !node.questionDotToken && ts.isIdentifier(target) && target.text === "eval");
+            // SuperCall binds this to the result of Construct (ES2026
+            // 13.3.7.1 step 6): a promise that a %Promise% base (directly or
+            // through another derived class) constructs is that binding.
+            // Other results keep the receiver the derived construction made.
+            if(superOwner){const bound=superOwner.receiver;this.rule([result],()=>{for(const value of result.values)if(value.tag==="promise")this.publish(bound,value);});}
         }
     }
     /** ImportCall operand evaluation is synchronous; conversion and option
@@ -12743,6 +12748,13 @@ class SourceValueFlow {
                             }
                         }
                         this.publish(result!,{tag:"object",owner});
+                        // A derived class constructor's result is its this
+                        // binding after super() (ES2026 10.2.2 step 12): the
+                        // promise a %Promise% super() created is that binding.
+                        if(atom.tag==="function"&&invocation.construct&&ts.isClassLike(atom.owner.definition)&&atom.owner.base&&atom.owner.node){
+                            const bound=atom.owner.receiver,constructed=result!;
+                            this.rule([bound],()=>{for(const value of bound.values)if(value.tag==="promise")this.publish(constructed,value);});
+                        }
                     }
                     const evolvingPrimitiveResult = constructorArguments !== undefined || atom.tag === "builtin" && (atom.normalResult === "primitive-string" || atom.name === "Symbol" || NUMERIC_CONVERSIONS.has(atom.name));
                     if (!evolvingPrimitiveResult && (atom.tag !== "operation" || PROPERTY_MUTATIONS.has(atom.operation)) && handled(atom, signature)) continue;
