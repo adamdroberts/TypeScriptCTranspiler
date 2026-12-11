@@ -18946,11 +18946,28 @@ class Emitter {
         return this.checker.getAliasedSymbol(symbol);
     }
 
+    /** In a JavaScript file the checker merges a binding with what a CommonJS
+     * export assignment declares (`module.exports = owner`) only once it
+     * resolves that module, so getSymbolAtLocation gives the binder's symbol
+     * before the merge and a transient merged symbol after it. A binding's
+     * identity is its declaration's binder symbol either way. */
+    private bindingSymbolOfMerge(sym: ts.Symbol | undefined): ts.Symbol | undefined {
+        if (!sym || !(sym.flags & ts.SymbolFlags.Transient)) return sym;
+        for (const declaration of sym.declarations ?? []) {
+            if (!ts.isVariableDeclaration(declaration) && !ts.isBindingElement(declaration) && !ts.isFunctionDeclaration(declaration) && !ts.isClassDeclaration(declaration)) continue;
+            const bound = (declaration as ts.Node & { symbol?: ts.Symbol }).symbol;
+            if (bound && bound !== sym && bound.escapedName === sym.escapedName &&
+                bound.flags & (ts.SymbolFlags.Variable | ts.SymbolFlags.Function | ts.SymbolFlags.Class)) return bound;
+        }
+        return sym;
+    }
+
     private symbolForIdentifier(id: ts.Identifier): ts.Symbol | undefined {
         const reference=this.bindingInitializerReferences.get(id);
         if(reference)return canonicalParameterBindingSymbol(this.checker,id,reference);
         const parameterReference = this.parameterScopeReference(id);
         let sym = parameterReference ? parameterReference.symbol : this.checker.getSymbolAtLocation(id);
+        sym = this.bindingSymbolOfMerge(sym);
         // The checker intentionally stops lookup inside a WithStatement;
         // binding declarations still have canonical binder identities.
         if (!sym && !parameterReference && this.withEnvironmentReferenceName(id) &&
