@@ -83,7 +83,19 @@ export class SourceEvaluationOrder {
     private sourceFile(node:ts.Node):ts.SourceFile {
         let source=this.sourceFiles.get(node);if(!source){source=node.getSourceFile();this.sourceFiles.set(node,source);}return source;
     }
+    // Node starts and the order itself depend only on the syntax trees, which
+    // never change, so both are computed once per node and node pair.
+    private readonly starts=new WeakMap<ts.Node,number>();
+    private start(node:ts.Node,source:ts.SourceFile):number {
+        let start=this.starts.get(node);if(start===undefined){start=node.getStart(source);this.starts.set(node,start);}return start;
+    }
+    private readonly orders=new WeakMap<ts.Node,Map<ts.Node,boolean>>();
     before(left:ts.Node,right:ts.Node):boolean {
+        let known=this.orders.get(left);if(!known){known=new Map();this.orders.set(left,known);}
+        let order=known.get(right);if(order===undefined){order=this.order(left,right);known.set(right,order);}
+        return order;
+    }
+    private order(left:ts.Node,right:ts.Node):boolean {
         const source=this.sourceFile(left);
         if(left===right||source!==this.sourceFile(right))return false;
         const before=this.path(left),after=this.path(right);
@@ -93,9 +105,9 @@ export class SourceEvaluationOrder {
             if(!('domain' in a)||!('domain' in b)||a.domain!==b.domain)return false;
             if(a.index!==b.index)return a.index<b.index;
         }
-        const end=left.getEnd(),start=right.getStart(source);
+        const end=left.getEnd(),start=this.start(right,source);
         // Coincident completion points carry no order unless their region
         // stages establish one. In particular, before is irreflexive.
-        return end<start||end===start&&(left.getStart(source)!==end||right.getEnd()!==start);
+        return end<start||end===start&&(this.start(left,source)!==end||right.getEnd()!==start);
     }
 }
