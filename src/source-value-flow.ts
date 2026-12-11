@@ -34,8 +34,13 @@ export interface SourceValueGraphEntries {
     /** The host whose global object the program runs on. Under the Test262
      * host the global object holds exactly the runtime's global bindings, the
      * host's `print` and `$262` and the declarations of the analysed
-     * scripts, so a reference to any other name is unresolvable. */
-    readonly host?: "test262";
+     * scripts, so a reference to any other name is unresolvable. Under the
+     * compiled runtime's host the global object holds exactly the runtime's
+     * global bindings and what the program defines on it (the realm's
+     * InitializeHostDefinedRealm, ES2026 9.6), so a property of it the program
+     * never binds or writes is absent rather than a value the host provides.
+     * Without a host either may be an external input. */
+    readonly host?: "test262"|"runtime";
     readonly functions?: readonly FunctionConstructorEntry[];
     readonly evaluations?: readonly { readonly source: string; readonly entry: string | null; readonly kind?: string; readonly domain?: string }[];
 }
@@ -78,7 +83,7 @@ type FunctionNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFun
 type CallableDefinition = FunctionNode | ts.ClassDeclaration | ts.ClassExpression;
 type Domain = "constructor" | "prototype" | "instance";
 type CollectionKind = "Map" | "Set";
-type Operation = "object-value-of" | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | "reflect-has" | "reflect-define-property" | `reflect-extensibility:${"isExtensible"|"preventExtensions"}` | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "host-detach-array-buffer" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
+type Operation = "object-value-of" | `promise-capability-executor:${number}` | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | "reflect-has" | "reflect-define-property" | `reflect-extensibility:${"isExtensible"|"preventExtensions"}` | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "host-detach-array-buffer" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
     "proxy-revocable" | "proxy-revoke" | "define-property" | "define-properties" | "create-object" | "set-property" | "delete-property" | "own-descriptor" | "own-descriptors" | "function-text" | "object-locale-text" | "object-text" | "symbol-for" | "symbol-key-for" | "array-join" | "array-text" | "array-values" | "array-keys" | "array-entries" | "json-stringify" | "json-parse" | "json-raw" | "json-is-raw" | "error-text" | "error-brand" | "array-brand" | "array-from" | "util-format" | "native-require" | `set-composition:${string}` | `collection-iterator:${string}` | "regexp-string-iterator-next" | `iterator-helper:${string}` | "wrap-iterator:next" | "wrap-iterator:return" | "string-iterator" | "string-iterator-next" | "iterator-helper-next" | "iterator-helper-return" | `collection-member:${string}` | "promise-finally-forward" | `promise-element:${number}` | "species-getter" | "proto-accessor:get" | "proto-accessor:set" | `promise-member:${string}` | `generator-member:${string}` | `agent-member:${string}` | `primitive-value:${string}` | `primitive-text:${string}` | `math-member:${string}` | `atomics-member:${string}` | `primitive-member:${string}`;
 type Primitive = SourcePrimitive;
 /** Callables and collection-iterator cells reachable from one escaping value;
@@ -1045,6 +1050,15 @@ class SourceValueFlow {
     private readonly promiseConstructions = new Map<ts.Node,Map<string,Cell>>();
     /** The List each Promise combinator element function appends its argument to. */
     private readonly promiseElementSinks = new Map<Operation,Cell>();
+    /** GetCapabilitiesExecutor closures (ES2026 27.2.1.5.1): each records
+     * the resolve and reject functions its constructor passes to it. */
+    private readonly promiseCapabilityExecutors = new Map<Operation,{resolve:Cell;reject:Cell}>();
+    private readonly promiseCapabilities = new Map<ts.Node,Map<Cell,{promise:Cell;resolve:Cell;reject:Cell;called:Cell}>>();
+    private readonly promiseCapabilityInputs = new WeakMap<ts.Node,Set<string>>();
+    private readonly capabilityConstructions = new WeakMap<object,ts.Node>();
+    /** The program-function species values a promiseSpeciesReady check
+     * accepted, by its readiness cell. */
+    private readonly promiseProgramSpecies = new WeakMap<Cell,Cell>();
     private readonly yieldDelegations = new Map<ts.Node,Cell>();
     private readonly promiseDestinations = new Map<Cell,Map<Cell,SourcePromiseDestination>>();
     private readonly instanceSources = new Map<ts.Node,Map<string,Cell>>();
@@ -1498,9 +1512,12 @@ class SourceValueFlow {
     private readonly checker: ts.TypeChecker;
     private readonly invalidEvaluations = new Set<string>();
     private readonly test262Host:boolean;
+    /** The host's global object holds no property beyond the runtime's
+     * global bindings, the host's own names and what the program defines. */
+    private readonly closedGlobalObject:boolean;
     constructor(private readonly program: ts.Program, entries: SourceValueGraphEntries, private readonly domain?:string, sources?:ReadonlySet<ts.SourceFile>) {
         this.checker = program.getTypeChecker();
-        this.test262Host=entries.host==="test262";
+        this.test262Host=entries.host==="test262";this.closedGlobalObject=entries.host!==undefined;
         this.publish(this.currentRealmCell,this.currentRealm.record);
         for (const [index,filename] of (entries.roots??[]).entries()) {
             const file=program.getSourceFile(sourceUnitFileName(program,path.resolve(filename),"script"));
@@ -9031,6 +9048,42 @@ class SourceValueFlow {
         });
         (destination.resolvers??=new Map()).set(allocation,resolvers);return resolvers;
     }
+    /** NewPromiseCapability(C) for a program constructor C (ES2026
+     * 27.2.1.5): Construct(C, « executor ») with a GetCapabilitiesExecutor
+     * closure, whose calls record [[Resolve]] and [[Reject]]. Each may stay
+     * undefined (C need not call the executor), in which case calling it
+     * throws the TypeError IsCallable demands. An abrupt Construct reaches
+     * the caller's handler. */
+    /** A program constructor whose instances are ordinary objects: a
+     * function that is no class. A class may derive %Promise%, whose
+     * super() instances are not yet represented with promise state, so
+     * its capabilities keep the opaque path. */
+    private ordinaryCapabilityConstructor(atom:Atom):boolean {
+        return atom.tag==="function"&&!!atom.owner.node&&!ts.isClassLike(atom.owner.node)&&!ts.isConstructorDeclaration(atom.owner.node);
+    }
+    private promiseCapability(constructor:Cell,context:ts.Node):{promise:Cell;resolve:Cell;reject:Cell;called:Cell} {
+        let capabilities=this.promiseCapabilities.get(context);if(!capabilities){capabilities=new Map();this.promiseCapabilities.set(context,capabilities);}
+        const prior=capabilities.get(constructor);if(prior)return prior;
+        const resolve=this.newCell(),reject=this.newCell(),promise=this.newCell(),called=this.newCell();
+        this.publish(resolve,this.primitive(undefined));this.publish(reject,this.primitive(undefined));
+        const operation=`promise-capability-executor:${this.promiseCapabilityExecutors.size}` as const;
+        this.promiseCapabilityExecutors.set(operation,{resolve,reject});
+        const capability={promise,resolve,reject,called};capabilities.set(constructor,capability);
+        // The Construct is its own invocation, inside the static's call: its
+        // abrupt completion is the static's.
+        const construction=ts.setTextRange(ts.factory.createEmptyStatement(),context);(construction as ts.Node&{parent:ts.Node}).parent=context;
+        const handler=this.exceptionHandlers.get(context);if(handler)this.exceptionHandlers.set(construction,handler);
+        const allocated=this.newCell();this.publish(allocated,{tag:"object",owner:this.owner(construction)});
+        this.invoke(construction,constructor,allocated,[{cell:this.atomCell(this.operation(operation)),spread:false}],promise,true);
+        // IsCallable([[Resolve]]) and IsCallable([[Reject]]) (step 8): a
+        // value C's executor call did not make callable throws a TypeError
+        // from NewPromiseCapability itself.
+        if(handler)for(const recorded of [resolve,reject]){
+            const watch=this.rule([recorded],()=>{for(const atom of recorded.values)if(!(this.primitiveKinds(this.atomCell(atom))&KIND_FUNCTION)){this.publish(handler,this.nativeException(context,"TypeError"));return;}});void watch;
+        }
+        this.capabilityConstructions.set(capability,construction);
+        return capability;
+    }
     private promiseStaticCapability(member:string,context:ts.Node,args:readonly Cell[]|null):Cell {
         let calls=this.promiseConstructions.get(context);if(!calls){calls=new Map();this.promiseConstructions.set(context,calls);}
         const key=member+":"+(args?.map(cell=>cell.id).join(",")??"unknown"),prior=calls.get(key);if(prior)return prior;
@@ -9152,10 +9205,14 @@ class SourceValueFlow {
             if(valid.values.has(this.primitive(true))){
                 this.publish(normal,this.primitive(true));
                 if(atom.tag==="function"||atom.tag==="bound"){
-                    // Custom capabilities are not represented yet. Their
-                    // constructors and resolvers can access captured source
-                    // locations, so those locations retain an opaque effect.
-                    this.opaqueCallableCaptures(cell,context);
+                    // An ordinary program species builds the derived promise
+                    // through NewPromiseCapability (promiseReaction). Another
+                    // (a class, whose %Promise% super() instance is not yet
+                    // represented, or a bound function) is not modelled: its
+                    // captured locations keep an opaque effect.
+                    if(!this.ordinaryCapabilityConstructor(atom))this.opaqueCallableCaptures(cell,context);
+                    let programs=this.promiseProgramSpecies.get(normal);if(!programs){programs=this.newCell();this.promiseProgramSpecies.set(normal,programs);}
+                    this.publish(programs,atom);
                 }else if((atom.tag!=="builtin"||atom.name!=="Promise")&&!this.isNativeValue(atom)){
                     // A native species constructs a native or a program
                     // callable that reached a native and runs through that
@@ -9317,6 +9374,28 @@ class SourceValueFlow {
             const instance=this.newCell();this.publish(instance,promise);
             const ready=this.promiseSpeciesReady(instance,context);
             this.rule([ready],()=>{if(ready.values.has(this.primitive(true)))this.publish(result,{tag:"promise",value,rejection})});
+            // PerformPromiseThen with NewPromiseCapability(C) for a program
+            // species C (ES2026 27.2.5.4): the result is C's constructed
+            // object, settled by calling the [[Resolve]] or [[Reject]] that
+            // C's executor received with the reaction's outcome.
+            let programs=this.promiseProgramSpecies.get(ready);if(!programs){programs=this.newCell();this.promiseProgramSpecies.set(ready,programs);}
+            const constructors=programs,built=new Set<Atom>();
+            this.rule([constructors],()=>{for(const species of constructors.values){
+                if(built.has(species)||!this.ordinaryCapabilityConstructor(species))continue;built.add(species);
+                const capability=this.promiseCapability(this.atomCell(species),context);this.copy(capability.promise,result);
+                // Each recorded function runs once the reaction can settle
+                // that way: [[Resolve]] with a fulfilment, [[Reject]] with a
+                // rejection.
+                for(const [outcome,settle] of [[value,capability.resolve],[rejection,capability.reject]] as const){
+                    let settled=false;const watch=this.rule([outcome],()=>{
+                        if(settled||![...outcome.values].some(atom=>atom.tag!=="abrupt"&&atom.tag!=="pending-source"))return;settled=true;
+                        // The job's Call of [[Resolve]] or [[Reject]] rejects
+                        // nothing when it completes abruptly (27.2.2.1).
+                        const job=ts.setTextRange(ts.factory.createEmptyStatement(),context);(job as ts.Node&{parent:ts.Node}).parent=callbackContext;this.exceptionHandlers.set(job,this.exceptionCell());
+                        this.invoke(job,settle,this.empty,[{cell:outcome,spread:false}],this.newCell());
+                    });void watch;
+                }
+            }});
             for(const route of [{input:promise.value,handler:fulfilled,rejected:false},{input:promise.rejection,handler:rejected,rejected:true}]){
                 const callee=this.newCell(),returned=this.newCell();
                 this.rule([route.input,route.handler,ready],()=>{
@@ -9577,9 +9656,10 @@ class SourceValueFlow {
     }
     private read(atom: Atom, base: Cell, key: SourcePropertyKey, result: Cell, handler?: Cell, rule?: Rule, context?: ts.Node, ownOnly=false): void {
         // Without the Test262 host an unresolved name is an external input
-        // (absentAmbientReference); so is the global object's property of
-        // that name, unless the program binds or writes it.
-        if(atom.tag==="global"&&atom.realm===this.currentRealm&&!this.test262Host&&!ownOnly&&typeof key==="string"&&!runtimeGlobalBindings.has(key)&&!TEST262_HOST_NAMES.has(key)){
+        // (absentAmbientReference); without a host whose global object is
+        // closed, so is the global object's property of that name, unless the
+        // program binds or writes it.
+        if(atom.tag==="global"&&atom.realm===this.currentRealm&&!this.closedGlobalObject&&!ownOnly&&typeof key==="string"&&!runtimeGlobalBindings.has(key)&&!TEST262_HOST_NAMES.has(key)){
             let results=this.externalGlobalReads.get(key);if(!results){results=new Set();this.externalGlobalReads.set(key,results);}results.add(result);
         }
         if(atom.tag==="primitive"&&typeof atom.value==="string"){
@@ -12429,6 +12509,16 @@ class SourceValueFlow {
                         }
                         this.publish(result,this.primitive(undefined));continue;
                     }
+                    // A capability executor stores its first two arguments as
+                    // [[Resolve]] and [[Reject]]; a second call that finds them
+                    // set throws a TypeError. It is no constructor.
+                    if(atom.tag==="operation"&&atom.operation.startsWith("promise-capability-executor:")) {
+                        const handler=this.exceptionHandlers.get(node);
+                        if(invocation.construct){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
+                        const sinks=this.promiseCapabilityExecutors.get(atom.operation)!;
+                        this.copy(argument(0)??omittedArgument,sinks.resolve);this.copy(argument(1)??omittedArgument,sinks.reject);
+                        this.publish(result,this.primitive(undefined));continue;
+                    }
                     if(atom.tag==="operation"&&atom.operation.startsWith("promise-element:")) {
                         if(invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
                         this.copy(argument(0)??omittedArgument,this.promiseElementSinks.get(atom.operation)!);this.publish(result,this.primitive(undefined));continue;
@@ -12464,7 +12554,26 @@ class SourceValueFlow {
                             // code; its throw is a native error or nativeThrown.
                             if(others.length&&others.every(other=>this.isNativeValue(other))){this.publish(result,this.nativeUnknown);const handler=this.exceptionHandlers.get(node);if(handler){this.publish(handler,this.nativeException(node));this.copy(this.nativeThrown,handler);}}
                             else if(others.length){
-                                this.publish(result,this.unknown);this.opaqueCallableCaptures(receiver,node);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.unknown);
+                                // Promise.resolve and Promise.reject with a program
+                                // constructor C (ES2026 27.2.4.7-27.2.4.8, PromiseResolve
+                                // 27.2.4.7.1): NewPromiseCapability(C), then a call of its
+                                // [[Resolve]] or [[Reject]] with the argument; resolve
+                                // returns the argument itself when it is a promise whose
+                                // constructor is C. Other statics and other receivers
+                                // keep the opaque path.
+                                const program=others.filter(other=>this.ordinaryCapabilityConstructor(other));
+                                const modelled=(member==="resolve"||member==="reject")&&program.length===others.filter(other=>!this.isNativeValue(other)).length;
+                                if(modelled){
+                                    const input=argument(0)??omittedArgument;
+                                    for(const constructor of program){
+                                        const capability=this.promiseCapability(this.atomCell(constructor),node);this.copy(capability.promise,result);
+                                        this.invoke(this.capabilityConstructions.get(capability)!,member==="resolve"?capability.resolve:capability.reject,this.empty,[{cell:input,spread:false}],capability.called);
+                                    }
+                                    let inputs=this.promiseCapabilityInputs.get(node);if(!inputs){inputs=new Set();this.promiseCapabilityInputs.set(node,inputs);}
+                                    if(member==="resolve"&&!inputs.has(input.id+":"+result.id)){inputs.add(input.id+":"+result.id);const returned=result;this.rule([input],()=>{for(const atom of input.values)if(atom.tag!=="primitive"&&atom.tag!=="non-string"&&atom.tag!=="unknown-string"&&atom.tag!=="text-operation")this.publish(returned,atom);});}
+                                }else{
+                                    this.publish(result,this.unknown);this.opaqueCallableCaptures(receiver,node);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.unknown);
+                                }
                             }
                             if(!receivers.some(receiver=>receiver.tag==="builtin"&&receiver.name==="Promise"))continue;
                             if(member==="resolve"||member==="reject"){

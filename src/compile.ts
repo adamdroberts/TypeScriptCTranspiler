@@ -254,7 +254,7 @@ function permanentLimitDiagnostics(
     const checker = program.getTypeChecker();
     const finiteEvalCalls = new Map<ts.Node, boolean>();
     const sourceEval = opts.sourceEval ?? opts.test262Observation;
-    if (sourceEval) for (const invocation of sourceEvaluationInvocations(program,{...(opts.test262Observation?{host:"test262" as const}:{}),roots: opts.sourceRoots, functions: opts.functionEntries, evaluations:[
+    if (sourceEval) for (const invocation of sourceEvaluationInvocations(program,{host:opts.test262Observation?"test262" as const:"runtime" as const,roots: opts.sourceRoots, functions: opts.functionEntries, evaluations:[
         // Each entry keeps its kind, as in the emit pass: the analysis gives an
         // eval or Script source the environment of the Realm that runs it.
         ...(sourceEval.agentEntries ?? []).map(entry => ({ ...entry, kind: "agent" as const })),
@@ -885,7 +885,7 @@ async function compileWithDiagnostics(opts: CompileOptions, writeDiagnostic: (me
     // through the same JS parser/binder and ordinary function lowering.
     for (;;) {
         let addedRoot = false;
-        const graphEntries = { ...(opts.test262Observation?{host:"test262" as const}:{}), roots:opts.initializationEntries??[opts.entry],functions: [...functionEntries.values()], evaluations: [...evalEntries.values()] };
+        const graphEntries = { host:opts.test262Observation?"test262" as const:"runtime" as const, roots:opts.initializationEntries??[opts.entry],functions: [...functionEntries.values()], evaluations: [...evalEntries.values()] };
         const strictContexts = new Map([...evalEntries.values()].flatMap(entry => entry.entry ? [[path.resolve(entry.entry), entry.strict] as const] : []));
         const evaluation = evaluationSourceRequests(built.program, graphEntries, strictContexts);
         unresolvedCalls = evaluation.unresolved.map(invocation => invocation.node);
@@ -920,7 +920,7 @@ async function compileWithDiagnostics(opts: CompileOptions, writeDiagnostic: (me
         }
         if (sourceEval) sourceEval = refreshEvalPlan();
         const functionReferrers = new Map<string, Set<string>>();
-        const sources = finiteFunctionConstructorSources(built.program, manifestFunctionSources, { ...(opts.test262Observation?{host:"test262" as const}:{}), roots:opts.initializationEntries??[opts.entry],functions: [...functionEntries.values()], evaluations: [...evalEntries.values()] }, functionReferrers);
+        const sources = finiteFunctionConstructorSources(built.program, manifestFunctionSources, { host:opts.test262Observation?"test262" as const:"runtime" as const, roots:opts.initializationEntries??[opts.entry],functions: [...functionEntries.values()], evaluations: [...evalEntries.values()] }, functionReferrers);
         for (const source of sources) {
             const key = functionConstructorSourceKey(source);
             if (await admitFunctionSource(source)) addedRoot = true;

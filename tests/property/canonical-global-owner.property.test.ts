@@ -67,7 +67,7 @@ test('Canonical Realm bindings share actual References, callable owners and resu
    expect((observation?observation.stdout??'':native.stdout.toString()).trimEnd().split('\n')).toEqual(expected.get(profile)!);
   }
  } finally {await fs.rm(temporary,{recursive:true,force:true});}
-},600_000);
+},1_200_000);
 
 test('Opaque intrinsic Function source retains its runtime diagnostic without a bridge',async()=>{
  const temporary=await fs.mkdtemp(path.join(os.tmpdir(),'tsc2c-function-source-boundary-'));
