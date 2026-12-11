@@ -116,6 +116,7 @@
     "src/source-reaching-writes.ts",
     "src/source-value-flow.ts",
     "src/test262-agent-operations.ts",
+    "src/typescript-import-elision.ts",
     "src/runtime-code-aot.ts",
     "src/tools/check-emitter-method-reachability.ts",
     "src/tools/emitter-method-graph.ts",
