@@ -13574,6 +13574,15 @@ class SourceValueFlow {
     /** Expression cells whose initializer (the rules that give them their
      * values) has not run yet. */
     private readonly uninitializedCells=new Set<Cell>();
+    /** A direct operand of node whose values are only pending completions
+     * (and abrupt ones): node's value waits on a later solve. */
+    private pendingOperand(node:ts.Node):boolean {
+        return !!ts.forEachChild(node,child=>{
+            const operand=this.cells.get(child);if(!operand?.values.has(this.pendingSource))return false;
+            for(const atom of operand.values)if(atom.tag!=="pending-source"&&atom.tag!=="abrupt")return false;
+            return true;
+        });
+    }
     private sealSourceValue(node:ts.Node,cell:Cell,guardedOnly=false,decidedGuardsOnly=false):boolean {
         if(cell.values.nonempty)return false;
         // A cell the seal pass itself created (a guard's or a choice proof's
@@ -13604,6 +13613,10 @@ class SourceValueFlow {
         // A guard that waits on a source a later solve compiles has not
         // decided whether the expression runs: it is pending, not unknown.
         if(this.guards(node).some(guard=>guard.condition.values.has(this.pendingSource))){this.publish(cell,this.pendingSource);return true;}
+        // So is an expression whose operand has no value yet but such a
+        // source's completion (a catch parameter that only an ungenerated
+        // eval's completion reaches): its rules wait for that operand.
+        if(this.pendingOperand(node)){this.publish(cell,this.pendingSource);return true;}
         this.publish(cell,this.normalResults.get(cell)??(ts.isNewExpression(node)?this.opaqueObject:this.unknown));return true;
     }
     solve(): { constructors: ConstructorSourceFacts[]; evaluations: EvaluationInvocation[] } {

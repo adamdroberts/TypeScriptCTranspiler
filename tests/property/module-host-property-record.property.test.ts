@@ -27,7 +27,7 @@ test('CommonJS owner import profile survives preflight against explicit TypeScri
  const root=await mkdtemp(join(tmpdir(),'tsc2c-module-host-properties-'));
  try{
   const fixture=join(process.cwd(),'tests/e2e/cases/commonjs_module_owner');
-  for(const name of ['owner.cjs','local.cjs'])await copyFile(join(fixture,name),join(root,name));
+  for(const name of ['owner.cjs','local.cjs','package.json'])await copyFile(join(fixture,name),join(root,name));
   const source=await readFile(join(fixture,'in.ts'),'utf8'),expected=await readFile(join(fixture,'expected.stdout'),'utf8');
   // This is the existing native CommonJS import profile, not Node's ESM
   // namespace/default interop. The adapter is explicit and independently run.
