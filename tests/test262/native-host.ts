@@ -92,12 +92,14 @@ export function finiteEvalScriptSourceGraph(
     hostNames: "test262" | "open" = "open",
 ): FiniteEvalScriptSourceGraph {
     const requests = new Map<string, EvalSourceRequest>();
-    const records: Array<{path:string;source:string;goal?:EcmaParseGoal;root?:boolean;strictContext?:boolean;evaluation?:boolean;kind?:string;domain?:string}> = [
+    const records: Array<{path:string;source:string;goal?:EcmaParseGoal;root?:boolean;strictContext?:boolean;evaluation?:boolean;kind?:string;domain?:string;invalid?:boolean}> = [
         ...moduleSources.map(record => ({...record,goal:record.goal ?? "module" as const})),
         ...roots.map(root => ({...root,root:true})),
     ];
     for (;;) {
-        const byPath = new Map(records.map(record => [path.resolve(record.path),record]));
+        // A source that fails to parse is no program root: PerformEval
+        // throws its SyntaxError, which the analysis gives the handler.
+        const byPath = new Map(records.filter(record => !record.invalid).map(record => [path.resolve(record.path),record]));
         const options: ts.CompilerOptions = {noLib:true,allowJs:true,noEmit:true,target:ts.ScriptTarget.ESNext};
         const host = ts.createCompilerHost(options);
         const directories = new Set<string>();
@@ -129,7 +131,7 @@ export function finiteEvalScriptSourceGraph(
         let projected: ReturnType<typeof evaluationSourceRequests>;
         try {
             projected = evaluationSourceRequests(program, {...(hostNames === "test262" ? {host: "test262" as const} : {}),roots:roots.map(root=>path.resolve(root.path)), evaluations: records.filter(record => record.evaluation)
-                .map(record => ({source:record.source,entry:path.resolve(record.path),kind:record.kind,domain:record.domain})) },
+                .map(record => ({source:record.source,entry:record.invalid ? null : path.resolve(record.path),kind:record.kind,domain:record.domain})) },
                 new Map(records.filter(record => record.strictContext !== undefined).map(record => [path.resolve(record.path), record.strictContext!])));
         } finally {
             setSourceAnalysisWarningWriter(undefined);
@@ -146,17 +148,18 @@ export function finiteEvalScriptSourceGraph(
             const key = evalSourceKey(request);
             if (requests.has(key)) continue;
             requests.set(key, request);
+            const invalid = !evalSourceIsValid(request);
             if (request.kind === "agent") {
-                records.push({path:`__tsc2c_agent__/${sha256Text(JSON.stringify(source))}.js`,source,goal:"script",root:true,evaluation:true,kind:"agent"});
+                records.push({path:`__tsc2c_agent__/${sha256Text(JSON.stringify(source))}.js`,source,goal:"script",root:true,evaluation:true,invalid,kind:"agent"});
             } else if (request.kind === "script") {
-                records.push({path:`__tsc2c_eval_script__/${sha256Text(JSON.stringify([source,domain]))}.js`,source,goal:"script",root:true,evaluation:true,kind:"script",domain});
+                records.push({path:`__tsc2c_eval_script__/${sha256Text(JSON.stringify([source,domain]))}.js`,source,goal:"script",root:true,evaluation:true,invalid,kind:"script",domain});
             } else if (request.kind === "direct") {
                 const record=`__tsc2c_direct_eval__/${strictCaller ? "strict" : "sloppy"}/${directEvalSourceDigest(source,domain,context)}.js`;
                 setEvalSourceContext(record,context);
-                records.push({path:record,source,goal:"script",strictContext:strict,root:true,evaluation:true,kind:"direct",domain});
+                records.push({path:record,source,goal:"script",strictContext:strict,root:true,evaluation:true,invalid,kind:"direct",domain});
             } else {
                 records.push({path:`__tsc2c_indirect_eval__/${strict ? "strict" : "sloppy"}/${sha256Text(JSON.stringify([source,domain]))}.js`,source,goal:"script",
-                    strictContext:strict,root:true,evaluation:true,kind:"indirect",domain});
+                    strictContext:strict,root:true,evaluation:true,invalid,kind:"indirect",domain});
             }
         }
         if (records.length === before) {
