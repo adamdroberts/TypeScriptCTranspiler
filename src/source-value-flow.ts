@@ -6678,7 +6678,11 @@ class SourceValueFlow {
         if(!realm.objectPrototype){
             realm.objectPrototype=this.newCell();const prototype=this.newCell();this.publish(prototype,this.primitive(null));
             const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype,ordinary:true};
-            this.publish(owner.shape,this.unknown);this.copy(this.opaqueMutation,owner.shape);this.publish(realm.objectPrototype,{tag:"object",owner});
+            // Another Realm's %Object.prototype% (CreateIntrinsics, ES2026
+            // 9.3.2): its members, unrepresented here, are that Realm's
+            // intrinsics (native values); program writes to it arrive
+            // through opaqueMutation.
+            this.publish(owner.shape,this.realmIntrinsic);this.copy(this.opaqueMutation,owner.shape);this.publish(realm.objectPrototype,{tag:"object",owner});
         }
         return realm.objectPrototype;
     }
@@ -12975,11 +12979,16 @@ class SourceValueFlow {
                                 });
                                 this.rule([target.callable], () => {
                                     for (const receiver of target.callable.values) {
-                                        if(receiver.tag==="unknown"||receiver.tag==="opaque-object")this.activateOpaqueEffect(node);
+                                        // BoundFunctionCreate (ES2026 10.4.1.3) takes the target's
+                                        // [[Prototype]]: a native target's is a native value (its
+                                        // Realm's intrinsic, or what a native stored), and reading it
+                                        // runs no program code; only an unrepresented target may.
+                                        const native=this.isNativeValue(receiver);
+                                        if(!native&&(receiver.tag==="unknown"||receiver.tag==="opaque-object"))this.activateOpaqueEffect(node);
                                         const owner = this.ordinaryOwner(receiver);
                                         if (owner?.prototype) this.copy(owner.prototype, fields.prototype!);
                                         else if (receiver.tag === "operation") this.copy(this.callablePrototype("ordinary"), fields.prototype!);
-                                        else this.publish(fields.prototype!, this.unknown);
+                                        else this.publish(fields.prototype!, native ? this.nativeUnknown : this.unknown);
                                     }
                                 });
                             }
