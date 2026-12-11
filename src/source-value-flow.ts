@@ -3103,6 +3103,15 @@ class SourceValueFlow {
      * another Script, protocol calls); an escape or unknown code leaves it
      * unbounded. `rule` watches the records, so a later invocation reruns
      * the read and makes the write visible. */
+    /** Whether cell belongs to another invocation of a function whose
+     * return projection root's phases are in: a return projection of the
+     * same function that root's phases do not include. */
+    private foreignInvocationCell(cell:Cell,root:SourcePhaseSet|undefined):boolean {
+        if(!root)return false;
+        for(let node=this.projectedCellPhases.get(cell);node;node=node.parent)
+            if(node.phase.kind==="return"&&!phaseSetHas(root,node.phase)&&phaseSetProjects(root,node.phase.root))return true;
+        return false;
+    }
     private ownInvocationWrite(written:SourceWriteOrigin,activation:FunctionOwner|null,rule:Rule):boolean {
         if(!activation)return true;
         const declaration=written.reference?this.bindingSymbol(written.reference)?.valueDeclaration:undefined;
@@ -3341,11 +3350,21 @@ class SourceValueFlow {
                 // one runs takes a new epoch, so this walk may revisit a cell,
                 // which only repeats idempotent publications.
                 const cells:Cell[]=[source],modes:number[]=[2|4],epoch=++captureWalkEpoch;
+                const rootPhases=this.projectedCellPhases.get(source);
                 while(cells.length){
                     const source=cells.pop()!,mode=modes.pop()!,origins=(mode&1)!==0,root=(mode&4)!==0,bit=origins?1:2;
                     if(source.walkEpoch!==epoch){source.walkEpoch=epoch;source.walkBits=0;}
                     if(source.walkBits&bit)continue;source.walkBits|=bit;if(root)this.watch(read,source);
                     const prior=this.captureInputs.get(source);
+                    // A view made inside another invocation's return
+                    // projection is that completed invocation's value: this
+                    // read's phases (its own later writes) do not filter it
+                    // (`previous = run(false)` read inside `run(true)`).
+                    if(prior&&this.foreignInvocationCell(source,rootPhases)){
+                        this.watch(read,source);
+                        for(const atom of source.values)if(!origins||atom.tag==="unknown")this.publish(target,atom);
+                        continue;
+                    }
                     if(prior){
                         const combined=this.captureConstraintSet([...constraints.phases,...prior.constraints.phases]);
                         if(combined===constraints){cells.push(prior.source);modes.push((origins?1:2)|4);continue;}
