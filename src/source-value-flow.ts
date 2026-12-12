@@ -1398,6 +1398,7 @@ class SourceValueFlow {
     private readonly nativeAliasKeys = this.newCell();
     private readonly proxyTrapLookups = new Map<ObjectOwner,Map<string,Cell>>();
     private readonly proxyNativeTargets = new Map<ObjectOwner,Cell>();
+    private readonly proxyDefinitionBases = new Map<Cell,Cell>();
     private readonly nativeAliasMutation = this.newCell();
     private readonly opaqueObject: Atom = { tag: "opaque-object" };
     /** Pushed through an escape reach where a reached value may run unknown
@@ -2702,7 +2703,10 @@ class SourceValueFlow {
             }
             for(const accessor of owner.accessors.values()){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
             if(owner.prototype)visit(owner.prototype,kind==="elements"?"elements":nested);
-            if(owner.proxy){visit(owner.proxy.target);visit(owner.proxy.handler);}
+            // A native reaches a Proxy's handler only as the this value of a
+            // trap it calls: a handler that cannot have a trap stays out of
+            // the escape (natives never read [[ProxyHandler]]).
+            if(owner.proxy){visit(owner.proxy.target);if(this.handlerMayHaveTrap(owner.proxy.handler,inspect))visit(owner.proxy.handler);}
             for(const record of owner.collections?.values()??[]){
                 this.watch(inspect,record.changes);this.watch(inspect,record.shape);
                 for(const entry of record.entries.values()){visit(entry.key);visit(entry.value);}
@@ -2720,6 +2724,38 @@ class SourceValueFlow {
         this.rule([field],()=>{for(const atom of field.values)if(!initial.has(atom))this.publish(target,atom);});
         return target;
     }
+    /** Whether any value of a Proxy handler may have a trap (ES2026 10.5:
+     * GetMethod(handler, name) for one of the thirteen trap names), over
+     * every write to it flow-insensitively: an own or inherited data
+     * property under a trap name that is not undefined or null, an accessor
+     * there, a store under an unknown key, or a shape unknown code or a
+     * native may have changed. A handler that is not a program object, or
+     * inherits from anything but program objects and %Object.prototype%
+     * (which has no member under a trap name), may have one. The rule
+     * re-runs as any of these grows. */
+    private handlerMayHaveTrap(handler:Cell,rule:Rule):boolean {
+        this.watch(rule,handler);
+        const objectPrototype=this.objectPrototype();this.watch(rule,objectPrototype);
+        const pending=[...handler.values],seen=new Set<Atom>();
+        while(pending.length){
+            const atom=pending.pop()!;if(seen.has(atom))continue;seen.add(atom);
+            if(atom.tag==="abrupt"||atom.tag==="pending-source"||atom===this.primitive(null))continue;
+            const owner=this.ordinaryOwner(atom);
+            if(!owner||owner.proxy||!this.sourceObjectOwners.has(owner)&&!this.ownerCreations.has(owner)&&!objectPrototype.values.has(atom))return true;
+            this.watch(rule,owner.shape);
+            if([...owner.shape.values].some(value=>value.tag==="unknown")||owner.accessors.has(null))return true;
+            for(const trap of PROXY_TRAPS){
+                if(owner.accessors.has(trap))return true;
+                const field=owner.fields.get(trap);if(!field)continue;
+                this.watch(rule,field);
+                for(const value of field.values)if(value!==this.primitive(undefined)&&value!==this.primitive(null))return true;
+            }
+            const location=this.unknownPropertyLocations.get(owner);
+            if(location){this.watch(rule,location.value);if(location.value.values.nonempty)return true;}
+            if(owner.prototype){this.watch(rule,owner.prototype);pending.push(...owner.prototype.values);}
+        }
+        return false;
+    }
     /** Links one represented object to the shared native-alias cells. */
     private nativeAlias(owner:ObjectOwner):void {
         if(this.nativeAliasOwners.has(owner))return;this.nativeAliasOwners.add(owner);
@@ -2728,6 +2764,10 @@ class SourceValueFlow {
         const escaped=this.escapeOrderedMutation(owner,this.nativeAliasMutation);
         this.creationOrderedMutation(owner,escaped,owner.shape);
         for(const record of owner.collections?.values()??[])this.creationOrderedMutation(owner,escaped,record.shape);
+        // A native's write, definition or deletion through an escaped Proxy
+        // is its trap, which the escape invokes, or its target's own, which
+        // escapes with it (ES2026 10.5): no property of the Proxy itself.
+        if(owner.proxy)return;
         for(const{mode,context,keys}of this.nativeAliasEvents.values())this.recordUnknownProperty(owner,mode,context,keys);
         // A store through a native value may set any written key on the
         // owner. A named key's native value belongs to that key's own field:
@@ -2752,7 +2792,7 @@ class SourceValueFlow {
     private nativeAliasEvent(mode:"define"|"delete",context:ts.Node,key:SourcePropertyKey):void {
         const identity=mode+":"+this.cell(context).id+":"+this.keyIdentity(key);if(this.nativeAliasEvents.has(identity))return;
         const keys=this.newCell();this.publish(keys,this.primitive(key));this.nativeAliasEvents.set(identity,{mode,context,keys});
-        for(const owner of this.nativeAliasOwners)this.recordUnknownProperty(owner,mode,context,keys);
+        for(const owner of this.nativeAliasOwners)if(!owner.proxy)this.recordUnknownProperty(owner,mode,context,keys);
     }
     /** The receiver writes of an Array.prototype native the model leaves
      * opaque. On an ordinary object they are its algorithm's: elements it
@@ -2817,7 +2857,11 @@ class SourceValueFlow {
         if(!sourceCallbacksOnly)this.nativeEscapeInvocations.add(invocation);
         const thrown=this.exceptionCell(),constructed=this.newCell();
         this.exceptionHandlers.set(invocation,thrown);if(!sourceCallbacksOnly)this.copy(thrown,this.nativeThrown);
-        this.publish(constructed,{tag:"object",owner:this.owner(invocation)});
+        // The [[Construct]] receiver is OrdinaryCreateFromConstructor's
+        // object; a builtin or derived-class dispatch that makes it exotic
+        // marks it so itself.
+        const constructedOwner=this.owner(invocation);this.markPropertyAlgorithm(constructedOwner,"ordinary");
+        this.publish(constructed,{tag:"object",owner:constructedOwner});
         visit(returned);visit(thrown);
         const parts:readonly ListPart[]=[{cell:actuals,spread:true,abstractList:true}];
         // Each escaped callable is invoked through its own constant callee
@@ -4773,14 +4817,15 @@ class SourceValueFlow {
                         const current=pending.pop()!;if(visited.has(current))continue;visited.add(current);
                         if(current.proxy&&context){
                             // A trapless [[Set]] is the target's [[Set]] with
-                            // the same receiver: the walk continues there.
+                            // the same receiver: the walk continues there. The
+                            // members a definition recorded on the Proxy owner
+                            // itself (its accessors) stay in the walk as well.
                             const targets=this.traplessProxyTargets(current,["set"],rule);
                             if(targets){
                                 pending.push(...targets.owners);
                                 if(targets.natives&&!forwardedNatives.has(current)){forwardedNatives.add(current);this.writeProperty(targets.natives,key,value,unknownGlobal,mode,context,receiver,keys,origins);}
-                                continue;
                             }
-                            proxyEffect(current,["set"]);
+                            else proxyEffect(current,["set"]);
                         }
                         this.watch(rule,current.shape);
                         if(this.opaqueShape(current,context)){this.publish(weak,this.primitive(true));if(handler)this.nativeOrUnknownThrow(current,context,handler);}
@@ -6003,9 +6048,29 @@ class SourceValueFlow {
         });
         return record;
     }
+    /** The objects a [[DefineOwnProperty]] on `base` defines on: each
+     * value, and for a Proxy whose handler has no defineProperty trap its
+     * target as well (ES2026 10.5.6 step 7), through nested Proxies. The
+     * Proxy itself stays: a definition it records is read by the [[Set]]
+     * walk, and a trap that may exist keeps the Proxy's own effects. */
+    private definitionBase(base:Cell):Cell {
+        let result=this.proxyDefinitionBases.get(base);if(result)return result;
+        const cell=this.newCell();result=cell;this.proxyDefinitionBases.set(base,cell);
+        let rule!:Rule;
+        rule=this.rule([base],()=>{
+            const pending=[...base.values],seen=new Set<Atom>();
+            while(pending.length){
+                const atom=pending.pop()!;if(seen.has(atom))continue;seen.add(atom);this.publish(cell,atom);
+                const owner=this.ordinaryOwner(atom);
+                if(owner?.proxy&&this.traplessProxyTargets(owner,["defineProperty"],rule))pending.push(...owner.proxy.target.values);
+            }
+        });
+        return result;
+    }
     private defineProperty(base:Cell,key:Cell,descriptor:Cell,context:ts.Node): void {
         let writes=this.descriptorWrites.get(context);if(!writes){writes=new Set();this.descriptorWrites.set(context,writes);}
         const identity="define:"+base.id+":"+key.id+":"+descriptor.id;if(writes.has(identity))return;writes.add(identity);
+        base=this.definitionBase(base);
         // Every normal DefineProperty completion creates an own location.
         // Register that edge before descriptor absence reads settle, so the
         // worklist cannot seal a later read as absent during intake.
@@ -9193,7 +9258,10 @@ class SourceValueFlow {
                 if(atom.tag==="unknown"&&!atom.native||atom.tag==="opaque-object"){this.activateOpaqueEffect(context);return;}
                 const pending=[this.ordinaryOwner(atom)],visited=new Set<ObjectOwner>();
                 while(pending.length){const current=pending.pop();if(!current||visited.has(current))continue;visited.add(current);this.watch(effect,current.shape);
-                    if(current.proxy){this.activateOpaqueEffect(context);return;}
+                    // A Proxy without a getPrototypeOf trap answers with its
+                    // target's prototype (ES2026 10.5.1 step 7); a native
+                    // target's chain runs no program code.
+                    if(current.proxy){const targets=this.traplessProxyTargets(current,["getPrototypeOf"],effect);if(!targets){this.activateOpaqueEffect(context);return;}pending.push(...targets.owners);continue;}
                     if(current.prototype){this.watch(effect,current.prototype);for(const parent of current.prototype.values){if(parent.tag==="unknown"&&!parent.native||parent.tag==="opaque-object"){this.activateOpaqueEffect(context);return;}pending.push(this.ordinaryOwner(parent));}}
                 }
             }});
@@ -12866,7 +12934,9 @@ class SourceValueFlow {
                     }
                     if(atom.tag==="builtin"&&atom.name==="RegExp"){this.copy(this.regexpConstruct(argument(0)??omittedArgument,argument(1)??omittedArgument,node,invocation.construct),result!);continue;}
                     if(atom.tag==="builtin"&&atom.name==="Proxy") {
-                        if(invocation.construct)this.copy(this.proxyCreate(argument(0)??omittedArgument,argument(1)??omittedArgument,node),result);
+                        // ProxyCreate allocates the Proxy itself: the construction's
+                        // receiver placeholder is never an exotic object.
+                        if(invocation.construct){this.markPropertyAlgorithm(this.owner(node),"ordinary");this.copy(this.proxyCreate(argument(0)??omittedArgument,argument(1)??omittedArgument,node),result);}
                         else{this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
                         continue;
                     }

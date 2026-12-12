@@ -7,7 +7,8 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * its target (ES2026 10.5.9, 10.5.5, 10.5.6, step 7 of each): no code runs
  * but the target's own setters. Such a write is the target's ordinary write,
  * so it leaves every unrelated object (Object.prototype here) known, and the
- * written value reaches the target or the setter. A handler that may have one
+ * written value reaches the target or the setter. A definition through a Proxy
+ * without a defineProperty trap is its target's (10.5.6 step 7). A handler that may have one
  * of those traps (or deleteProperty for a deletion) still runs it.
  *
  * Each generated program also runs here with eval captured: the analysis
@@ -26,7 +27,8 @@ function evaluated(source:string):unknown[] {
  return seen;
 }
 
-const writes=[(q:string)=>`${q}.k="1;";`,(q:string)=>`${q}[key]="1;";`,(q:string)=>`Object.create(${q}).k="1;";`,(q:string)=>`Reflect.set(${q},"k","1;");`];
+const writes=[(q:string)=>`${q}.k="1;";`,(q:string)=>`${q}[key]="1;";`,(q:string)=>`Object.create(${q}).k="1;";`,(q:string)=>`Reflect.set(${q},"k","1;");`,
+ (q:string)=>`Object.defineProperty(${q},"k",{value:"1;",writable:true,configurable:true});`,(q:string)=>`Reflect.defineProperty(new Proxy(${q},{}),key,{get(){return "1;";},configurable:true});`];
 const handlers=['{}','{get(o,k,r){return Reflect.get(o,k,r);}}','Object.create(null)','{set:undefined,defineProperty:undefined}'];
 const targets=['{}','{k:"0;"}','{set k(v){store.k=v;}}'];
 
