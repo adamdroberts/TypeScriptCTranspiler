@@ -2956,6 +2956,11 @@ class SourceValueFlow {
     /** Whether an activation's cyclic timing has any fact. Timing copies
      * along call chains, so an empty answer is cached on the cell until the
      * change flush reaches it through its copy edges. */
+    /** activationTimed for a visibility answer, which records the timing
+     * collection it read. */
+    private timedForVisibility(owner:SourceActivation):boolean {
+        const timed=this.activationTimed(owner);this.readVisibilityFacts(this.activationTiming(owner).values);return timed;
+    }
     private activationTimed(owner:SourceActivation):boolean {
         const timing=this.activationTiming(owner);
         this.flushPrimitiveChanges();
@@ -2995,12 +3000,34 @@ class SourceValueFlow {
      * timings, dynamic contexts) and each growth can only reveal an effect,
      * never hide it, so a visible answer stays visible. */
     private readonly visibleEffects=new Map<ts.Node,Map<ts.Node,number>>();
+    /** Effect/context pairs found hidden, by effect, then context and
+     * argumentsRead: the invocation-timing revision and the size of every
+     * activation origin and timing collection the answer read (also through
+     * nested answers). Those are its only growing inputs, so while each is
+     * unchanged the answer stands; any growth recomputes it. */
+    private readonly hiddenEffects=new Map<ts.Node,Map<ts.Node,({timing:number;reads:readonly (readonly [SourceFacts,number])[]}|undefined)[]>>();
+    /** The collections the innermost hidden-answer computation has read. */
+    private visibilityReads:(readonly [SourceFacts,number])[]|undefined;
+    private readVisibilityFacts(facts:SourceFacts):SourceFacts {this.visibilityReads?.push([facts,facts.size]);return facts;}
     private effectVisible(atom: Atom, context?: ts.Node, argumentsRead = false): boolean {
         if (atom.tag !== "unknown" || !atom.origin || !context) return true;
         const bit=argumentsRead?2:1;
         let contexts=this.visibleEffects.get(atom.origin);
         if(contexts&&((contexts.get(context)??0)&bit))return true;
-        if(!this.computeEffectVisible(atom,atom.origin,context,argumentsRead))return false;
+        let hidden=this.hiddenEffects.get(atom.origin);
+        const known=hidden?.get(context)?.[bit];
+        if(known&&known.timing===this.timingRevision&&known.reads.every(([facts,size])=>facts.size===size)){
+            this.visibilityReads?.push(...known.reads);return false;
+        }
+        const outer=this.visibilityReads,reads:(readonly [SourceFacts,number])[]=[];this.visibilityReads=reads;
+        let visible:boolean;
+        try{visible=this.computeEffectVisible(atom,atom.origin,context,argumentsRead);}finally{this.visibilityReads=outer;}
+        if(!visible){
+            if(!hidden){hidden=new Map();this.hiddenEffects.set(atom.origin,hidden);}
+            let entries=hidden.get(context);if(!entries){entries=[];hidden.set(context,entries);}
+            entries[bit]={timing:this.timingRevision,reads};outer?.push(...reads);return false;
+        }
+        const stale=hidden?.get(context);if(stale)delete stale[bit];
         if(!contexts){contexts=new Map();this.visibleEffects.set(atom.origin,contexts);}
         contexts.set(context,(contexts.get(context)??0)|bit);
         return true;
@@ -3012,10 +3039,10 @@ class SourceValueFlow {
         const roots=this.scriptOrder.get(this.sourceFile(context));
         if(this.sourceFile(effect)===this.sourceFile(context)&&roots&&roots.first!==roots.last)return true;
         const activation=this.enclosingActivation(context);
-        if(activation&&activation.kind==="ordinary"&&!this.activationTimed(activation)&&!this.repeatedActivationContext(context)&&!this.dynamicContext(effect)){
+        if(activation&&activation.kind==="ordinary"&&!this.timedForVisibility(activation)&&!this.repeatedActivationContext(context)&&!this.dynamicContext(effect)){
             // The activation's origins are read in place: this check
             // publishes nothing, so the set cannot grow while it runs.
-            const origins=activation.active.values;
+            const origins=this.readVisibilityFacts(activation.active.values);
             if(origins.nonempty){
                 let hidden=true;
                 for(const origin of origins)if(!(origin.tag==="unknown"&&origin.origin&&origin.origin!==effect&&
