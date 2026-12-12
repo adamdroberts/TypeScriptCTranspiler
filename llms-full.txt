@@ -750,6 +750,8 @@ Effect visibility answers are memoised in both directions. A visible (effect, co
 
 A native value's [[SetPrototypeOf]] (`Object.setPrototypeOf` or `Reflect.setPrototypeOf` on an intrinsic of another Realm or any value natives own) runs no unknown code: it is OrdinarySetPrototypeOf, or the trap of a Proxy that already escaped to natives, whose calls that escape models. It therefore activates no opaque effect, so program bindings read later in a repeated context keep their values. The target and the new prototype still escape to natives, and whatever such a trap throws reaches the enclosing handler.
 
+A Proxy whose handler provably has none of the traps an operation calls forwards that operation to its target (ES2026 10.5.5, 10.5.6, 10.5.9, 10.5.10, step 7 of each); `traplessProxyTargets` reads the trap lookups and the target and re-runs as either grows. A [[Set]] walk that meets a trapless Proxy (as the base or on the prototype chain) continues into the target's owners with the same receiver. OrdinarySet's receiver steps store into a trapless Proxy receiver's target. An unknown-key event on a trapless Proxy owner (including a native-alias write once the Proxy reached natives) is recorded on the target owners. A native target receives the write through the native-value path. A Proxy whose handler may have the trap keeps the opaque effect, with the trap callables captured.
+
 ---
 
 ## File: `docs/cli.md`

@@ -1396,6 +1396,8 @@ class SourceValueFlow {
     /** A global field's values other than the realm-created ones. */
     private readonly writtenGlobalValues=new Map<Cell,Cell>();
     private readonly nativeAliasKeys = this.newCell();
+    private readonly proxyTrapLookups = new Map<ObjectOwner,Map<string,Cell>>();
+    private readonly proxyNativeTargets = new Map<ObjectOwner,Cell>();
     private readonly nativeAliasMutation = this.newCell();
     private readonly opaqueObject: Atom = { tag: "opaque-object" };
     /** Pushed through an escape reach where a reached value may run unknown
@@ -4345,6 +4347,32 @@ class SourceValueFlow {
         // cell re-runs when a construction site gains a kind.
         if(algorithm==="opaque"){if(builtin!==undefined&&builtin!=="Proxy"){(owner.builtinKinds??=new Set()).add(builtin);this.publish(owner.propertyAlgorithm,this.primitive(`opaque:${builtin}`));}else owner.exoticAlgorithm=true;}
     }
+    /** A Proxy whose handler provably has none of the given traps forwards
+     * those internal methods to its target (ES2026 10.5.5-10.5.10, step 7
+     * of each): the target's represented owners and a cell of its native
+     * values (whose own internal methods the native-value paths model), or
+     * undefined when a trap may be present or a target is neither. The rule
+     * re-runs as the trap lookups or the target grow. */
+    private traplessProxyTargets(owner:ObjectOwner,traps:readonly string[],rule:Rule):{owners:ObjectOwner[];natives?:Cell}|undefined {
+        const proxy=owner.proxy!;let lookups=this.proxyTrapLookups.get(owner);
+        if(!lookups){lookups=new Map();this.proxyTrapLookups.set(owner,lookups);}
+        for(const trap of traps){
+            let cell=lookups.get(trap);if(!cell){cell=this.property(proxy.handler,trap,proxy.context);lookups.set(trap,cell);}
+            this.watch(rule,cell);
+            for(const atom of cell.values)if(atom!==this.primitive(undefined)&&atom!==this.primitive(null))return undefined;
+        }
+        this.watch(rule,proxy.target);const owners:ObjectOwner[]=[];let natives:Cell|undefined;
+        for(const atom of proxy.target.values){
+            const inner=this.ordinaryOwner(atom);
+            if(inner)owners.push(inner);
+            else if(this.isNativeValue(atom)){
+                natives=this.proxyNativeTargets.get(owner);
+                if(!natives){const cell=this.newCell();natives=cell;this.proxyNativeTargets.set(owner,cell);this.rule([proxy.target],()=>{for(const value of proxy.target.values)if(this.isNativeValue(value))this.publish(cell,value);});}
+            }
+            else if(atom.tag!=="pending-source")return undefined;
+        }
+        return {owners,natives};
+    }
     private unknownPropertyRecord(owner:ObjectOwner):UnknownOwnPropertyRecord {
         let record=this.unknownPropertyLocations.get(owner);if(record)return record;
         const value=this.newCell(),keys=this.newCell(),algorithm=owner.propertyAlgorithm??=this.newCell();
@@ -4365,13 +4393,23 @@ class SourceValueFlow {
         // canonical numeric key, which the write itself models (coerceCell,
         // as arraySetLength models an Array's "length"); no builtin
         // instance's [[Delete]] runs code.
+        const forwarded=new Set<object>();
         let rule!:Rule;rule=this.rule([algorithm,owner.shape,keys],()=>{
             if(!algorithm.values.nonempty)return;
             const ordinary=algorithm.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"));
             const array=owner.nativeInstance==="Array"&&!owner.proxy,lengthKey=array&&this.keyMayContain(current.keys,"length",rule);
             const kinds=!owner.proxy&&!owner.exoticAlgorithm?owner.builtinKinds:undefined;
             for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))&&!kinds){
+                // A trapless Proxy's [[Set]], [[DefineOwnProperty]] or
+                // [[Delete]] is its target's: the event and the values it may
+                // store belong to the target owners.
+                const targets=owner.proxy?this.traplessProxyTargets(owner,event.mode==="set"?["set","getOwnPropertyDescriptor","defineProperty"]:event.mode==="define"?["defineProperty"]:["deleteProperty"],rule):undefined;
                 const context=event.context??this.ownerCreations.get(owner);
+                if(targets){
+                    for(const target of targets.owners)this.copy(current.value,this.recordUnknownProperty(target,event.mode,event.context,event.keys).value);
+                    if(targets.natives&&context&&!forwarded.has(event)){forwarded.add(event);this.writeProperty(targets.natives,null,current.value,false,event.mode,context,targets.natives,event.keys);}
+                    if(!targets.natives||context)continue;
+                }
                 if(context){
                     this.copy(this.executionOrigins(context),owner.shape);
                     this.activateOpaqueEffect(context);
@@ -4668,6 +4706,13 @@ class SourceValueFlow {
         const setterEffects=new Set<Cell>();
         const unrepresented=new Set<Atom>();
         let rule!:Rule;
+        const forwardedNatives=new Set<ObjectOwner>();
+        const proxyEffect=(owner:ObjectOwner,traps:readonly string[]):void=>{
+            if(proxyEffects.has(owner))return;
+            proxyEffects.add(owner);this.publish(weak,this.primitive(true));
+            for(const trap of traps)this.opaqueCallableCaptures(this.property(owner.proxy!.handler,trap,context),context!);
+            this.activateOpaqueEffect(context!);
+        };
         const storeInto=(owner:ObjectOwner):void=>{
                 if(owner.immutableOwn)return;
                 if(mode!=="delete"&&owner.arguments)for(const[index,formal]of owner.arguments.mapped)if((key===null||key===index)&&this.keyMayContain(keys,index,rule)){
@@ -4726,10 +4771,16 @@ class SourceValueFlow {
                     const pending=[owner],visited=new Set<ObjectOwner>();
                     while(pending.length){
                         const current=pending.pop()!;if(visited.has(current))continue;visited.add(current);
-                        if(current.proxy&&context&&!proxyEffects.has(current)){
-                            proxyEffects.add(current);this.publish(weak,this.primitive(true));
-                            const trap=this.property(current.proxy.handler,"set",context);
-                            this.opaqueCallableCaptures(trap,context);this.activateOpaqueEffect(context);
+                        if(current.proxy&&context){
+                            // A trapless [[Set]] is the target's [[Set]] with
+                            // the same receiver: the walk continues there.
+                            const targets=this.traplessProxyTargets(current,["set"],rule);
+                            if(targets){
+                                pending.push(...targets.owners);
+                                if(targets.natives&&!forwardedNatives.has(current)){forwardedNatives.add(current);this.writeProperty(targets.natives,key,value,unknownGlobal,mode,context,receiver,keys,origins);}
+                                continue;
+                            }
+                            proxyEffect(current,["set"]);
                         }
                         this.watch(rule,current.shape);
                         if(this.opaqueShape(current,context)){this.publish(weak,this.primitive(true));if(handler)this.nativeOrUnknownThrow(current,context,handler);}
@@ -4826,7 +4877,26 @@ class SourceValueFlow {
                 if(handler){if(this.isNativeValue(atom)){this.publish(handler,this.nativeException(context!));this.copy(this.nativeThrown,handler);}else this.publish(handler,this.unknown);}
             }
             }
-            if(receiverStore)for(const value of receiver.values){const owner=this.ordinaryOwner(value);if(owner)storeInto(owner);}
+            // OrdinarySet's last steps read and define the receiver's own
+            // property: a trapless Proxy receiver forwards both to its
+            // target; one that may have either trap calls it.
+            if(receiverStore){
+                const stores:ObjectOwner[]=[],seen=new Set<ObjectOwner>();
+                for(const value of receiver.values){const owner=this.ordinaryOwner(value);if(owner)stores.push(owner);}
+                while(stores.length){
+                    const owner=stores.pop()!;if(seen.has(owner))continue;seen.add(owner);
+                    if(owner.proxy&&context){
+                        const targets=this.traplessProxyTargets(owner,["getOwnPropertyDescriptor","defineProperty"],rule);
+                        if(targets){
+                            stores.push(...targets.owners);
+                            if(targets.natives&&!forwardedNatives.has(owner)){forwardedNatives.add(owner);this.writeProperty(targets.natives,key,value,unknownGlobal,"define",context,targets.natives,keys,origins);}
+                            continue;
+                        }
+                        proxyEffect(owner,["getOwnPropertyDescriptor","defineProperty"]);
+                    }
+                    storeInto(owner);
+                }
+            }
         });
     }
     /** One hint-driven ToPrimitive worklist uses the keyed property and call
