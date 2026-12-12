@@ -523,6 +523,8 @@ const noEdges:ReadonlyMap<SourceFacts,"value"|"origin">=new Map<SourceFacts,"val
  * and iteration of Set instances by copying raw entries, which would bypass
  * the transitive traversal below (observed in JavaScriptCore's DFG tier). */
 class SourceFacts implements Iterable<Atom> {
+    /** The cell holding this collection (every collection is a cell's). */
+    cell!:Cell;
     private readonly own = new Set<Atom>();
     // One monotone dependency collection distinguishes complete value flow
     // from origin-only effects without copying every origin into each field.
@@ -1193,7 +1195,6 @@ class SourceValueFlow {
     private readonly proofPropertyKeys = new WeakMap<PrimitiveChoiceProof,readonly SourcePropertyKey[]>();
     private readonly definitionReadiness = new WeakMap<object,{keys:readonly SourcePropertyKey[];size:number;ready:boolean}>();
     private readonly promiseSiteInputs = new WeakMap<Map<string,Cell>,Map<string,{count:number;merged?:Cell}>>();
-    private readonly sourceCells = new WeakMap<SourceFacts,Cell>();
     private readonly formalInputs = new Map<Cell,Set<Cell>>();
     private readonly propertyReads = new Map<Cell,Map<SourcePropertyKey,Map<ts.Node|undefined,Map<string,Cell>>>>();
     private readonly computedReads = new Map<Cell,Map<Cell,Map<ts.Node,Map<Cell,Cell>>>>();
@@ -1817,7 +1818,7 @@ class SourceValueFlow {
             }
         }
     }
-    private newCell(): Cell { const cell:Cell={id:this.nextCell++,ownRevision:0,values:new SourceFacts(),users:undefined,stale:false,proofSources:undefined,proofParents:undefined,walkEpoch:0,walkBits:0};this.sourceCells.set(cell.values,cell);return cell; }
+    private newCell(): Cell { const cell:Cell={id:this.nextCell++,ownRevision:0,values:new SourceFacts(),users:undefined,stale:false,proofSources:undefined,proofParents:undefined,walkEpoch:0,walkBits:0};cell.values.cell=cell;return cell; }
     /** Return copy graphs retain actual formal inputs independently of other
      * invocations. Local writes and derived facts stay conservative; the
      * ordinary invocation graph still owns all effects and exceptions. */
@@ -1871,7 +1872,7 @@ class SourceValueFlow {
                     if(!entries.has(actual)){entries.add(actual);target.ownRevision++;if(target.users)for(const user of target.users)this.schedule(user);}
                     this.copy(actual,target);
                 }
-                for(const [facts,kind]of source.values.sources){const origin=this.sourceCells.get(facts)!;if(arguments_?.has(origin))continue;this.copy(kind==="value"?project(origin):origin,target,kind);}
+                for(const [facts,kind]of source.values.sources){const origin=facts.cell;if(arguments_?.has(origin))continue;this.copy(kind==="value"?project(origin):origin,target,kind);}
                 extend();
             });
         }};
@@ -1926,7 +1927,7 @@ class SourceValueFlow {
         };
         for (const atom of location.values.ownValues()) if (atom.tag !== "primitive" || atom.value !== undefined) return null;
         for (const [facts, kind] of location.values.sources) {
-            const source = this.sourceCells.get(facts)!;
+            const source = facts.cell;
             // Unknown code's global writes arrive as unknown atoms, which make
             // the counter's values incomplete (and this rule rerun) first.
             // A property's effect cell carries only effect origins (unknown
@@ -1973,7 +1974,7 @@ class SourceValueFlow {
             base.add(Number(atom.value));
         }
         for (const [facts, kind] of location.values.sources) {
-            const source = this.sourceCells.get(facts)!;
+            const source = facts.cell;
             if (source === this.globalMutation || this.globalKeyMutationCells.has(source) || source.values.ownValues().next().done && [...source.values.sources.values()].every(edge => edge === "origin")) continue;
             const write = this.knownWriteOrigins.get(source);
             if (kind !== "value" || !write || !write.lexical || write.location !== location) return null;
@@ -2629,7 +2630,7 @@ class SourceValueFlow {
         let record=reach.cells.get(input);if(record)return record;
         const current=this.newEscapeReach();reach.cells.set(input,current);
         this.rule([input],()=>{
-            for(const[facts,sourceKind]of input.values.sources)if(sourceKind==="value")this.linkEscapeReach(this.escapeCellReach(this.sourceCells.get(facts)!,sourceCallbacksOnly,kind,setters),current);
+            for(const[facts,sourceKind]of input.values.sources)if(sourceKind==="value")this.linkEscapeReach(this.escapeCellReach(facts.cell,sourceCallbacksOnly,kind,setters),current);
             for(const atom of input.values.ownValues())this.linkEscapeReach(this.escapeAtomReach(atom,input,sourceCallbacksOnly,kind,setters),current);
         });
         return current;
@@ -3572,7 +3573,7 @@ class SourceValueFlow {
                         if(atom.tag==="unknown"&&atom.origin&&target.values.ownUnknownCount()>=CAPTURE_ORIGIN_BOUND){this.publish(target,atom.native?this.nativeUnknown:this.unknown);continue;}
                         this.publish(target,atom.tag==="text-operation"?this.captureAtom(atom,constraints):atom);
                     }
-                    for(const [facts,kind]of source.values.sources){cells.push(this.sourceCells.get(facts)!);modes.push(origins||kind==="origin"?1:2);}
+                    for(const [facts,kind]of source.values.sources){cells.push(facts.cell);modes.push(origins||kind==="origin"?1:2);}
                 }
                 extend();
             });
@@ -3597,7 +3598,7 @@ class SourceValueFlow {
             const definitions=this.reachingDefinitions(context,read);
             if(definitions===null){this.copy(input,result);return;}
             for(const atom of input.values.ownValues())this.publish(result,atom);
-            for(const[facts,kind]of input.values.sources){const source=this.sourceCells.get(facts)!,write=this.knownWriteOrigins.get(source);
+            for(const[facts,kind]of input.values.sources){const source=facts.cell,write=this.knownWriteOrigins.get(source);
                 if(kind==="value"&&!entries?.has(source)&&write?.lexical&&write.event&&write.location===location&&this.sourceActivation(write.origin)===frame&&!definitions.has(write.event))continue;
                 this.copy(source,result,kind);
             }
@@ -12164,10 +12165,21 @@ class SourceValueFlow {
                 ...this.arguments(parts,node).map(args => ({ target: callee, receiver: receiver, args, boundPath: new Set<Atom>(),
                     sequence, construct, direct }))];
             const routed = new Map<Atom, Set<string>>();
+            // Whether every value of a receiver is a builtin, intrinsic,
+            // operation or native value: asked once per callee atom, so the
+            // answer is kept per receiver and recomputed only after the
+            // receiver's values grow (a callee with many unknown origins over a
+            // wide receiver otherwise re-scans the receiver for each one).
+            const builtinReceivers=new Map<Cell,{size:number;builtin:boolean}>();
+            const builtinReceiver=(cell:Cell):boolean=>{
+                const size=cell.values.size,known=builtinReceivers.get(cell);if(known&&known.size===size)return known.builtin;
+                let builtin=true;for(const value of cell.values)if(!(value.tag==="builtin"||value.tag==="intrinsic"||value.tag==="operation"||this.isNativeValue(value))){builtin=false;break;}
+                builtinReceivers.set(cell,{size,builtin});return builtin;
+            };
             while (worklist.length) {
                 const invocation = worklist.pop()!; this.watch(rule, invocation.target);
+                const signature = invocation.construct + ":" + invocation.receiver.id + ":" + (invocation.args?.map(cell => cell.id).join(",") ?? "sequence:" + invocation.sequence?.id);
                 for (const atom of invocation.target.values) {
-                    const signature = invocation.construct + ":" + invocation.receiver.id + ":" + (invocation.args?.map(cell => cell.id).join(",") ?? "sequence:" + invocation.sequence?.id);
                     if (atom.tag === "abrupt") {this.publish(result!, atom); continue;}
                     if (atom.tag === "primitive" || atom.tag === "non-string" || atom.tag === "unknown-string" || atom.tag === "text-operation") {
                         this.publish(result,this.abrupt);
@@ -12306,7 +12318,7 @@ class SourceValueFlow {
                         // the target and the call's receiver and arguments.
                         const nativeProxy=!!proxy&&proxy.handler.values.nonempty&&[...proxy.handler.values].every(value=>this.isNativeValue(value)||value===this.primitive(null));
                         const builtinMember=this.isNativeValue(atom)||nativeProxy||atom.tag==="unknown"&&!proxy&&invocation.receiver!==this.empty&&invocation.receiver.values.nonempty&&
-                            [...invocation.receiver.values].every(value=>value.tag==="builtin"||value.tag==="intrinsic"||value.tag==="operation"||this.isNativeValue(value));
+                            builtinReceiver(invocation.receiver);
                         const directCallees:ReadonlySet<number>|"all"|undefined=atom.tag==="operation"&&!GLOBAL_EFFECT_OPERATIONS.has(atom.operation)?NATIVE_DIRECT_CALLEE_POSITIONS.get(atom.operation)??"all":builtinMember?"all":undefined;
                         const arrayEffect=atom.tag==="operation"?NATIVE_ARRAY_RECEIVER_EFFECTS.get(atom.operation):undefined;
                         // A TypedArray native validates its receiver before any
