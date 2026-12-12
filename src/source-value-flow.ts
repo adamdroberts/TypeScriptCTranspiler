@@ -216,6 +216,14 @@ type PrimitiveHint = "string" | "number" | "default";
 const ORDINARY_PRIMITIVE_METHODS: ReadonlyMap<PrimitiveHint, readonly string[]> = new Map([
     ["string", ["toString", "valueOf"]], ["number", ["valueOf", "toString"]], ["default", ["valueOf", "toString"]],
 ]);
+/** Whether an ordered List's conversion of this primitive completes
+ * normally: then it runs no code, and its position in the List is
+ * unobservable. */
+function orderFreeConversion(mode:PrimitiveHint|"numeric"|"number"|"primitive-number"|"code-point"|"text",value:Primitive):boolean {
+    if(mode==="string"||mode==="default"||mode==="primitive-number")return true;
+    if(mode==="text")return typeof value!=="symbol";
+    try{NUMERIC_CONVERSIONS.get(mode)!(value);return true;}catch{return false;}
+}
 const NUMERIC_CONVERSIONS: ReadonlyMap<string, (value: Primitive) => Primitive> = new Map([
     ["Number", (value: Primitive) => Number(value)],
     ["number", (value: Primitive) => +(value as number)],
@@ -5368,7 +5376,7 @@ class SourceValueFlow {
         if(modes.length!==args.length)throw new Error("source conversion List modes do not match operands");
         const identity = modes.join(",") + ":" + args.map(argument => argument.id).join(",");
         const previous = conversions.get(identity); if (previous) return previous;
-        const converted: Cell[] = []; conversions.set(identity, converted);
+        const converted: Cell[] = [],gates:Cell[]=[]; conversions.set(identity, converted);
         for (const [index, argument] of args.entries()) {
             const conversion=modes[index]!,input = this.newCell(), result = conversion === "text" ? this.stringHintCell(input, context)
                 : conversion === "numeric" || conversion === "number" || conversion === "code-point" ? this.coerceCell(input, context, conversion) : this.primitiveConversion(input, context, conversion==="primitive-number"?"number":conversion);
@@ -5382,16 +5390,39 @@ class SourceValueFlow {
             // tripled the analysis time of source-analysis-determinism's
             // program.
             this.returnTransforms.set(result,{kind:"conversion",inputs:args,evaluate:inputs=>this.convertList(inputs,context,mode)[index]!});
-            if (index === 0) this.copy(argument, input);
+            const gate=this.newCell();gates.push(gate);
+            if (index === 0) {this.copy(argument, input);this.publish(gate,this.primitive(true));}
             else {
-                const predecessor = converted[index - 1]!;
+                const predecessor = converted[index - 1]!,previous=gates[index-1]!;
+                // A primitive whose conversion completes normally runs no
+                // code (ToPrimitive is the identity on it; ToString,
+                // ToNumber and ToNumeric call nothing), so its order in the
+                // List is unobservable: it reaches this conversion at once.
+                // Only operands that may run code or throw wait for every
+                // earlier conversion, so a List (an operator chain nests
+                // one per level) settles in one pass instead of one solver
+                // round per element. Such an early value is no evidence
+                // that the earlier conversions completed: each element's
+                // gate opens (true) only after its predecessor's gate opened
+                // and its conversion may complete normally, and closes
+                // (abrupt) when an earlier conversion cannot.
+                let opened=false,early!:Rule;
+                early=this.rule([argument],()=>{
+                    if(opened)return;
+                    for(const atom of argument.values)if(atom.tag==="primitive"&&orderFreeConversion(conversion,atom.value))this.publish(input,atom);
+                });
                 let rule!: Rule;
-                rule = this.rule([predecessor], () => {
+                rule = this.rule([predecessor,previous], () => {
+                    if(previous.values.has(this.abrupt)){this.publish(input,this.abrupt);this.publish(gate,this.abrupt);}
+                    if(!previous.values.has(this.primitive(true)))return;
                     this.watchText(rule, predecessor);
                     const proof = this.primitiveChoiceProof(predecessor);
-                    if (proof.primitiveComplete && !proof.values.length) this.publish(input, this.abrupt);
+                    if (proof.primitiveComplete && !proof.values.length) {this.publish(input, this.abrupt);this.publish(gate,this.abrupt);}
                     if (proof.values.length || !proof.primitiveComplete && !this.primitiveState(predecessor, rule, true).pending &&
-                        [...predecessor.values].some(value => value.tag !== "abrupt" && value.tag !== "pending-source")) this.copy(argument, input);
+                        [...predecessor.values].some(value => value.tag !== "abrupt" && value.tag !== "pending-source")) {
+                        if(!opened){opened=true;this.retire(early);}
+                        this.copy(argument, input);this.publish(gate,this.primitive(true));
+                    }
                 });
             }
         }
