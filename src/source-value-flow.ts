@@ -107,7 +107,9 @@ type EscapeReach={readonly callables:Set<Atom>;readonly iterators:Set<Cell>;read
  * argument whose own methods and accessors may run (ToString in sort,
  * toLocaleString, the @@species of "constructor"); its prototype chain is
  * reached the same way. */
-type EscapeReachKind="direct"|"argument"|"method"|"elements";
+/** How an escape reaches a value. "handler" is a Proxy's handler: its
+ * traps are called with it as this, the handler itself never is. */
+type EscapeReachKind="direct"|"argument"|"method"|"elements"|"handler";
 const TRANSPARENT_CALL_OPERATIONS:ReadonlySet<string>=new Set(["call","apply","bind"]);
 /** Every Proxy handler trap and the operands it receives after the target
  * (sec-proxy-object-internal-methods-and-internal-slots). */
@@ -1399,6 +1401,7 @@ class SourceValueFlow {
     private readonly proxyTrapLookups = new Map<ObjectOwner,Map<string,Cell>>();
     private readonly proxyNativeTargets = new Map<ObjectOwner,Cell>();
     private readonly proxyDefinitionBases = new Map<Cell,Cell>();
+    private readonly receiverObservingBodies = new WeakMap<ts.Node,boolean>();
     private readonly nativeAliasMutation = this.newCell();
     private readonly opaqueObject: Atom = { tag: "opaque-object" };
     /** Pushed through an escape reach where a reached value may run unknown
@@ -2636,11 +2639,11 @@ class SourceValueFlow {
         // Program state a native can hand back: objects the program created
         // (literals, constructions, functions, collections). Intrinsics stay
         // outside; their unmodelled members already read as native values.
-        if(owner&&!sourceCallbacksOnly&&(atom.tag==="function"||this.sourceObjectOwners.has(owner)||this.ownerCreations.has(owner)||owner.collections||owner.collectionIterator)){this.nativeAlias(owner);this.pushEscapeReach(result,undefined,undefined,owner);}
+        if(owner&&!sourceCallbacksOnly&&kind!=="handler"&&(atom.tag==="function"||this.sourceObjectOwners.has(owner)||this.ownerCreations.has(owner)||owner.collections||owner.collectionIterator)){this.nativeAlias(owner);this.pushEscapeReach(result,undefined,undefined,owner);}
         if(atom.tag==="promise"){visit(atom.value);visit(atom.rejection);}
         if(atom.tag==="generator"){visit(atom.yielded);visit(atom.returned);}
         const transparent=kind==="method"&&atom.tag==="operation"&&TRANSPARENT_CALL_OPERATIONS.has(atom.operation);
-        if(kind!=="argument"&&kind!=="elements"&&!transparent&&(atom.tag==="function"||atom.tag==="bound"||atom.tag==="promise-resolver"||owner?.proxy||!sourceCallbacksOnly&&(atom.tag==="intrinsic"||atom.tag==="operation"||atom.tag==="builtin"&&atom.normalResult!=="not-callable")))this.pushEscapeReach(result,atom);
+        if(kind!=="argument"&&kind!=="elements"&&kind!=="handler"&&!transparent&&(atom.tag==="function"||atom.tag==="bound"||atom.tag==="promise-resolver"||owner?.proxy||!sourceCallbacksOnly&&(atom.tag==="intrinsic"||atom.tag==="operation"||atom.tag==="builtin"&&atom.normalResult!=="not-callable")))this.pushEscapeReach(result,atom);
         // An unknown value a native reaches (not a native value) is recorded
         // for the escapes that treat it as code (see unknownCodeEscapes);
         // every other escape's sink ignores it.
@@ -2658,7 +2661,12 @@ class SourceValueFlow {
         const skipped=(key:SourcePropertyKey):boolean=>kind!=="direct"&&kind!=="elements"&&(key==="constructor"||key==="prototype"&&atom.tag==="function");
         let inspect!:Rule;
         let opaque=false;
+        let handlerAliased=false;
         inspect=this.rule([owner.shape],()=>{
+            // A handler is the this value of the traps natives call: it is
+            // an object natives may reach (and its traps mutate) only once
+            // some trap may observe that this value.
+            if(kind==="handler"&&!sourceCallbacksOnly&&!handlerAliased&&this.handlerReceiverObserved(atom,inspect)){handlerAliased=true;this.nativeAlias(owner);this.pushEscapeReach(result,undefined,undefined,owner);}
             // A shape unknown code may have changed (opaqueShape's test,
             // without its timing filter) may hold unknown members.
             if(!sourceCallbacksOnly&&!opaque&&[...owner.shape.values].some(value=>value.tag==="unknown"&&!value.native)){opaque=true;this.pushEscapeReach(result,this.opaqueReachMarker);}
@@ -2706,7 +2714,7 @@ class SourceValueFlow {
             // A native reaches a Proxy's handler only as the this value of a
             // trap it calls: a handler that cannot have a trap stays out of
             // the escape (natives never read [[ProxyHandler]]).
-            if(owner.proxy){visit(owner.proxy.target);if(this.handlerMayHaveTrap(owner.proxy.handler,inspect))visit(owner.proxy.handler);}
+            if(owner.proxy){visit(owner.proxy.target);if(this.handlerMayHaveTrap(owner.proxy.handler,inspect))visit(owner.proxy.handler,"handler");}
             for(const record of owner.collections?.values()??[]){
                 this.watch(inspect,record.changes);this.watch(inspect,record.shape);
                 for(const entry of record.entries.values()){visit(entry.key);visit(entry.value);}
@@ -2755,6 +2763,43 @@ class SourceValueFlow {
             if(owner.prototype){this.watch(rule,owner.prototype);pending.push(...owner.prototype.values);}
         }
         return false;
+    }
+    /** Whether a trap found on this handler value may observe its this
+     * value (the handler): a trap-named member, own or inherited through
+     * program objects, that is an accessor (its getter receives the
+     * handler), a callable other than a function whose body uses neither
+     * this, super nor eval (a builtin may use its receiver), or a value the
+     * model does not represent; or any unknown-key store or opaque shape. */
+    private handlerReceiverObserved(handler:Atom,rule:Rule):boolean {
+        const pending=[handler],seen=new Set<Atom>();
+        while(pending.length){
+            const atom=pending.pop()!;if(seen.has(atom))continue;seen.add(atom);
+            if(atom===this.primitive(null)||atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            const owner=this.ordinaryOwner(atom);if(!owner||owner.proxy)return true;
+            if(!this.sourceObjectOwners.has(owner)&&!this.ownerCreations.has(owner))continue;
+            this.watch(rule,owner.shape);
+            if([...owner.shape.values].some(value=>value.tag==="unknown")||owner.accessors.has(null))return true;
+            const location=this.unknownPropertyLocations.get(owner);
+            if(location){this.watch(rule,location.value);if(location.value.values.nonempty)return true;}
+            for(const trap of PROXY_TRAPS){
+                if(owner.accessors.has(trap))return true;
+                const field=owner.fields.get(trap);if(!field)continue;
+                this.watch(rule,field);
+                for(const value of field.values){
+                    if(value===this.primitive(undefined)||value===this.primitive(null)||value.tag==="abrupt"||value.tag==="pending-source")continue;
+                    if(value.tag!=="function"||this.bodyObservesReceiver(value.owner.definition))return true;
+                }
+            }
+            if(owner.prototype){this.watch(rule,owner.prototype);pending.push(...owner.prototype.values);}
+        }
+        return false;
+    }
+    /** Whether a function's text may read its this value: this, super or a
+     * direct eval anywhere in it (nested arrows inherit this). */
+    private bodyObservesReceiver(definition:ts.Node):boolean {
+        let known=this.receiverObservingBodies.get(definition);if(known!==undefined)return known;
+        const visit=(node:ts.Node):boolean=>node.kind===ts.SyntaxKind.ThisKeyword||node.kind===ts.SyntaxKind.SuperKeyword||ts.isIdentifier(node)&&node.text==="eval"||!!ts.forEachChild(node,child=>visit(child)||undefined);
+        known=visit(definition);this.receiverObservingBodies.set(definition,known);return known;
     }
     /** Links one represented object to the shared native-alias cells. */
     private nativeAlias(owner:ObjectOwner):void {

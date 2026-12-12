@@ -754,6 +754,8 @@ A Proxy whose handler provably has none of the traps an operation calls forwards
 
 A Proxy exposes its handler to natives only as the this value of a trap a native calls (ES2026 10.5), so the escape reach visits a Proxy's handler only while `handlerMayHaveTrap` holds: some handler value, over every write to it flow-insensitively, may have an own or inherited trap-named member that is not undefined or null, an accessor there, an unknown-key store, or an opaque shape. A handler that is not a program object, or inherits from anything but program objects and %Object.prototype%, may have one. A native's write, definition or deletion through an escaped Proxy is its trap, which the escape invokes, or its target's own, which escapes with it, so native-alias events skip Proxy owners. The receiver placeholders of `new Proxy(...)` and of escape-graph constructions are ordinary objects (a builtin or derived-class dispatch marks an exotic one itself). OrdinaryHasInstance against a native constructor walks through a Proxy without a getPrototypeOf trap to its target.
 
+The escape reach visits a Proxy's handler with its own reach kind ("handler"): its trap-named members are reached as methods (natives call them), the handler is never invoked itself, and it becomes a native-alias object, one natives and its traps may mutate, only while `handlerReceiverObserved` holds: some trap, own or inherited through program objects, is an accessor, a callable other than a function whose text uses neither this, super nor eval, or a value the model does not represent.
+
 ---
 
 ## File: `docs/cli.md`

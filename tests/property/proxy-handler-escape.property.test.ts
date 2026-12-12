@@ -11,6 +11,9 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * constructions are ordinary objects. A Proxy without a getPrototypeOf trap
  * answers OrdinaryHasInstance with its target's prototype.
  *
+ * A handler is reached from natives as an object (and is mutated by them)
+ * only when a trap may observe its this value.
+ *
  * So a loop that installs such Proxies keeps every program binding it reads
  * known after the other Realm's script writes its intrinsics, while a trap
  * natives may call still reaches the binding it writes. */
@@ -53,6 +56,30 @@ test('instanceof through a Proxy forwards only without a getPrototypeOf trap',()
   expect({trapless,choices:proposed(trapless,'1;')}).toEqual({trapless,choices:[['1;']]});
   const trapped=`var src="1;";const other=$262.createRealm().global;const o=Object.create(new Proxy({},{getPrototypeOf(){src="2;";return null;}}));${run('o instanceof other.TypeError;eval(src);')}`;
   for(const choices of proposed(trapped,'1;'))expect({trapped,sound:choices===null||choices.includes('2;')}).toEqual({trapped,sound:true});
+ }
+});
+
+test('a caught error of the other Realm stays a native value after the loop',()=>{
+ for(const script of scripts)for(const strict of ['','"use strict";']){
+  const evaluated=strict+script;
+  const source=`var src="1;",seen="";const other=$262.createRealm().global;for(const name of ["Number","Symbol"]){const prototype=other[name].prototype,parent=Object.getPrototypeOf(prototype);Object.setPrototypeOf(prototype,new Proxy(parent,{set(t,k,v,r){seen+=String(k);return true;}}));}try{other.eval(${quoted(evaluated)});}catch(error){error instanceof other.TypeError;}eval(src);`;
+  expect({source,choices:proposed(source,evaluated)}).toEqual({source,choices:[['1;']]});
+ }
+});
+
+test('a handler whose traps may observe it stays reachable from natives',()=>{
+ const handlers=[
+  '{s:"1;",set(t,k,v,r){this.s="2;";return true;}}',
+  '{s:"1;",set:function(t,k,v,r){eval("this.s=\\"2;\\"");return true;}}',
+  '{s:"1;",get set(){this.s="2;";return function(){return true;};}}',
+  '{s:"1;",set:Array.prototype.push}',
+  'Object.setPrototypeOf({s:"1;"},{set(t,k,v,r){this.s="2;";return true;}})',
+ ];
+ for(const handler of handlers){
+  const source=`const other=$262.createRealm().global;const h=${handler};const prototype=other.Number.prototype;Object.setPrototypeOf(prototype,new Proxy(Object.getPrototypeOf(prototype),h));other.eval("0..probe=1;");eval(h.s);`;
+  // The last evaluation is eval(h.s); an eval inside a trap is its own call.
+  const choices=proposed(source,'0..probe=1;').at(-1)!;
+  expect({source,sound:choices===null||choices.includes('2;')}).toEqual({source,sound:true});
  }
 });
 
