@@ -8452,7 +8452,14 @@ class SourceValueFlow {
                 if(!reflect)fail();
             }else if(owner?.proxy||atom.tag==="unknown"||atom.tag==="opaque-object"){
                 this.publish(result,reflect?this.primitive(true):atom);if(reflect)this.publish(result,this.primitive(false));fail();
-                if(!selected.has(atom)){selected.add(atom);this.activateOpaqueEffect(context);this.onActive(context,()=>{this.escapeCallableArgument(target,context);this.escapeCallableArgument(prototype,context);});}
+                // A native value's [[SetPrototypeOf]] is ordinary or the trap
+                // of a Proxy that already escaped to natives, whose calls its
+                // escape models (as getPrototype reads it): no unknown code
+                // runs, but the new prototype becomes reachable from natives
+                // and what such a trap throws reaches the handler.
+                const native=this.isNativeValue(atom);
+                if(native){const handler=this.exceptionHandlers.get(context);if(handler)this.copy(this.nativeThrown,handler);}
+                if(!selected.has(atom)){selected.add(atom);if(!native)this.activateOpaqueEffect(context);this.onActive(context,()=>{this.escapeCallableArgument(target,context);this.escapeCallableArgument(prototype,context);});}
             }else if(reflect||this.primitiveKinds(target)&(KIND_NULL|KIND_UNDEFINED))fail();
             else this.publish(result,atom);
         }});return result;

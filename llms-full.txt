@@ -748,6 +748,8 @@ Promise allocations in the source-value analysis are finite per site. A promise 
 
 Effect visibility answers are memoised in both directions. A visible (effect, context) answer is permanent; a hidden one records the invocation-timing revision and the size of every activation origin and timing collection it read, including through nested answers, and is reused while each is unchanged, since those are its only growing inputs.
 
+A native value's [[SetPrototypeOf]] (`Object.setPrototypeOf` or `Reflect.setPrototypeOf` on an intrinsic of another Realm or any value natives own) runs no unknown code: it is OrdinarySetPrototypeOf, or the trap of a Proxy that already escaped to natives, whose calls that escape models. It therefore activates no opaque effect, so program bindings read later in a repeated context keep their values. The target and the new prototype still escape to natives, and whatever such a trap throws reaches the enclosing handler.
+
 ---
 
 ## File: `docs/cli.md`
