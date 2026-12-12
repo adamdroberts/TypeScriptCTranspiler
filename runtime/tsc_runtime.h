@@ -64,9 +64,13 @@ void tsc_gc_stress_tick(void);
 #endif
 /* A generated function whose C text is several megabytes (see
  * src/link/large-functions.ts) is optimized at O1: GCC's O2 is superlinear in
- * one function's size, and such functions are one-time setup code. */
+ * one function's size, and such functions are one-time setup code. O1's
+ * conditional constant propagation (tree-ccp) is superlinear as well over a
+ * function whose exception frames (setjmp) give every call an abnormal edge:
+ * a module body with a 1024-term operator tree spent 217 of 228 seconds
+ * there, and 11 seconds in all without it. */
 #if defined(__GNUC__) && !defined(__clang__)
-#  define TSC_LARGE_FUNCTION __attribute__((optimize("O1")))
+#  define TSC_LARGE_FUNCTION __attribute__((optimize("O1","no-tree-ccp")))
 #else
 #  define TSC_LARGE_FUNCTION
 #endif

@@ -8,7 +8,8 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * only after every earlier one completes normally (ES2026 13.15.3, 13.2.8.6).
  * A primitive whose conversion completes normally runs no code, so its place
  * in the List is unobservable: it reaches its conversion without waiting for
- * the earlier ones. Objects (whose valueOf/toString may run) and primitives
+ * the earlier ones. So does an operator's result (always a primitive) under
+ * ToPrimitive. Objects (whose valueOf/toString may run) and primitives
  * whose conversion throws (a Symbol under ToNumber or ToString, a BigInt
  * under ToNumber) still wait, and an abrupt earlier conversion still
  * suppresses their effects.
@@ -36,7 +37,7 @@ function evaluated(sources:readonly string[]):unknown[][] {
 
 /* Operands: primitives whose conversions complete or throw, and objects whose
  * conversion records its order. */
-const operands=['1','"a"','true','null','undefined','1n','Symbol()','o','p','t'];
+const operands=['1','"a"','true','null','undefined','1n','Symbol()','o','p','t','-o','~p','+t','typeof o'];
 const operators=['+','-','*','<','==','&'];
 const forms=[
  (a:string,b:string,c:string,op:string)=>`(${a} ${op} ${b}) ${op} ${c}`,

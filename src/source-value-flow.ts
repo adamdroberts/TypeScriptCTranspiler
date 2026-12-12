@@ -219,8 +219,14 @@ const ORDINARY_PRIMITIVE_METHODS: ReadonlyMap<PrimitiveHint, readonly string[]> 
 /** Whether an ordered List's conversion of this primitive completes
  * normally: then it runs no code, and its position in the List is
  * unobservable. */
+/** Whether every primitive's conversion under the mode completes normally:
+ * ToPrimitive is the identity on primitives, so a value only known to be a
+ * primitive (a text operation's result) is order-free under these modes. */
+function orderFreePrimitive(mode:PrimitiveHint|"numeric"|"number"|"primitive-number"|"code-point"|"text"):boolean {
+    return mode==="string"||mode==="default"||mode==="primitive-number";
+}
 function orderFreeConversion(mode:PrimitiveHint|"numeric"|"number"|"primitive-number"|"code-point"|"text",value:Primitive):boolean {
-    if(mode==="string"||mode==="default"||mode==="primitive-number")return true;
+    if(orderFreePrimitive(mode))return true;
     if(mode==="text")return typeof value!=="symbol";
     try{NUMERIC_CONVERSIONS.get(mode)!(value);return true;}catch{return false;}
 }
@@ -5409,7 +5415,7 @@ class SourceValueFlow {
                 let opened=false,early!:Rule;
                 early=this.rule([argument],()=>{
                     if(opened)return;
-                    for(const atom of argument.values)if(atom.tag==="primitive"&&orderFreeConversion(conversion,atom.value))this.publish(input,atom);
+                    for(const atom of argument.values)if(atom.tag==="primitive"?orderFreeConversion(conversion,atom.value):atom.tag==="text-operation"&&orderFreePrimitive(conversion))this.publish(input,atom);
                 });
                 let rule!: Rule;
                 rule = this.rule([predecessor,previous], () => {

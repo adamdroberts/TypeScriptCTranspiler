@@ -1,11 +1,11 @@
 import {expect,test} from 'bun:test';
-import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {tierLargeFunctions} from '../../src/link/large-functions';
 
 /* tierLargeFunctions marks a top-level C function definition whose own text
- * exceeds the limit with TSC_LARGE_FUNCTION (O1 under GCC; see
+ * exceeds the limit with TSC_LARGE_FUNCTION (O1 without tree-ccp under GCC; see
  * runtime/tsc_runtime.h) and leaves everything else byte-identical. The
  * partitions: a definition under the limit, one over it, a prototype (no
  * body), a struct and an initializer (column-0 `};` closes neither), nested
@@ -34,7 +34,10 @@ test('only oversized function definitions are tiered',async()=>{
  const directory=await mkdtemp(join(tmpdir(),'tsc2c-large-function-'));
  try{
   const file=join(directory,'large.c');
-  const macro='#if defined(__GNUC__) && !defined(__clang__)\n#  define TSC_LARGE_FUNCTION __attribute__((optimize("O1")))\n#else\n#  define TSC_LARGE_FUNCTION\n#endif\n';
+  // The runtime's own definition, so the stress compiles what programs use.
+  const header=await readFile(join(import.meta.dir,'../../runtime/tsc_runtime.h'),'utf8');
+  const macro=/#if defined\(__GNUC__\) && !defined\(__clang__\)\n#  define TSC_LARGE_FUNCTION [^\n]*\n#else\n#  define TSC_LARGE_FUNCTION\n#endif\n/.exec(header)?.[0];
+  if(!macro)throw new Error('runtime/tsc_runtime.h defines no TSC_LARGE_FUNCTION');
   let expected=1000; for(let k=0;k<4096;k++) if(expected>k) expected-=k;
   await writeFile(file,macro+tierLargeFunctions(`${definition('stress',4096)}\nint main(void) { return stress(1000) == ${expected} ? 0 : 1; }\n`,1<<16));
   const cc=Bun.spawnSync(['gcc','-O2','-Werror','-o',join(directory,'large'),file],{stdout:'pipe',stderr:'pipe',timeout:300_000});
