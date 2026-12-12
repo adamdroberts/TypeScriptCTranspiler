@@ -13,7 +13,8 @@ import {nodeReferenceSync} from './node-reference';
  * reference, property-name, private-name and label position. TypeScript's
  * scanner carries an older table and rejects the newer code points, so the
  * source parse shadows each such code point and restores the identifier.
- * A code point outside both properties stays a SyntaxError. Generated
+ * A code point outside both properties stays a SyntaxError. A for head's
+ * `let` followed by such a code point declares (`for (let 𲦽 = 0; ...)`). Generated
  * programs use code points TypeScript rejects but Unicode admits; one
  * identifier of two thousand such code points is the stress input. */
 
@@ -49,12 +50,14 @@ function block(random:()=>number,index:number):string{
  while(names.size<3)names.add(identifier(random,escaped));
  const [a,b,c]=[...names] as [string,string,string];
  const show=(name:string)=>`String(${name})`;
- switch(Math.floor(random()*7)){
+ switch(Math.floor(random()*9)){
   case 0:return `{ var ${a} = ${index}; let ${b} = ${a} + 1; out.push(${show(a)}, ${show(b)}); }\n`;
   case 1:return `{ function ${a}(${b}, ${c} = 2) { return ${b} * ${c}; } out.push(${a}.name.length, ${show(`${a}(${index})`)}); }\n`;
   case 2:return `{ const o = { ${a}: ${index}, ${b}() { return this.${a}; }, get ${c}() { return 'g'; } }; out.push(Object.keys(o).join().length, ${show(`o.${b}()`)}, ${show(`o["${[...a].map(ch=>ch.codePointAt(0)!>0x7f?ch:ch).join('')}"]`)}, o.${c}); }\n`;
   case 3:return `{ class ${a} { #${b} = ${index}; static ${c} = 's'; read() { return this.#${b}; } has(o) { return #${b} in o; } } out.push(${show(`new ${a}().read()`)}, ${show(`new ${a}().has({})`)}, ${a}.${c}, ${a}.name.length); }\n`;
   case 4:return `${a}: for (let ${b} = 0; ${b} < 3; ${b}++) { if (${b} === 1) continue ${a}; out.push(${b}); }\n`;
+  case 7:return `{ for (let ${a} of [${index}, 'x']) out.push(${show(a)}); for (const ${b} in { k${index}: 1 }) out.push(${show(b)}); }\n`;
+  case 8:return `${a}: for (let ${b} in { p: 1, q: 2 }) { for (let ${c} of [1, 2]) { if (${c} === 2) continue ${a}; out.push(${b} + ${c}); } }\n`;
   case 5:return `{ const { ${a}, ${b}: [${c}] } = { ${a}: ${index}, ${b}: ['x'] }; out.push(${show(a)}, ${show(c)}); }\n`;
   default:return `{ const ${a} = (${b}) => ${b} + ${index}; out.push(${show(`${a}(1)`)}, typeof ${a}); }\n`;
  }

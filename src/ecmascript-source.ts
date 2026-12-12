@@ -485,7 +485,11 @@ function ecmaForHeadTokens(text: string, literals: ReadonlyMap<number, number>):
                 head.scan();
                 if (head.getTokenValue() === "let" && (head.getToken() === ts.SyntaxKind.LetKeyword || head.getToken() === ts.SyntaxKind.Identifier)) {
                     const letStart = head.getTokenPos(), escaped = head.hasUnicodeEscape(), next = head.scan();
+                    // An identifier code point TypeScript's older table
+                    // rejects (scanned as Unknown) still starts a
+                    // BindingIdentifier: `for (let 𲦽 = 0; ...)` declares.
                     const binding = next === ts.SyntaxKind.OpenBracketToken || next === ts.SyntaxKind.OpenBraceToken || next === ts.SyntaxKind.Identifier ||
+                        next === ts.SyntaxKind.Unknown && ecmaAdmittedIdentifierUnits(text, head.getTokenPos()) > 0 ||
                         next >= ts.SyntaxKind.FirstKeyword && next <= ts.SyntaxKind.LastKeyword && !(next >= ts.SyntaxKind.FirstReservedWord && next <= ts.SyntaxKind.LastReservedWord);
                     if (escaped || !binding) lets.add(letStart);
                 }
