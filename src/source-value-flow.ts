@@ -615,7 +615,7 @@ class SourceFacts implements Iterable<Atom> {
     get nonempty():boolean{if(this.knownNonempty||this.own.size)return this.knownNonempty=true;return this.knownNonempty=this.flatten().length>0;}
     get size(): number {return this.flatten().length;}
 }
-interface PrimitiveCellCache {proof?:PrimitiveChoiceProof;kind?:number;readiness?:PrimitiveReadiness;empty?:true;normal?:true;}
+interface PrimitiveCellCache {proof?:PrimitiveChoiceProof;kind?:number;readiness?:PrimitiveReadiness;empty?:true;normal?:true;known?:{readonly values:readonly Primitive[];readonly open:boolean};}
 /** `stale`: the change flush has cleared this cell's primitive cache and
  * scheduled every user, and nothing has observed the cell since (no user has
  * been dequeued and no cache entry stored). Every cell whose value includes a
@@ -1548,6 +1548,7 @@ class SourceValueFlow {
     // A change flush does not clear it: facts only grow, so a normal
     // completion found among them stays possible.
     private readonly primitiveNormalCache = new SourceCellCache("normal");
+    private readonly knownPrimitiveCache = new SourceCellCache("known");
     private readonly primitiveChanges = new Set<Cell>();
     private readonly hostOwners = new Map<"host" | "agent", ObjectOwner>();
     private readonly intrinsicOwners = new Map<Atom, ObjectOwner>();
@@ -2201,13 +2202,19 @@ class SourceValueFlow {
      * on its own operand path (a branch whose result feeds its own guard)
      * contributes nothing yet, which keeps the set a subset. */
     private knownPrimitives(root: Cell): readonly Primitive[] {
+        // Each cell's answer is kept like its proof (the change flush clears
+        // it with every cell above a change), unless the walk cut a cycle:
+        // a cut answer is a subset that depends on where the walk began.
+        this.flushPrimitiveChanges();
+        const rootCached=this.knownPrimitiveCache.get(root);if(rootCached)return rootCached.values;
         const known = new Map<Cell, {values: readonly Primitive[]; open: boolean}>(), active = new Set<Cell>();
-        const pending = [{cell: root, finish: false}];
+        const pending = [{cell: root, finish: false}];let cut=false;
         while (pending.length) {
             const task = pending.pop()!;
             if (known.has(task.cell)) continue;
+            const cached=this.knownPrimitiveCache.get(task.cell);if(cached){known.set(task.cell,cached);continue;}
             if (!task.finish) {
-                if (active.has(task.cell)) continue;
+                if (active.has(task.cell)) {cut=true;continue;}
                 active.add(task.cell); pending.push({cell: task.cell, finish: true});
                 for (const atom of task.cell.values) if (atom.tag === "text-operation") for (const part of atom.parts) pending.push({cell: part, finish: false});
                 continue;
@@ -2236,6 +2243,7 @@ class SourceValueFlow {
             }
             known.set(task.cell, {values: [...values.values()], open});
         }
+        if(!cut)for(const [cell,answer] of known)this.knownPrimitiveCache.set(cell,answer);
         return known.get(root)?.values ?? [];
     }
     /** The prototype links made for a constructed instance, by the cells
@@ -2326,7 +2334,7 @@ class SourceValueFlow {
             // cell above it is stale: this change reaches nothing new there.
             if (value.stale) continue; value.stale = true;
             const cache=value.primitiveCache;
-            if(cache){cache.proof=undefined;cache.kind=undefined;cache.readiness=undefined;cache.empty=undefined;}
+            if(cache){cache.proof=undefined;cache.kind=undefined;cache.readiness=undefined;cache.empty=undefined;cache.known=undefined;}
             if (value.users) for (const user of value.users) this.schedule(user);
             if (value.proofParents) for (const parent of value.proofParents) pending.push(parent);
         }
