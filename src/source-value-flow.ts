@@ -1174,6 +1174,8 @@ class SourceValueFlow {
     private readonly escapeContexts=new WeakMap<ts.Node,ts.Node>();
     private readonly promiseReactions = new Map<ts.Node,Map<string,Cell>>();
     private readonly finallyPreviousOutcomes = new Map<ts.Node,Map<string,Cell>>();
+    private readonly proofPropertyKeys = new WeakMap<PrimitiveChoiceProof,readonly SourcePropertyKey[]>();
+    private readonly definitionReadiness = new WeakMap<object,{keys:readonly SourcePropertyKey[];size:number;ready:boolean}>();
     private readonly promiseSiteInputs = new WeakMap<Map<string,Cell>,Map<string,{count:number;merged?:Cell}>>();
     private readonly sourceCells = new WeakMap<SourceFacts,Cell>();
     private readonly formalInputs = new Map<Cell,Set<Cell>>();
@@ -5245,7 +5247,13 @@ class SourceValueFlow {
     private propertyKeys(key: Cell, rule: Rule, context?: ts.Node): readonly SourcePropertyKey[] | null | undefined {
         key = this.primitiveConversion(key, context);
         const {proof, pending, unresolved} = this.primitiveState(key, rule);
-        if (proof.primitiveComplete) return [...new Set(proof.values.map(value => typeof value === "symbol" ? value : String(value)))];
+        if (proof.primitiveComplete) {
+            // A proof is replaced when its cell changes, so its key list is
+            // computed once per proof rather than on every query.
+            let keys=this.proofPropertyKeys.get(proof);
+            if(!keys){keys=[...new Set(proof.values.map(value => typeof value === "symbol" ? value : String(value)))];this.proofPropertyKeys.set(proof,keys);}
+            return keys;
+        }
         if (pending && !unresolved) {this.pendingKeyRules.add(rule); return undefined;}
         // Primitive key extent cannot introduce a user-code conversion.
         // Actual object hooks remain on the shared ToPrimitive graph.
@@ -5356,7 +5364,14 @@ class SourceValueFlow {
             const keys=this.propertyKeys(definition.key,rule,definition.context);
             if(keys===undefined)return false;
             if(keys===null){if(!definition.defined.values.has(this.unknown))return false;}
-            else if(keys.some(key=>!definition.defined.values.has(this.primitive(key))))return false;
+            else{
+                // Readiness only changes with the key list (a new proof) or
+                // with the definitions made so far (defined grows).
+                const size=definition.defined.values.size,known=this.definitionReadiness.get(definition);
+                if(known&&known.keys===keys&&known.size===size){if(!known.ready)return false;continue;}
+                const ready=!keys.some(key=>!definition.defined.values.has(this.primitive(key)));
+                this.definitionReadiness.set(definition,{keys,size,ready});if(!ready)return false;
+            }
         }
         return true;
     }
