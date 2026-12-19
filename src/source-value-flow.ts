@@ -4,6 +4,7 @@ import {runtimeObjectStaticMethods,runtimeReflectMethods,runtimeArrayPrototypeMe
 import {sourceNumericOperation, type SourceNumericOperation, type SourcePrimitive} from "./source-numeric-operations";
 import {bufferStaticDescriptors} from "./buffer-statics";
 import ts from "typescript";
+import * as os from "node:os";
 import { callableSourceText } from "./callable-source-text";
 import {classPrivateNames,classPrivateNamesInScope,resolveClassPrivateName,type ClassPrivateName} from "./emit/private-names";
 import { normalizeAssignmentTarget, unwrapTransparentExpression as unwrap } from "./emit/binding-tree";
@@ -921,14 +922,16 @@ function loopCounterCompare(operator: ts.SyntaxKind, left: Primitive, right: Pri
  * the memory-growth limit bounds runaway ones first.
  * TSC2C_SOURCE_ANALYSIS_BUDGET overrides it. */
 const DEFAULT_SOURCE_ANALYSIS_RULE_BUDGET = 200_000_000;
-/** Resident-memory growth during one solve above which it stops (checked
- * every 4096 steps). The analysis keeps about 3 KB of live data per value cell
- * (rules, closures and fact sets), so programs with a few hundred thousand
- * cells (large Test262 harness programs, property stress inputs) need more
- * than 3 GB; 32 GB lets them finish on a development workstation.
- * This only ever leaves more dynamic-code sources unproven, which fails
- * closed. TSC2C_SOURCE_ANALYSIS_MEMORY_MB overrides it. */
-const DEFAULT_SOURCE_ANALYSIS_MEMORY_MB = 32768;
+/** Memory a solve leaves to the rest of the machine (checked every 4096
+ * steps). The analysis keeps about 3 KB of live data per value cell (rules,
+ * closures and fact sets); its need follows the program, not a fixed figure,
+ * so by default a solve may grow while the system's available memory
+ * (MemAvailable, os.freemem) stays above this reserve: the larger of 8 GiB
+ * and 5% of physical memory. Concurrent compiles share the same reserve.
+ * Stopping only ever leaves dynamic-code sources unproven, which fails
+ * closed. TSC2C_SOURCE_ANALYSIS_MEMORY_MB instead bounds one solve's
+ * resident-memory growth. */
+function sourceAnalysisMemoryReserve():number {return Math.max(8*2**30,os.totalmem()*0.05);}
 /** Value cells one solve may allocate before it stops (fail closed like the
  * step budget, and deterministic unlike resident memory): a cascade in which
  * every call site escapes the global object allocates cells without bound,
@@ -952,9 +955,14 @@ function sourceAnalysisCellBudget(): number {
     if (!/^[1-9][0-9]{0,9}$/.test(raw)) throw new Error(`TSC2C_SOURCE_ANALYSIS_CELLS must be a positive integer, got ${JSON.stringify(raw)}`);
     return Number(raw);
 }
-function sourceAnalysisMemoryLimit(): number {
+/** This process's resident memory. The read is a system call that a signal
+ * (a profiler's sampling timer) can interrupt with EINTR; it is retried. */
+function residentMemory():number {for(let attempt=0;;attempt++){try{return process.memoryUsage().rss;}catch(error){if(attempt>=8)throw error;}}}
+/** An explicit per-solve resident-memory growth bound, or undefined for
+ * the available-memory reserve. */
+function sourceAnalysisMemoryLimit(): number|undefined {
     const raw = process.env.TSC2C_SOURCE_ANALYSIS_MEMORY_MB;
-    if (raw === undefined || raw === "") return DEFAULT_SOURCE_ANALYSIS_MEMORY_MB * 1048576;
+    if (raw === undefined || raw === "") return undefined;
     if (!/^[1-9][0-9]{0,9}$/.test(raw)) throw new Error(`TSC2C_SOURCE_ANALYSIS_MEMORY_MB must be a positive integer, got ${JSON.stringify(raw)}`);
     return Number(raw) * 1048576;
 }
@@ -14041,10 +14049,11 @@ class SourceValueFlow {
         // memory bounded. Exhausting it ends the analysis without sealing:
         // every discovered dynamic-code site is reported unproven, which the
         // compiler admits only through a manifest or --unsafe-eval.
-        const budget=sourceAnalysisRuleBudget(),cellBudget=sourceAnalysisCellBudget(),memoryLimit=sourceAnalysisMemoryLimit(),memoryBase=process.memoryUsage().rss;let runs=0,exhausted=false;
+        const budget=sourceAnalysisRuleBudget(),cellBudget=sourceAnalysisCellBudget(),memoryLimit=sourceAnalysisMemoryLimit(),reserve=sourceAnalysisMemoryReserve(),memoryBase=residentMemory();let runs=0,exhausted=false;
+        const memoryExhausted=():boolean=>memoryLimit===undefined?os.freemem()<reserve:residentMemory()-memoryBase>memoryLimit;
         solving: for (;;) {
             while (this.moduleNamespacePending.length || this.initializers.length || this.queueCursor < this.queue.length || this.primitiveChanges.size) {
-                if (++runs > budget || this.nextCell > cellBudget || (runs & 4095) === 0 && process.memoryUsage().rss - memoryBase > memoryLimit) { exhausted = true; break solving; }
+                if (++runs > budget || this.nextCell > cellBudget || (runs & 4095) === 0 && memoryExhausted()) { exhausted = true; break solving; }
                 if (this.moduleNamespacePending.length) { const namespace = this.moduleNamespacePending.pop()!; this.initializeModuleNamespace(namespace.source,namespace.symbol,namespace.owner); }
                 else if (this.initializers.length) { const initializer = this.initializers.pop()!; this.uninitializedCells.delete(initializer.result); this.initialize(initializer.node, initializer.result); }
                 else if (this.primitiveChanges.size) this.flushPrimitiveChanges();
@@ -14117,7 +14126,7 @@ class SourceValueFlow {
             if (!changed) break;
         }
         if (exhausted) {
-            reportSourceAnalysisExhaustion(`tsc2c: warning: source-value analysis stopped after ${runs} steps and ${this.nextCell} cells (limits: ${budget} steps, ${cellBudget} cells, ${Math.round(memoryLimit / 1048576)} MB); dynamic code sources stay unproven (raise TSC2C_SOURCE_ANALYSIS_BUDGET, TSC2C_SOURCE_ANALYSIS_CELLS or TSC2C_SOURCE_ANALYSIS_MEMORY_MB to analyze further)\n`);
+            reportSourceAnalysisExhaustion(`tsc2c: warning: source-value analysis stopped after ${runs} steps and ${this.nextCell} cells (limits: ${budget} steps, ${cellBudget} cells, ${memoryLimit===undefined?`${Math.round(reserve/1048576)} MB of available memory kept free`:`${Math.round(memoryLimit/1048576)} MB`}); dynamic code sources stay unproven (raise TSC2C_SOURCE_ANALYSIS_BUDGET, TSC2C_SOURCE_ANALYSIS_CELLS or TSC2C_SOURCE_ANALYSIS_MEMORY_MB to analyze further)\n`);
             const result = {
                 constructors: [...this.invocations.values()].flatMap(records => [...records.values()]).map(invocation =>
                     ({kind:invocation.kind,node:invocation.node,arguments:null,complete:false,...(this.domain?{domain:this.domain}:{})})),
