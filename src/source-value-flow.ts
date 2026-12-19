@@ -499,107 +499,201 @@ type Atom =
     | { readonly tag: "promise-resolver"; readonly destination: SourcePromiseDestination; readonly reject: boolean; readonly fields:ObjectOwner }
     | { readonly tag: "generator"; readonly owner: FunctionOwner; readonly fields:ObjectOwner;readonly yielded:Cell;readonly returned:Cell }
     | { readonly tag: "global";readonly realm:SourceRealmRecord } | { readonly tag: "host" } | { readonly tag: "agent" } | { readonly tag: "realm-record";readonly realm:SourceRealmRecord };
-// Any growth of any fact set or copy edge advances this epoch. A flattened
-// reachable value list is reused only while the epoch is unchanged, so a
-// cached list can never omit a value or edge added after it was computed.
+let captureWalkEpoch=0,hasEpoch=0,reachEpoch=0;
+const hasStack:SourceFacts[]=[];
+const noEdges:ReadonlyMap<SourceFacts,"value"|"origin">=new Map<SourceFacts,"value"|"origin">();
+/** The two reachable lists a collection keeps: every value (its own atoms,
+ * its value sources' values and its origin sources' unknown atoms) and the
+ * unknown atoms alone (its own unknown atoms and every source's unknown
+ * atoms), which is all an origin-only edge carries. */
+const VALUE_REACH=0,UNKNOWN_REACH=1;
+type ReachMode=typeof VALUE_REACH|typeof UNKNOWN_REACH;
+/** An append-only reachable list with its membership set and, per input
+ * list it has merged (a source's reachable list or a member's own atoms),
+ * how far into that list it has merged. Lists only grow, so a refresh merges
+ * each input from its cursor: the work is the newly reachable atoms, not the
+ * whole union again. */
+class SourceReachStore {
+    readonly list:Atom[]=[];
+    readonly seen=new Set<Atom>();
+    readonly merged=new Map<object,number>();
+    constructor(readonly owner:SourceFacts){}
+    merge(key:object,from:readonly Atom[]):void{
+        const length=from.length;let index=this.merged.get(key)??0;if(index>=length)return;
+        for(;index<length;index++){const atom=from[index]!;if(!this.seen.has(atom)){this.seen.add(atom);this.list.push(atom);}}
+        this.merged.set(key,length);
+    }
+}
+/** One collection's state in one reach mode: its store (shared with the one
+ * source of a collection that only forwards it), whether that store holds
+ * every atom now reachable, and the marks of the strongly connected
+ * component search that refreshes it. */
+class SourceReachState {
+    store:SourceReachStore|undefined;
+    valid=false;
+    epoch=0;index=0;low=0;onStack=false;
+}
+const reachStacks:[SourceFacts[],SourceFacts[]]=[[],[]];
+const reachWork:[{facts:SourceFacts;edges:Iterator<[SourceFacts,"value"|"origin"]>}[],{facts:SourceFacts;edges:Iterator<[SourceFacts,"value"|"origin"]>}[]]=[[],[]];
+// Any growth of any fact set or copy edge advances this epoch.
 let sourceFactsEpoch=0;
 class SourceFactEdges extends Map<SourceFacts,"value"|"origin"> {
     constructor(private readonly owner:SourceFacts){super();}
     override set(key:SourceFacts,kind:"value"|"origin"):this{
-        const prior=super.get(key);if(prior===kind)return this;
+        // A value edge already carries every origin, and reach only grows
+        // (the reachable lists are append-only), so it is never weakened.
+        const prior=super.get(key);if(prior===kind||prior==="value")return this;
         sourceFactsEpoch++;super.set(key,kind);
         if(prior===undefined)key.addDependent(this.owner);
         this.owner.changed();return this;
     }
 }
-const noAtoms:ReadonlySet<Atom>=new Set();
 /** Whether String(BigInt(text)) === text: canonical decimal integer text
  * (no sign on zero, no leading zeros, no whitespace or radix prefix). A
  * pattern test, since BigInt throws a SyntaxError for every other text. */
 function canonicalBigIntText(text:string):boolean {return /^(?:0|-?[1-9][0-9]*)$/.test(text);}
-let flattenEpoch=0,captureWalkEpoch=0,hasEpoch=0;
-const flattenStack:SourceFacts[]=[],flattenModes:boolean[]=[],hasStack:SourceFacts[]=[];
-const noEdges:ReadonlyMap<SourceFacts,"value"|"origin">=new Map<SourceFacts,"value"|"origin">();
 /** A fact collection is not a Set subclass: engines fast-path array spread
  * and iteration of Set instances by copying raw entries, which would bypass
  * the transitive traversal below (observed in JavaScriptCore's DFG tier). */
-class SourceFacts implements Iterable<Atom> {
+export class SourceFacts implements Iterable<Atom> {
     /** The cell holding this collection (every collection is a cell's). */
     cell!:Cell;
     private readonly own = new Set<Atom>();
+    // `own` in insertion order, for the reach stores' merge cursors.
+    private readonly ownList:Atom[]=[];
     // One monotone dependency collection distinguishes complete value flow
     // from origin-only effects without copying every origin into each field.
     // Allocated with the first edge: most collections never copy another.
     private edges:SourceFactEdges|undefined;
     get sources():ReadonlyMap<SourceFacts,"value"|"origin">{return this.edges??noEdges;}
     addSource(facts:SourceFacts,kind:"value"|"origin"):void{(this.edges??=new SourceFactEdges(this)).set(facts,kind);}
-    // Reverse source edges: the collections whose traversal passes here.
+    // Reverse source edges: the collections whose reach passes here.
     private dependents:SourceFacts[]|undefined;
-    // Every collection whose traversal passes here has been invalidated since
-    // that traversal; a traversal clears it on each collection it visits.
+    // Every collection whose reach passes here has been invalidated since
+    // this collection was last refreshed (so `changed` stops here).
     private notified=false;
-    private flattenedValid=false;
-    // The unknown subset of `own`, which is all an origin-only edge carries,
-    // so a walk past a wide owner (a global object's keys) through origin
-    // edges does not visit its every key. Allocated with the first unknown.
-    private ownUnknown:Set<Atom>|undefined;
+    // The unknown subset of `own`, in insertion order. Allocated with the
+    // first unknown.
+    private ownUnknown:Atom[]|undefined;
     private memberships:Set<Atom>|undefined;
     private knownNonempty=false;
-    private flattened:readonly Atom[]|undefined;
-    // This collection's mark in the current traversal (see flatten).
-    private visitEpoch=0;
-    private visitBits=0;
+    private readonly reach:[SourceReachState|undefined,SourceReachState|undefined]=[undefined,undefined];
     // This collection's mark in the current membership query (see has).
     private hasVisit=0;
-    add(atom:Atom):this{if(this.own.has(atom))return this;sourceFactsEpoch++;this.own.add(atom);if(atom.tag==="unknown")(this.ownUnknown??=new Set()).add(atom);this.changed();return this;}
+    add(atom:Atom):this{if(this.own.has(atom))return this;sourceFactsEpoch++;this.own.add(atom);this.ownList.push(atom);if(atom.tag==="unknown")(this.ownUnknown??=[]).push(atom);this.changed();return this;}
     addDependent(facts:SourceFacts):void{(this.dependents??=[]).push(facts);}
-    /** Invalidate the flattened traversal of this collection and of every
-     * collection that reaches it. A notified collection's dependents are
-     * already invalid and none has traversed it since, so the walk stops. */
+    /** Invalidate the reach of this collection and of every collection that
+     * reaches it. A notified collection's dependents are already invalid and
+     * none has been refreshed since, so the walk stops there. */
     changed():void{
         const pending:SourceFacts[]=[this];
         while(pending.length){
             const facts=pending.pop()!;if(facts.notified)continue;
-            facts.notified=true;facts.flattenedValid=false;
+            facts.notified=true;
+            if(facts.reach[0])facts.reach[0].valid=false;
+            if(facts.reach[1])facts.reach[1].valid=false;
             if(facts.dependents)for(const dependent of facts.dependents)pending.push(dependent);
         }
     }
     /** Atoms stored here, without the copied sources. */
     ownValues():IterableIterator<Atom>{return this.own.values();}
     /** The unknown atoms stored here, in insertion order. */
-    ownUnknownValues():IterableIterator<Atom>{return (this.ownUnknown??noAtoms).values();}
+    ownUnknownValues():IterableIterator<Atom>{return (this.ownUnknown??[]).values();}
     ownHas(atom:Atom):boolean{return this.own.has(atom);}
     /** How many unknown atoms are stored here. */
-    ownUnknownCount():number{return this.ownUnknown?.size??0;}
-    /** The reachable atoms, first-seen order. The traversal runs no other
-     * code, so nothing grows during it and the result is always cached. */
-    private flatten():readonly Atom[]{
-        if(this.flattenedValid&&this.flattened)return this.flattened;
-        this.notified=false;
-        if(!this.edges?.size){const collected=[...this.own];this.flattened=collected;this.flattenedValid=true;return collected;}
-        // The traversal is not re-entrant, so it shares one pair of stacks and
-        // stamps visits with an epoch instead of allocating per call. A
-        // collection reached through value edges whose own flattening is
-        // still valid contributes that list (its subgraph has not changed
-        // since, so its notified marks are already clear).
-        const epoch=++flattenEpoch,collected:Atom[]=[],values=new Set<Atom>(),stack=flattenStack,modes=flattenModes;
-        stack.length=0;modes.length=0;stack.push(this);modes.push(false);
-        while(stack.length){
-            const facts=stack.pop()!,origins=modes.pop()!,bit=origins?1:2;
-            if(facts.visitEpoch!==epoch){facts.visitEpoch=epoch;facts.visitBits=0;}
-            if(facts.visitBits&bit)continue;facts.visitBits|=bit;facts.notified=false;
-            if(!origins&&facts!==this&&facts.flattenedValid&&facts.flattened){for(const value of facts.flattened)if(!values.has(value)){values.add(value);collected.push(value);}continue;}
-            for(const value of origins?facts.ownUnknownValues():facts.own.values())if(!values.has(value)){values.add(value);collected.push(value);}
-            if(facts.edges)for(const [source,kind]of facts.edges){stack.push(source);modes.push(origins||kind==="origin");}
+    ownUnknownCount():number{return this.ownUnknown?.length??0;}
+    private ownReach(mode:ReachMode):readonly Atom[]{return mode===VALUE_REACH?this.ownList:this.ownUnknown??[];}
+    /** The edges a mode's reach follows: an unknown list follows every edge,
+     * a value list only value edges (an origin edge contributes its source's
+     * unknown list, refreshed separately). */
+    private static follows(mode:ReachMode,kind:"value"|"origin"):boolean{return mode===UNKNOWN_REACH||kind==="value";}
+    /** The reachable atoms of one mode, in first-merged order. Only
+     * collections whose reach is invalid are revisited: their strongly
+     * connected components are found sources first (iterative Tarjan), so
+     * each component merges its sources' finished lists, and a cycle's
+     * members share one union. Refreshing runs no other code, so nothing
+     * grows during it. */
+    private reachList(mode:ReachMode):readonly Atom[]{
+        const own=this.reach[mode];if(own?.valid&&own.store)return own.store.list;
+        const epoch=++reachEpoch,stack=reachStacks[mode],work=reachWork[mode];stack.length=0;work.length=0;let counter=0;
+        const enter=(facts:SourceFacts):void=>{
+            const state=facts.reach[mode]??=new SourceReachState();
+            state.epoch=epoch;state.index=state.low=counter++;state.onStack=true;stack.push(facts);
+            work.push({facts,edges:(facts.edges??noEdges).entries()});
+        };
+        enter(this);
+        while(work.length){
+            const frame=work[work.length-1]!,state=frame.facts.reach[mode]!;
+            const next=frame.edges.next();
+            if(!next.done){
+                const [source,kind]=next.value;
+                if(!SourceFacts.follows(mode,kind))continue;
+                const sourceState=source.reach[mode];
+                if(sourceState?.epoch===epoch){if(sourceState.onStack&&sourceState.index<state.low)state.low=sourceState.index;continue;}
+                if(sourceState?.valid&&sourceState.store)continue;
+                enter(source);continue;
+            }
+            work.pop();
+            if(work.length){const parent=work[work.length-1]!.facts.reach[mode]!;if(state.low<parent.low)parent.low=state.low;}
+            if(state.low!==state.index)continue;
+            const members:SourceFacts[]=[];
+            for(;;){const member=stack.pop()!;member.reach[mode]!.onStack=false;members.push(member);if(member===frame.facts)break;}
+            SourceFacts.refreshComponent(members,mode);
         }
-        this.flattened=collected;this.flattenedValid=true;return collected;
+        return this.reach[mode]!.store!.list;
     }
-    [Symbol.iterator](): IterableIterator<Atom> {return this.flatten()[Symbol.iterator]();}
+    /** Merge one strongly connected component whose sources outside it are
+     * already refreshed. A member that only forwards one source (no own atoms
+     * of the mode, one followed edge, no origin edge) shares that source's
+     * store instead of copying its list. */
+    private static refreshComponent(members:readonly SourceFacts[],mode:ReachMode):void{
+        if(members.length===1){
+            const facts=members[0]!,state=facts.reach[mode]!;
+            let forwarded:SourceFacts|undefined,single=true;
+            if(!facts.ownReach(mode).length&&facts.edges?.size===1){
+                const [source,kind]=facts.edges.entries().next().value!;
+                if(source!==facts&&SourceFacts.follows(mode,kind))forwarded=source;else single=false;
+            } else single=false;
+            if(single&&forwarded){
+                state.store=forwarded.reach[mode]!.store!;
+                state.valid=true;facts.notified=false;return;
+            }
+        }
+        const representative=members[0]!,inside=members.length>1?new Set(members):undefined;
+        const store=SourceFacts.ownedStore(representative,mode);
+        for(const member of members){
+            store.merge(member.ownReach(mode),member.ownReach(mode));
+            if(member.edges)for(const [source,kind]of member.edges){
+                if(source===member||inside?.has(source))continue;
+                if(SourceFacts.follows(mode,kind))store.merge(source,source.reach[mode]!.store!.list);
+                else store.merge(source.unknownKey,source.reachList(UNKNOWN_REACH));
+            }
+        }
+        representative.reach[mode]!.valid=true;representative.notified=false;
+        for(const member of members){
+            if(member===representative)continue;
+            SourceFacts.ownedStore(member,mode).merge(representative,store.list);
+            member.reach[mode]!.valid=true;member.notified=false;
+        }
+    }
+    /** A key distinct from this collection, for merging its unknown list
+     * into a value list (a source can reach one list by a value edge and the
+     * other by an origin edge). */
+    private readonly unknownKey={};
+    /** This collection's own store in a mode: a shared (forwarded) store is
+     * replaced by a fresh one that merges from the inputs' cursors. */
+    private static ownedStore(facts:SourceFacts,mode:ReachMode):SourceReachStore{
+        const state=facts.reach[mode]!;
+        if(!state.store||state.store.owner!==facts)state.store=new SourceReachStore(facts);
+        return state.store;
+    }
+    [Symbol.iterator](): IterableIterator<Atom> {return this.reachList(VALUE_REACH)[Symbol.iterator]();}
     has(atom: Atom): boolean {
         if (this.own.has(atom) || this.memberships?.has(atom)) return true;
-        // The walk runs no other code, so, as flatten does, it shares one
-        // stack and stamps visits with an epoch instead of allocating a
-        // visited set and a stack per query.
+        const reach=this.reach[VALUE_REACH];if(reach?.valid&&reach.store)return reach.store.seen.has(atom);
+        // The walk runs no other code, so it shares one stack and stamps
+        // visits with an epoch instead of allocating a visited set and a
+        // stack per query.
         const epoch=++hasEpoch,pending=hasStack;pending.length=0;pending.push(this);
         while (pending.length) {
             const facts = pending.pop()!;
@@ -613,8 +707,8 @@ class SourceFacts implements Iterable<Atom> {
         }
         return false;
     }
-    get nonempty():boolean{if(this.knownNonempty||this.own.size)return this.knownNonempty=true;return this.knownNonempty=this.flatten().length>0;}
-    get size(): number {return this.flatten().length;}
+    get nonempty():boolean{if(this.knownNonempty||this.own.size)return this.knownNonempty=true;return this.knownNonempty=this.reachList(VALUE_REACH).length>0;}
+    get size(): number {return this.reachList(VALUE_REACH).length;}
 }
 interface PrimitiveCellCache {proof?:PrimitiveChoiceProof;kind?:number;readiness?:PrimitiveReadiness;empty?:true;normal?:true;known?:{readonly values:readonly Primitive[];readonly open:boolean};}
 /** `stale`: the change flush has cleared this cell's primitive cache and
