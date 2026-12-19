@@ -1833,6 +1833,26 @@ class SourceValueFlow {
         }
     }
     private newCell(): Cell { const cell:Cell={id:this.nextCell++,ownRevision:0,values:new SourceFacts(),users:undefined,stale:false,proofSources:undefined,proofParents:undefined,walkEpoch:0,walkBits:0};cell.values.cell=cell;return cell; }
+    /** Cells of literal expressions: their one value never depends on an
+     * activation's arguments. */
+    private readonly literalCells = new WeakSet<Cell>();
+    private readonly invariantCells = new WeakMap<Cell,boolean>();
+    /** Whether every return projection of a cell is the cell itself: a
+     * literal, or a non-allocating transform's result over such cells (an
+     * allocation stays one object per activation). A projection replays
+     * a transform over its projected inputs (memoized by input identity), so
+     * unchanged inputs give the same result; cloning it instead makes one
+     * copy per projection phase, and mutual recursion composes phases along
+     * every call path (exponential in the functions involved). */
+    private substitutionInvariant(cell:Cell):boolean {
+        let invariant=this.invariantCells.get(cell);
+        if(invariant===undefined){
+            const transform=this.returnTransforms.get(cell);
+            invariant=this.literalCells.has(cell)||!!transform&&transform.kind!=="allocation"&&transform.inputs.every(input=>this.substitutionInvariant(input));
+            this.invariantCells.set(cell,invariant);
+        }
+        return invariant;
+    }
     /** Return copy graphs retain actual formal inputs independently of other
      * invocations. Local writes and derived facts stay conservative; the
      * ordinary invocation graph still owns all effects and exceptions. */
@@ -1852,7 +1872,7 @@ class SourceValueFlow {
             // activation's, so it keeps its own inputs. Substituting this
             // projection's actuals there would give every depth this
             // activation's arguments.
-            const inherited=this.projectedCellPhases.get(source);if(phaseSetHas(inherited,phase!)||phaseSetProjects(inherited,root))return source;
+            const inherited=this.projectedCellPhases.get(source);if(phaseSetHas(inherited,phase!)||phaseSetProjects(inherited,root)||this.substitutionInvariant(source))return source;
             let cell=projected.get(source);
             // A capture's image is the capture of its projected input under
             // the same constraints. Returning that view itself, rather than a
@@ -1875,8 +1895,11 @@ class SourceValueFlow {
                 if(transform){this.replayDepth++;let replayed:Cell;try{replayed=transform.evaluate(transform.inputs.map(project));}finally{this.replayDepth--;}this.copy(replayed,target);extend();return;}
                 for(const atom of source.values.ownValues()){
                     let value=atom;
-                    if(atom.tag==="text-operation"&&!phaseSetHas(this.projectedAtomPhases.get(atom),phase!)) {let previous=atoms.get(atom);if(!previous){previous={...atom,parts:atom.parts.map(project)};atoms.set(atom,previous);
-                        this.projectedAtomPhases.set(previous,this.extendPhase(this.projectedAtomPhases.get(atom),phase!));
+                    if(atom.tag==="text-operation"&&!phaseSetProjects(this.projectedAtomPhases.get(atom),root)) {let previous=atoms.get(atom);if(!previous){const parts=atom.parts.map(project);
+                        // An operation over invariant parts is the same operation.
+                        if(parts.every((part,index)=>part===atom.parts[index]))previous=atom;
+                        else {previous={...atom,parts};this.projectedAtomPhases.set(previous,this.extendPhase(this.projectedAtomPhases.get(atom),phase!));}
+                        atoms.set(atom,previous);
                     }value=previous;}
                     this.publish(target,value);
                 }
@@ -11297,6 +11320,7 @@ class SourceValueFlow {
         let result = this.cells.get(node);
         if (!result) {
             result = this.newCell(); this.cells.set(node, result); this.initializers.push({ node, result }); this.uninitializedCells.add(result);
+            if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) || ts.isBigIntLiteral(node) || node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) this.literalCells.add(result);
         }
         return result;
     }
