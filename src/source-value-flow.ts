@@ -1350,6 +1350,11 @@ class SourceValueFlow {
     private readonly moduleNamespacePending: {source: ts.SourceFile; symbol: ts.Symbol|undefined; owner: ObjectOwner}[] = [];
     private readonly queue: Rule[] = [];
     private queueCursor = 0;
+    /** Capture-projection rules not yet run once (projectionRule), run
+     * before any queued rule, last created first: a projection one rule per
+     * level of a value graph is complete before its consumers rerun over it,
+     * instead of each consumer re-proving it once per level. */
+    private readonly freshRules: Rule[] = [];
     private readonly initializers: Array<{ node: ts.Node; result: Cell }> = [];
     private readonly accessorDefinitions = new Map<Cell,ts.Node>();
     private readonly accessorCallees = new Map<Cell,Cell>();
@@ -2352,6 +2357,14 @@ class SourceValueFlow {
         const rule: Rule = { inputs: new Set(), run, queued: false };
         for (const input of inputs) this.watch(rule, input);
         this.schedule(rule); return rule;
+    }
+    /** A rule that builds one level of a capture projection: its first run
+     * comes before any queued rule, so a projection over a deep value graph
+     * is complete before its consumers rerun over it. */
+    private projectionRule(inputs: readonly Cell[], run: () => void): Rule {
+        const rule: Rule = { inputs: new Set(), run, queued: true };
+        for (const input of inputs) if (!rule.inputs.has(input)) {rule.inputs.add(input); (input.users ??= new Set()).add(rule);}
+        this.freshRules.push(rule); return rule;
     }
     /** A rule whose output is final no longer runs when its inputs grow. */
     private retire(rule: Rule): void {
@@ -3503,7 +3516,7 @@ class SourceValueFlow {
         const extend=()=>{while(pending.length){
             const {source,target,constraints}=pending.pop()!,writers=this.captureWriterRelay(source),activations=[...new Set(constraints.phases.map(phase=>phase.activationOnly??this.enclosingActivation(phase.context)).filter((owner):owner is FunctionOwner=>!!owner))];
             let read!:Rule;
-            read=this.rule([source,...activations.flatMap(owner=>[owner.active,this.activationTiming(owner)])],()=>{
+            read=this.projectionRule([source,...activations.flatMap(owner=>[owner.active,this.activationTiming(owner)])],()=>{
                 if(activations.some(owner=>!owner.active.values.nonempty))return;
                 const normalized=this.captureConstraintSet(constraints.phases);
                 // The normalized view's own rule follows any later
@@ -14052,11 +14065,16 @@ class SourceValueFlow {
         const budget=sourceAnalysisRuleBudget(),cellBudget=sourceAnalysisCellBudget(),memoryLimit=sourceAnalysisMemoryLimit(),reserve=sourceAnalysisMemoryReserve(),memoryBase=residentMemory();let runs=0,exhausted=false;
         const memoryExhausted=():boolean=>memoryLimit===undefined?os.freemem()<reserve:residentMemory()-memoryBase>memoryLimit;
         solving: for (;;) {
-            while (this.moduleNamespacePending.length || this.initializers.length || this.queueCursor < this.queue.length || this.primitiveChanges.size) {
+            while (this.moduleNamespacePending.length || this.initializers.length || this.freshRules.length || this.queueCursor < this.queue.length || this.primitiveChanges.size) {
                 if (++runs > budget || this.nextCell > cellBudget || (runs & 4095) === 0 && memoryExhausted()) { exhausted = true; break solving; }
                 if (this.moduleNamespacePending.length) { const namespace = this.moduleNamespacePending.pop()!; this.initializeModuleNamespace(namespace.source,namespace.symbol,namespace.owner); }
                 else if (this.initializers.length) { const initializer = this.initializers.pop()!; this.uninitializedCells.delete(initializer.result); this.initialize(initializer.node, initializer.result); }
                 else if (this.primitiveChanges.size) this.flushPrimitiveChanges();
+                else if (this.freshRules.length) {
+                    const rule = this.freshRules.pop()!; rule.queued = false;
+                    for (const cell of rule.inputs) if (cell.stale) observeCell(cell);
+                    rule.run();
+                }
                 else {
                     const rule = this.queue[this.queueCursor++]!; rule.queued = false;
                     // The run reads its inputs, which are no longer stale.
@@ -14065,7 +14083,7 @@ class SourceValueFlow {
                     if (this.queueCursor * 2 >= this.queue.length) {this.queue.splice(0,this.queueCursor); this.queueCursor=0;}
                 }
             }
-            this.queue.length = 0; this.queueCursor = 0;
+            this.queue.length = 0; this.queueCursor = 0; this.freshRules.length = 0;
             // Empty expression facts mean unresolved value flow, not an
             // impossible branch. Seal them only after the known graph closes,
             // then propagate the same interned top fact through normal edges.
@@ -14074,7 +14092,7 @@ class SourceValueFlow {
                 if(record.origins.size||!record.fallback)continue;
                 this.copy(record.fallback,binding);delete record.fallback;
             }
-            if(this.queueCursor<this.queue.length)continue;
+            if(this.queueCursor<this.queue.length||this.freshRules.length)continue;
             for(const record of this.unknownPropertyLocations.values())if(!record.algorithm.values.nonempty){this.publish(record.algorithm,this.primitive("opaque"));changed=true;}
             if(changed)continue;
             if(!this.presenceClosed){
