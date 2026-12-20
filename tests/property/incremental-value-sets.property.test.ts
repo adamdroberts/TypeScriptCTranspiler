@@ -70,3 +70,21 @@ test('growth at the head of a 20000-cell copy chain read at every cell stays lin
  // per round (minutes here); merging only new values is linear in cells.
  expect(performance.now()-started).toBeLessThan(30_000);
 },300_000);
+
+test('a 20000-collection chain read only at its root keeps one list, not one per collection',()=>{
+ // Each collection has its own atom and one reader; only the root is
+ // queried, so the members merge inline into the root's list.
+ const length=20_000,chain=Array.from({length},(_,index)=>new SourceFacts().add({tag:'primitive',id:index} as never));
+ for(let index=1;index<length;index++)chain[index]!.addSource(chain[index-1]!,'value');
+ const root=chain[length-1]!,memory=process.memoryUsage().rss,started=performance.now();
+ for(let round=0;round<50;round++){
+  chain[Math.floor(round*length/50)]!.add({tag:'primitive',id:length+round} as never);
+  if(root.size!==length+round+1)throw new Error(`round ${round}: ${root.size}`);
+ }
+ // A store per member holds length²/2 atoms: 21 s and 25 GB here before,
+ // 0.4 s and under 0.3 GB with one list.
+ expect(performance.now()-started).toBeLessThan(8_000);
+ expect(process.memoryUsage().rss-memory).toBeLessThan(4*2**30);
+ // A member queried later gets its own complete list.
+ expect(chain[length/2]!.size).toBe(length/2+1+26);
+},300_000);

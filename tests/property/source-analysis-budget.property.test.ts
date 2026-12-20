@@ -22,7 +22,8 @@ const source="var pick=function(flag){return flag?'1+1':'2+2';};console.log(eval
 // discovered are unproven (choices null) and sites it never reached are absent.
 test("an exhausted source analysis reports no proven eval source",async()=>{
  const proven=await withBudget(undefined,()=>sourceEvaluationInvocations(program(source)));
- expect(proven.map(invocation=>invocation.choices)).toEqual([["1+1","2+2"],["1+1","2+2"]]);
+ // Choices are a set: their order follows the analysis, not the program.
+ expect(proven.map(invocation=>invocation.choices&&[...invocation.choices].sort())).toEqual([["1+1","2+2"],["1+1","2+2"]]);
  for(const steps of ["1","4","16"]){
   const bounded=await withBudget(steps,()=>sourceEvaluationInvocations(program(source)));
   for(const invocation of bounded)expect({steps,choices:invocation.choices}).toEqual({steps,choices:null});

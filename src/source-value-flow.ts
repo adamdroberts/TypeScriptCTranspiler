@@ -499,9 +499,10 @@ type Atom =
     | { readonly tag: "promise-resolver"; readonly destination: SourcePromiseDestination; readonly reject: boolean; readonly fields:ObjectOwner }
     | { readonly tag: "generator"; readonly owner: FunctionOwner; readonly fields:ObjectOwner;readonly yielded:Cell;readonly returned:Cell }
     | { readonly tag: "global";readonly realm:SourceRealmRecord } | { readonly tag: "host" } | { readonly tag: "agent" } | { readonly tag: "realm-record";readonly realm:SourceRealmRecord };
-let captureWalkEpoch=0,hasEpoch=0,reachEpoch=0;
+let hasEpoch=0,reachEpoch=0;
 const hasStack:SourceFacts[]=[];
 const noEdges:ReadonlyMap<SourceFacts,"value"|"origin">=new Map<SourceFacts,"value"|"origin">();
+const noEdgeLog:readonly (readonly [SourceFacts,"value"|"origin"])[]=[];
 /** The two reachable lists a collection keeps: every value (its own atoms,
  * its value sources' values and its origin sources' unknown atoms) and the
  * unknown atoms alone (its own unknown atoms and every source's unknown
@@ -527,9 +528,13 @@ class SourceReachStore {
 /** One collection's state in one reach mode: its store (shared with the one
  * source of a collection that only forwards it), whether that store holds
  * every atom now reachable, and the marks of the strongly connected
- * component search that refreshes it. */
+ * component search that refreshes it. A collection without a store is
+ * inline: the store of the collection it is read through merges its atoms
+ * and sources itself, and `mergedInto` is the store that did, which holds
+ * every atom it reaches while it stays valid. */
 class SourceReachState {
     store:SourceReachStore|undefined;
+    mergedInto:SourceReachStore|undefined;
     valid=false;
     epoch=0;index=0;low=0;onStack=false;
 }
@@ -538,12 +543,14 @@ const reachWork:[{facts:SourceFacts;edges:Iterator<[SourceFacts,"value"|"origin"
 // Any growth of any fact set or copy edge advances this epoch.
 let sourceFactsEpoch=0;
 class SourceFactEdges extends Map<SourceFacts,"value"|"origin"> {
+    /** Every edge as added or strengthened, in order (append-only). */
+    readonly log:[SourceFacts,"value"|"origin"][]=[];
     constructor(private readonly owner:SourceFacts){super();}
     override set(key:SourceFacts,kind:"value"|"origin"):this{
         // A value edge already carries every origin, and reach only grows
         // (the reachable lists are append-only), so it is never weakened.
         const prior=super.get(key);if(prior===kind||prior==="value")return this;
-        sourceFactsEpoch++;super.set(key,kind);
+        sourceFactsEpoch++;super.set(key,kind);this.log.push([key,kind]);
         if(prior===undefined)key.addDependent(this.owner);
         this.owner.changed();return this;
     }
@@ -602,6 +609,16 @@ export class SourceFacts implements Iterable<Atom> {
     ownHas(atom:Atom):boolean{return this.own.has(atom);}
     /** How many unknown atoms are stored here. */
     ownUnknownCount():number{return this.ownUnknown?.length??0;}
+    /** The own atoms in insertion order (append-only). */
+    ownAtoms():readonly Atom[]{return this.ownList;}
+    /** The own unknown atoms in insertion order (append-only). */
+    ownUnknownAtoms():readonly Atom[]{return this.ownUnknown??[];}
+    /** The reachable values (append-only while this collection keeps its
+     * list; a forwarding collection that takes its own list starts a new
+     * one). */
+    reachValues():readonly Atom[]{return this.reachList(VALUE_REACH);}
+    /** The copy edges as added or strengthened, in order (append-only). */
+    edgeLog():readonly (readonly [SourceFacts,"value"|"origin"])[]{return this.edges?.log??noEdgeLog;}
     private ownReach(mode:ReachMode):readonly Atom[]{return mode===VALUE_REACH?this.ownList:this.ownUnknown??[];}
     /** The edges a mode's reach follows: an unknown list follows every edge,
      * a value list only value edges (an origin edge contributes its source's
@@ -630,7 +647,7 @@ export class SourceFacts implements Iterable<Atom> {
                 if(!SourceFacts.follows(mode,kind))continue;
                 const sourceState=source.reach[mode];
                 if(sourceState?.epoch===epoch){if(sourceState.onStack&&sourceState.index<state.low)state.low=sourceState.index;continue;}
-                if(sourceState?.valid&&sourceState.store)continue;
+                if(sourceState?.valid)continue;
                 enter(source);continue;
             }
             work.pop();
@@ -638,21 +655,26 @@ export class SourceFacts implements Iterable<Atom> {
             if(state.low!==state.index)continue;
             const members:SourceFacts[]=[];
             for(;;){const member=stack.pop()!;member.reach[mode]!.onStack=false;members.push(member);if(member===frame.facts)break;}
-            SourceFacts.refreshComponent(members,mode);
+            SourceFacts.refreshComponent(members,mode,this);
         }
         return this.reach[mode]!.store!.list;
     }
     /** Merge one strongly connected component whose sources outside it are
      * already refreshed. A member that only forwards one source (no own atoms
      * of the mode, one followed edge, no origin edge) shares that source's
-     * store instead of copying its list. */
-    private static refreshComponent(members:readonly SourceFacts[],mode:ReachMode):void{
+     * store instead of copying its list. A collection read through one other
+     * collection only (one dependent, not queried itself, not in a cycle)
+     * keeps no store: whatever store reads it merges its own atoms and its
+     * sources (see mergeSource), so a chain or tree of such collections
+     * holds one list at its root instead of one per collection. */
+    private static refreshComponent(members:readonly SourceFacts[],mode:ReachMode,root:SourceFacts):void{
         if(members.length===1){
             const facts=members[0]!,state=facts.reach[mode]!;
+            if(facts!==root&&!state.store&&(facts.dependents?.length??0)<=1)return;
             let forwarded:SourceFacts|undefined,single=true;
             if(!facts.ownReach(mode).length&&facts.edges?.size===1){
                 const [source,kind]=facts.edges.entries().next().value!;
-                if(source!==facts&&SourceFacts.follows(mode,kind))forwarded=source;else single=false;
+                if(source!==facts&&SourceFacts.follows(mode,kind)&&source.reach[mode]!.store)forwarded=source;else single=false;
             } else single=false;
             if(single&&forwarded){
                 state.store=forwarded.reach[mode]!.store!;
@@ -665,8 +687,7 @@ export class SourceFacts implements Iterable<Atom> {
             store.merge(member.ownReach(mode),member.ownReach(mode));
             if(member.edges)for(const [source,kind]of member.edges){
                 if(source===member||inside?.has(source))continue;
-                if(SourceFacts.follows(mode,kind))store.merge(source,source.reach[mode]!.store!.list);
-                else store.merge(source.unknownKey,source.reachList(UNKNOWN_REACH));
+                SourceFacts.mergeSource(store,source,kind,mode);
             }
         }
         representative.reach[mode]!.valid=true;representative.notified=false;
@@ -674,6 +695,26 @@ export class SourceFacts implements Iterable<Atom> {
             if(member===representative)continue;
             SourceFacts.ownedStore(member,mode).merge(representative,store.list);
             member.reach[mode]!.valid=true;member.notified=false;
+        }
+    }
+    /** Merge what one source edge carries into a store: a stored source's
+     * list, or an inline source's own atoms and, in turn, its sources. An
+     * inline source already merged into this store and valid since adds
+     * nothing (everything below it is valid too, since invalidation reaches
+     * every collection above a change). */
+    private static mergeSource(store:SourceReachStore,source:SourceFacts,kind:"value"|"origin",mode:ReachMode):void{
+        const pending:[SourceFacts,"value"|"origin"][]=[[source,kind]];
+        while(pending.length){
+            const [facts,edge]=pending.pop()!;
+            // The unknown list is a query in the other mode (an origin edge
+            // is followed only by value lists), so it runs on its own stack.
+            if(!SourceFacts.follows(mode,edge)){store.merge(facts.unknownKey,facts.reachList(UNKNOWN_REACH));continue;}
+            const state=facts.reach[mode]!;
+            if(state.store){store.merge(facts,state.store.list);continue;}
+            if(state.valid&&state.mergedInto===store)continue;
+            state.valid=true;state.mergedInto=store;facts.notified=false;
+            store.merge(facts.ownReach(mode),facts.ownReach(mode));
+            if(facts.edges)for(const [next,nextKind]of facts.edges)if(next!==facts)pending.push([next,nextKind]);
         }
     }
     /** A key distinct from this collection, for merging its unknown list
@@ -711,6 +752,27 @@ export class SourceFacts implements Iterable<Atom> {
     get size(): number {return this.reachList(VALUE_REACH).length;}
 }
 interface PrimitiveCellCache {proof?:PrimitiveChoiceProof;kind?:number;readiness?:PrimitiveReadiness;empty?:true;normal?:true;known?:{readonly values:readonly Primitive[];readonly open:boolean};}
+/** The capture views of one constraint set over sources with the same
+ * inherited phases share one node per cell and mode (see captureNode). */
+interface SourceCaptureRegion {
+    readonly constraints:SourceCaptureConstraints;readonly rootPhases:SourcePhaseSet|undefined;
+    readonly activations:readonly FunctionOwner[];readonly writers:{cell:Cell;rule:Rule};
+    /** Cell → its node reading origins (index 0) and values (index 1). */
+    readonly nodes:Map<Cell,[SourceCaptureNode|undefined,SourceCaptureNode|undefined]>;
+}
+/** One cell's part of a capture region in one mode: `out` holds the cell's
+ * own atoms the constraints leave visible and copies the nodes of the cells
+ * its edges reach (or of the cell it forwards to). */
+interface SourceCaptureNode {
+    readonly region:SourceCaptureRegion;readonly cell:Cell;readonly origins:boolean;readonly out:Cell;rule:Rule;
+    /** 0: a write the constraints hide prunes the cell (rechecked); 1: the
+     * cell's own atoms and edges are read; 2: forwarded, nothing to read. */
+    state:0|1|2;
+    /** How far into the cell's own atoms and its edge log the node has read. */
+    own:number;edges:number;
+    /** Atoms effectVisible hid (rechecked). */
+    hidden:Atom[];
+}
 /** `stale`: the change flush has cleared this cell's primitive cache and
  * scheduled every user, and nothing has observed the cell since (no user has
  * been dequeued and no cache entry stored). Every cell whose value includes a
@@ -720,7 +782,7 @@ interface PrimitiveCellCache {proof?:PrimitiveChoiceProof;kind?:number;readiness
  * observation walks to clear the marks below it; `proofParents` are the
  * cells whose value includes this one (a copy's target, a concatenation over
  * it). Most cells have no users, so both sets are allocated on first use. */
-interface Cell { ownRevision:number;primitiveCache?:PrimitiveCellCache;readonly id: number; readonly values: SourceFacts; users: Set<Rule>|undefined; stale:boolean; proofSources:Cell[]|undefined; proofParents:Set<Cell>|undefined; walkEpoch:number; walkBits:number; }
+interface Cell { captureNodes?:Set<SourceCaptureNode>;ownRevision:number;primitiveCache?:PrimitiveCellCache;readonly id: number; readonly values: SourceFacts; users: Set<Rule>|undefined; stale:boolean; proofSources:Cell[]|undefined; proofParents:Set<Cell>|undefined; }
 /** An observed cell is no longer stale, nor is any cell its value includes. */
 function observeCell(cell:Cell):void {
     if(!cell.stale)return;
@@ -1630,7 +1692,11 @@ class SourceValueFlow {
     private readonly readCaptures = new Map<Cell,Map<SourceCaptureConstraints,Cell>>();
     /** Per capture source, one relay rule watching the writer activations
      * its views' walks reach; each view watches the relay's cell. */
-    private readonly captureWriterRelays = new Map<Cell,{cell:Cell;rule:Rule}>();
+    private readonly captureRegions = new Map<SourceCaptureConstraints,Map<SourcePhaseSet|undefined,SourceCaptureRegion>>();
+    /** Capture nodes with a pruned cell or a hidden atom, and the fact
+     * revision at their last recheck on a drained queue. */
+    private readonly captureRechecks = new Set<SourceCaptureNode>();
+    private captureRecheckRevision = -1;
     private readonly empty = this.newCell();
     private readonly globalMutation = this.newCell();
     /** Origins of writes through an object the analysis does not represent
@@ -1926,7 +1992,7 @@ class SourceValueFlow {
             }
         }
     }
-    private newCell(): Cell { const cell:Cell={id:this.nextCell++,ownRevision:0,values:new SourceFacts(),users:undefined,stale:false,proofSources:undefined,proofParents:undefined,walkEpoch:0,walkBits:0};cell.values.cell=cell;return cell; }
+    private newCell(): Cell { const cell:Cell={id:this.nextCell++,ownRevision:0,values:new SourceFacts(),users:undefined,stale:false,proofSources:undefined,proofParents:undefined};cell.values.cell=cell;return cell; }
     /** Cells of literal expressions: their one value never depends on an
      * activation's arguments. */
     private readonly literalCells = new WeakSet<Cell>();
@@ -2430,7 +2496,10 @@ class SourceValueFlow {
         }
         return true;
     }
-    private publish(cell: Cell, atom: Atom): void {
+    /** `ownOnly`: an atom the cell reaches through a copy edge is still
+     * stored here (a capture node, whose reach no one queries, skips the
+     * membership walk below it). */
+    private publish(cell: Cell, atom: Atom, ownOnly = false): void {
         if (atom.tag === "object" || atom.tag === "function" || atom.tag === "generator") {
             const identity=atom.tag==="generator"?atom.fields:atom.owner;
             let values = this.ownerAtoms.get(identity);
@@ -2445,13 +2514,14 @@ class SourceValueFlow {
             if (previous) atom = previous;
             else rejections.set(atom.rejection, atom);
         }
-        if (cell.values.has(atom)) return;
+        if (ownOnly ? cell.values.ownHas(atom) : cell.values.has(atom)) return;
         if (atom.tag === "text-operation") for (const part of atom.parts) {
             const parents = part.proofParents ??= new Set();
             if (!parents.has(cell)) {parents.add(cell); (cell.proofSources ??= []).push(part);}
         }
         cell.values.add(atom);cell.ownRevision++;this.factRevision++;
         this.primitiveChanges.add(cell);
+        if (cell.captureNodes) for (const node of cell.captureNodes) this.schedule(node.rule);
         if (cell.users) for (const user of cell.users) this.schedule(user);
     }
     private flushPrimitiveChanges(): void {
@@ -2495,6 +2565,7 @@ class SourceValueFlow {
     private copy(from:Cell,into:Cell,kind:"value"|"origin"="value"):void {
         const previous=into.values.sources.get(from.values);if(previous==="value"||previous===kind)return;
         into.values.addSource(from.values,kind);into.ownRevision++;this.factRevision++;
+        if (into.captureNodes) for (const node of into.captureNodes) this.schedule(node.rule);
         const parents=from.proofParents??=new Set();if(!parents.has(into)){parents.add(into);(into.proofSources??=[]).push(from);}
         this.primitiveChanges.add(into);if(into.users)for(const user of into.users)this.schedule(user);
     }
@@ -3581,27 +3652,122 @@ class SourceValueFlow {
         }
         return projected;
     }
-    /** The views of one source are one per read phase (n reads of a
-     * value written by m activations), and their walks reach the same
-     * writers. Each view watching each writer's activity and timing holds
-     * O(n·m) subscriptions; the relay holds O(n+m) and reschedules every
-     * view of the source when a writer changes, which is what the views'
-     * own subscriptions did, as all of them walk the same written cells. */
-    private captureWriterRelay(source:Cell):{cell:Cell;rule:Rule} {
-        let relay=this.captureWriterRelays.get(source);
-        if(!relay){
-            const cell=this.newCell();
-            relay={cell,rule:this.rule([],()=>{if(cell.users)for(const user of cell.users)this.schedule(user);})};
-            this.captureWriterRelays.set(source,relay);
-        }
-        return relay;
-    }
-    /** Subscribe a relay without running it: the view adding the input reads
-     * that input's current facts itself, and no other view depends on it
-     * until its own walk reaches it and adds it. */
+    /** Subscribe a relay without running it: the node adding the input
+     * reads that input's current facts itself. A region's nodes share one
+     * writer relay, which reschedules each node that watched it when a
+     * writer's activity or timing changes (O(n+m) subscriptions for n nodes
+     * and m writers instead of O(n·m)). */
     private relayWatch(rule:Rule,cell:Cell):void {
         if(rule.inputs.has(cell))return;
         rule.inputs.add(cell);(cell.users??=new Set()).add(rule);
+    }
+    private captureRegion(constraints:SourceCaptureConstraints,rootPhases:SourcePhaseSet|undefined):SourceCaptureRegion {
+        let regions=this.captureRegions.get(constraints);if(!regions){regions=new Map();this.captureRegions.set(constraints,regions);}
+        let region=regions.get(rootPhases);
+        if(!region){
+            const activations=[...new Set(constraints.phases.map(phase=>phase.activationOnly??this.enclosingActivation(phase.context)).filter((owner):owner is FunctionOwner=>!!owner))];
+            const cell=this.newCell(),writers={cell,rule:this.rule([],()=>{if(cell.users)for(const user of cell.users)this.schedule(user);})};
+            region={constraints,rootPhases,activations,writers,nodes:new Map()};regions.set(rootPhases,region);
+        }
+        return region;
+    }
+    /** A capture view's value is the region's node of its source. A node
+     * decides once whether a write the constraints hide prunes its cell and
+     * whether the cell forwards (a view or a completed invocation's value
+     * read whole, a return-transform replay), then reads the cell's new own
+     * atoms and edges each time the cell gains one (publish and copy
+     * schedule it), so each cell is read once per region whatever the number
+     * of views over it. A pruned cell and every atom effectVisible hid are
+     * decided again whenever the node runs and whenever the solver drains
+     * with facts changed since the last such recheck: a cell or atom is
+     * never skipped on the strength of an earlier decision that hid it. */
+    private captureNode(region:SourceCaptureRegion,cell:Cell,origins:boolean):SourceCaptureNode {
+        let nodes=region.nodes.get(cell);if(!nodes){nodes=[undefined,undefined];region.nodes.set(cell,nodes);}
+        let node=nodes[origins?0:1];
+        if(!node){
+            const created:SourceCaptureNode={region,cell,origins,out:this.newCell(),rule:undefined!,state:0,own:0,edges:0,hidden:[]};
+            created.rule=this.projectionRule(region.activations.flatMap(owner=>[owner.active,this.activationTiming(owner)]),()=>this.runCaptureNode(created));
+            node=nodes[origins?0:1]=created;
+        }
+        return node;
+    }
+    private runCaptureNode(node:SourceCaptureNode):void {
+        const {region,cell,origins,out}=node;
+        if(region.activations.some(owner=>!owner.active.values.nonempty))return;
+        if(node.hidden.length){const hidden=node.hidden;node.hidden=[];for(const atom of hidden)this.captureNodeAtom(node,atom);}
+        if(node.state===0)node.state=this.captureNodeState(node);
+        if(node.state===1){
+            const own=origins?cell.values.ownUnknownAtoms():cell.values.ownAtoms();
+            for(;node.own<own.length;node.own++)this.captureNodeAtom(node,own[node.own]!);
+            // A strengthened edge is logged again, so its source's value
+            // node is copied then.
+            const edges=cell.values.edgeLog();
+            for(;node.edges<edges.length;node.edges++){const [facts,kind]=edges[node.edges]!;this.copy(this.captureNode(region,facts.cell,origins||kind==="origin").out,out);}
+        }
+        if(node.state!==0&&!node.hidden.length)this.captureRechecks.delete(node);else this.captureRechecks.add(node);
+    }
+    private captureNodeAtom(node:SourceCaptureNode,atom:Atom):void {
+        const {out,origins}=node,{constraints}=node.region;
+        // Publishing is idempotent: an untransformed atom already in the
+        // node needs no repeated visibility proof.
+        if(atom.tag!=="text-operation"&&out.values.ownHas(atom))return;
+        if(origins&&atom.tag!=="unknown")return;
+        if(constraints.phases.some(phase=>!phase.activationOnly&&!this.effectVisible(atom,phase.context,phase.argumentsRead))){node.hidden.push(atom);return;}
+        // Past the bound a node keeps one origin-free atom of the same kind:
+        // a native value widens to the shared native value (it may still
+        // alias only objects that reached a native), not to unknown program
+        // code. Values read whole (a nested view, a completed invocation's
+        // value) are not widened.
+        if(atom.tag==="unknown"&&atom.origin&&out.values.ownUnknownCount()>=CAPTURE_ORIGIN_BOUND){this.publish(out,atom.native?this.nativeUnknown:this.unknown,true);return;}
+        this.publish(out,atom.tag==="text-operation"?this.captureAtom(atom,constraints):atom,true);
+    }
+    private captureNodeState(node:SourceCaptureNode):0|1|2 {
+        const {region,cell,origins,out}=node,{constraints,writers}=region,read=node.rule,kind=origins?"origin":"value";
+        const prior=this.captureInputs.get(cell);
+        // A view made inside another invocation's return projection is
+        // that completed invocation's value: this read's phases (its own
+        // later writes) do not filter it (`previous = run(false)` read
+        // inside `run(true)`).
+        if(prior&&this.foreignInvocationCell(cell,region.rootPhases)){this.copy(cell,out,kind);return 2;}
+        if(prior){
+            const combined=this.captureConstraintSet([...constraints.phases,...prior.constraints.phases]);
+            if(combined===constraints){this.copy(this.captureNode(region,prior.source,origins).out,out);return 2;}
+            // A phase only filters, so an inner capture's own view
+            // over-approximates it under more phases. Composing nested
+            // captures of distinct activations adds one phase per level;
+            // past the bound the inner view is read as it is, which keeps
+            // the views of a chain of n getters each returning the next
+            // one's value at O(n) instead of one per interval of the chain.
+            this.copy(combined.phases.length>CAPTURE_COMPOSITION_BOUND?cell:this.captureProjection(prior.source,combined),out,kind);
+            return 2;
+        }
+        if(!origins){
+            const written=this.knownWriteOrigins.get(cell);
+            if(written){
+                const actor=this.enclosingActivation(written.origin);
+                if(actor){this.watch(read,writers.cell);this.relayWatch(writers.rule,actor.active);this.relayWatch(writers.rule,this.activationTiming(actor));}
+                for(const phase of constraints.phases){
+                    if(phase.activationOnly)continue;
+                    const {context,argumentsRead}=phase,activation=this.enclosingActivation(context);
+                    if(phase.scalar){
+                        if(written.lexical&&written.location===phase.location&&this.enclosingActivation(written.origin)===phase.scalar.activation&&
+                            !this.repeatedActivationContext(written.origin)&&!this.repeatedActivationContext(context)){
+                            if(!written.event||!phase.scalar.universe.has(written.event)){this.publish(out,this.unknown,true);return 0;}
+                            if(phase.scalar.excluded.has(written.event)&&this.ownInvocationWrite(written,phase.scalar.activation,read))return 0;
+                        }
+                    }else if(!this.writeVisible(written,context,argumentsRead)||phase.location===written.location&&written.lexical&&
+                        this.enclosingActivation(written.origin)===activation&&!this.repeatedActivationContext(written.origin)&&!this.repeatedActivationContext(context)&&
+                        this.readBeforeWrite(context,written.origin,written.reference)&&this.ownInvocationWrite(written,activation,read))return 0;
+                }
+            }
+            const transform=this.returnTransforms.get(cell);
+            if(transform?.kind==="projection"){
+                const replay=transform.evaluate(transform.inputs.map(part=>this.captureProjection(part,constraints)));
+                if(replay!==cell){this.copy(this.captureNode(region,replay,false).out,out);return 2;}
+            }
+        }
+        (cell.captureNodes??=new Set()).add(node);
+        return 1;
     }
     private captureProjection(from:Cell,input:SourceCapturePhase|SourceCaptureConstraints):Cell {
         const initial=this.captureConstraintSet(input.kind==="capture"?[input]:input.phases);
@@ -3631,8 +3797,9 @@ class SourceValueFlow {
         };
         const captured=project(from);
         const extend=()=>{while(pending.length){
-            const {source,target,constraints}=pending.pop()!,writers=this.captureWriterRelay(source),activations=[...new Set(constraints.phases.map(phase=>phase.activationOnly??this.enclosingActivation(phase.context)).filter((owner):owner is FunctionOwner=>!!owner))];
-            let read!:Rule;
+            const {source,target,constraints}=pending.pop()!,activations=[...new Set(constraints.phases.map(phase=>phase.activationOnly??this.enclosingActivation(phase.context)).filter((owner):owner is FunctionOwner=>!!owner))];
+            const rootPhases=this.projectedCellPhases.get(source);
+            let read!:Rule,node:SourceCaptureNode|undefined,list:readonly Atom[]|undefined,cursor=0;
             read=this.projectionRule([source,...activations.flatMap(owner=>[owner.active,this.activationTiming(owner)])],()=>{
                 if(activations.some(owner=>!owner.active.values.nonempty))return;
                 const normalized=this.captureConstraintSet(constraints.phases);
@@ -3641,87 +3808,17 @@ class SourceValueFlow {
                 // has nothing left to do and stops watching its inputs.
                 if(normalized!==constraints){this.copy(this.captureProjection(source,normalized),target);this.retire(read);return;}
                 if(constraints.phases.every(phase=>!!phase.activationOnly)){this.copy(source,target);return;}
-                // Growth anywhere in a watched cell's copy closure reaches the
-                // rule through the change flush, so only the walk's roots (the
-                // source, capture inputs and transform replays, which are not
-                // copy edges) are watched, not every cell the walk visits.
-                // Parallel stacks and an epoch stamp on each cell keep the walk
-                // from allocating per visited cell. A walk started while this
-                // one runs takes a new epoch, so this walk may revisit a cell,
-                // which only repeats idempotent publications.
-                const cells:Cell[]=[source],modes:number[]=[2|4],epoch=++captureWalkEpoch;
-                const rootPhases=this.projectedCellPhases.get(source);
-                while(cells.length){
-                    const source=cells.pop()!,mode=modes.pop()!,origins=(mode&1)!==0,root=(mode&4)!==0,bit=origins?1:2;
-                    if(source.walkEpoch!==epoch){source.walkEpoch=epoch;source.walkBits=0;}
-                    if(source.walkBits&bit)continue;source.walkBits|=bit;if(root)this.watch(read,source);
-                    const prior=this.captureInputs.get(source);
-                    // A view made inside another invocation's return
-                    // projection is that completed invocation's value: this
-                    // read's phases (its own later writes) do not filter it
-                    // (`previous = run(false)` read inside `run(true)`).
-                    if(prior&&this.foreignInvocationCell(source,rootPhases)){
-                        this.watch(read,source);
-                        for(const atom of source.values)if(!origins||atom.tag==="unknown")this.publish(target,atom);
-                        continue;
-                    }
-                    if(prior){
-                        const combined=this.captureConstraintSet([...constraints.phases,...prior.constraints.phases]);
-                        if(combined===constraints){cells.push(prior.source);modes.push((origins?1:2)|4);continue;}
-                        // A phase only filters, so an inner capture's own view
-                        // over-approximates it under more phases. Composing
-                        // nested captures of distinct activations adds one
-                        // phase per level; past the bound the inner view is
-                        // read as it is, which keeps the views of a chain of
-                        // n getters each returning the next one's value at
-                        // O(n) instead of one per interval of the chain.
-                        const projected=combined.phases.length>CAPTURE_COMPOSITION_BOUND?source:this.captureProjection(prior.source,combined);this.watch(read,projected);
-                        if(projected!==target)for(const atom of projected.values)if(!origins||atom.tag==="unknown")this.publish(target,atom);
-                        continue;
-                    }
-                    if(!origins){
-                        const written=this.knownWriteOrigins.get(source);
-                        if(written){
-                            const actor=this.enclosingActivation(written.origin);
-                            if(actor){this.watch(read,writers.cell);this.relayWatch(writers.rule,actor.active);this.relayWatch(writers.rule,this.activationTiming(actor));}
-                            let visible=true;
-                            for(const phase of constraints.phases){
-                                if(!visible)break;
-                                if(phase.activationOnly)continue;
-                                const {context,argumentsRead}=phase,activation=this.enclosingActivation(context);
-                                if(phase.scalar){
-                                    if(written.lexical&&written.location===phase.location&&this.enclosingActivation(written.origin)===phase.scalar.activation&&
-                                        !this.repeatedActivationContext(written.origin)&&!this.repeatedActivationContext(context)){
-                                        if(!written.event||!phase.scalar.universe.has(written.event)){this.publish(target,this.unknown);visible=false;break;}
-                                        if(phase.scalar.excluded.has(written.event)&&this.ownInvocationWrite(written,phase.scalar.activation,read)){visible=false;break;}
-                                    }
-                                }else if(!this.writeVisible(written,context,argumentsRead)||phase.location===written.location&&written.lexical&&
-                                    this.enclosingActivation(written.origin)===activation&&!this.repeatedActivationContext(written.origin)&&!this.repeatedActivationContext(context)&&
-                                    this.readBeforeWrite(context,written.origin,written.reference)&&this.ownInvocationWrite(written,activation,read)){visible=false;break;}
-                            }
-                            if(!visible)continue;
-                        }
-                        const transform=this.returnTransforms.get(source);
-                        if(transform?.kind==="projection"){
-                            const replay=transform.evaluate(transform.inputs.map(part=>project(part,constraints)));
-                            if(replay!==source){cells.push(replay);modes.push(2|4);continue;}
-                        }
-                    }
-                    for(const atom of origins?source.values.ownUnknownValues():source.values.ownValues()){
-                        // Publishing is idempotent: an untransformed atom already in the
-                        // target needs no repeated visibility proof on later reruns.
-                        if(atom.tag!=="text-operation"&&target.values.ownHas(atom))continue;
-                        if(origins&&atom.tag!=="unknown"||constraints.phases.some(phase=>!phase.activationOnly&&!this.effectVisible(atom,phase.context,phase.argumentsRead)))continue;
-                        // Past the bound a view keeps one origin-free atom of the
-                        // same kind: a native value widens to the shared native
-                        // value (it may still alias only objects that reached a
-                        // native), not to unknown program code.
-                        if(atom.tag==="unknown"&&atom.origin&&target.values.ownUnknownCount()>=CAPTURE_ORIGIN_BOUND){this.publish(target,atom.native?this.nativeUnknown:this.unknown);continue;}
-                        this.publish(target,atom.tag==="text-operation"?this.captureAtom(atom,constraints):atom);
-                    }
-                    for(const [facts,kind]of source.values.sources){cells.push(facts.cell);modes.push(origins||kind==="origin"?1:2);}
-                }
-                extend();
+                // The view reads its source's node in the region every view
+                // of these constraints over sources with these inherited
+                // phases shares, from a cursor into the node's append-only
+                // reachable list (a new list, after a forwarding cell takes
+                // its own, restarts from the start). Past the bound a view
+                // keeps one origin-free atom of the same kind: a native value
+                // widens to the shared native value (it may still alias only
+                // objects that reached a native), not to unknown program code.
+                if(!node){node=this.captureNode(this.captureRegion(constraints,rootPhases),source,false);this.watch(read,node.out);}
+                const values=node.out.values.reachValues();if(values!==list){list=values;cursor=0;}
+                for(;cursor<values.length;cursor++)this.publish(target,values[cursor]!);
             });
         }};
         extend();return captured;
@@ -14211,6 +14308,11 @@ class SourceValueFlow {
                 this.copy(record.fallback,binding);delete record.fallback;
             }
             if(this.queueCursor<this.queue.length||this.freshRules.length)continue;
+            // Capture decisions that hid something are made again once the
+            // facts they read have settled (see captureNode).
+            if(this.captureRechecks.size&&this.captureRecheckRevision!==this.factRevision){
+                this.captureRecheckRevision=this.factRevision;for(const node of this.captureRechecks)this.schedule(node.rule);continue;
+            }
             for(const record of this.unknownPropertyLocations.values())if(!record.algorithm.values.nonempty){this.publish(record.algorithm,this.primitive("opaque"));changed=true;}
             if(changed)continue;
             if(!this.presenceClosed){
