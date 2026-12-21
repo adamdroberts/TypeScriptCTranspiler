@@ -8151,7 +8151,18 @@ class SourceValueFlow {
         const handler=this.exceptionHandlers.get(context);
         if(construct){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));return result;}
         const omitted=this.newCell();this.publish(omitted,this.primitive(undefined));
-        const first=args?.[0]??omitted,second=args?.[1]??omitted;
+        // Every RegExp.prototype method checks its receiver (an Object, or
+        // one with [[RegExpMatcher]] for exec and compile) before it converts
+        // an argument (ES2026 22.2.6): a primitive receiver throws a
+        // TypeError first, so its arguments convert only once the receiver
+        // may be an Object.
+        const first=this.newCell(),second=this.newCell();let objectReceiver=false;
+        this.rule([receiver],()=>{
+            if(objectReceiver)return;
+            for(const atom of receiver.values)if(atom.tag!=="primitive"&&atom.tag!=="non-string"&&atom.tag!=="unknown-string"&&atom.tag!=="text-operation"&&atom.tag!=="abrupt"&&atom.tag!=="pending-source"){
+                objectReceiver=true;this.copy(args?.[0]??omitted,first);this.copy(args?.[1]??omitted,second);return;
+            }
+        });
         // @@split converts its limit with ToUint32 after the string.
         const [text]=name==="toString"||name==="compile"?[first]:name==="split"&&args&&args.length>1?this.convertList([first,second],context,["text","number"]):this.convertList([first],context,"text");
         if(name==="replace")this.escapeCallableArgument(second,context);
