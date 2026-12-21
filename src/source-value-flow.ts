@@ -7361,7 +7361,16 @@ class SourceValueFlow {
                 // Definitions under unknown keys leave a queried key open only
                 // when their key domain may contain it (an Array's index keys
                 // never name `index` or `groups`).
-                if(this.opaqueShape(owner,context)||!key&&this.hasUnknownPropertyDefinitions(owner)){if(owner.proxy)incomplete(atom);incomplete();continue;}
+                // A shape only a native mutated (native origins) holds native
+                // values or program values that escaped to a native, and its
+                // [[GetOwnProperty]] still runs no code: the descriptor is the
+                // represented one, a native member's, or undefined (a native may
+                // have deleted the key). Only unknown code leaves it unknown.
+                const unknownDefinitions=!key&&this.hasUnknownPropertyDefinitions(owner);
+                if(this.opaqueShape(owner,context)||unknownDefinitions){
+                    if(!unknownDefinitions&&!owner.proxy&&!this.opaqueShape(owner,context,false,true))nativeMembers();
+                    else{if(owner.proxy)incomplete(atom);incomplete();continue;}
+                }
                 const names=key?keys!:this.ownerKeys(owner,rule);if(names===undefined)continue;if(names===null){incomplete();continue;}
                 // A definition under an unknown key whose domain may contain the
                 // queried key supplies its value (the key's field borrows the
