@@ -87,6 +87,13 @@ export interface EvaluationInvocation {
 type FunctionNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction |
     ts.MethodDeclaration | ts.GetAccessorDeclaration | ts.SetAccessorDeclaration | ts.ConstructorDeclaration;
 type CallableDefinition = FunctionNode | ts.ClassDeclaration | ts.ClassExpression;
+/** A guard a typeof refinement depends on: a call of a statically declared
+ * one-return predicate (`definition`), or a call of a parameter (`predicate`:
+ * which argument is the narrowed binding, and the outcome the read needs),
+ * whose functions are known only from the callee cell's values. */
+type SourceTypeGuard={readonly call:ts.CallExpression;readonly definition?:ts.FunctionDeclaration;readonly predicate?:{readonly index:number;readonly truthy:boolean}};
+type SourceTypeCalleeGuard={readonly callee:Cell;readonly definition?:ts.FunctionDeclaration;readonly predicate?:{readonly index:number;readonly truthy:boolean}};
+type SourceTypeFact={readonly names:ReadonlySet<string>;readonly guards:readonly SourceTypeGuard[]}|null;
 type Domain = "constructor" | "prototype" | "instance";
 type CollectionKind = "Map" | "Set";
 type Operation = "object-value-of" | `promise-capability-executor:${number}` | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | "reflect-has" | "reflect-define-property" | `reflect-extensibility:${"isExtensible"|"preventExtensions"}` | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "host-detach-array-buffer" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
@@ -822,7 +829,11 @@ interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly seque
 interface SourceArgumentsRecord {readonly value:Cell;readonly length:Cell;readonly owner:ObjectOwner;readonly mapped:Map<string,{binding:Cell;value:Cell}>;readonly seen:Set<SourceCallArguments>;}
 /** One invocation of a function: its call site, that site's execution
  * origins and the actual cells bound to the function's formals. */
-interface SourceInvocationRecord {readonly node:ts.Node;readonly origins:Cell;readonly formals:ReadonlyMap<Cell,Cell>;}
+/** `node` is the call that invokes (what activations are counted by);
+ * `site` is where its origins and projected values are taken: the call
+ * itself, or for a context call's replay the call site of the invocation
+ * whose context it replays. */
+interface SourceInvocationRecord {readonly node:ts.Node;readonly site:ts.Node;readonly origins:Cell;readonly formals:ReadonlyMap<Cell,Cell>;}
 /** An activation's invocation records. A conditional effect subscribes to
  * them (a record pushes itself to each subscriber, rather than every effect
  * rescanning the list), and one rule per activation reports an origin of
@@ -1496,6 +1507,27 @@ class SourceValueFlow {
     private readonly reachingWriteGraphs=new Map<SourceActivation,SourceReachingWrites>();
     private readonly bindingReads=new WeakMap<ts.Identifier,Map<Cell,Cell>>();
     private readonly projectedFormalInputs=new WeakMap<Cell,Set<Cell>>();
+    private readonly projectionProjectors=new Map<string,(source:Cell)=>Cell>();
+    /** Context calls (see contextCalls): the higher-order functions on the
+     * replay chain that made a cell, the chain of each context's projection
+     * and the chain cells made now carry; whether a function's shared body
+     * invokes its context calls (lifted) or leaves them to its replays. */
+    private readonly contextChains=new WeakMap<Cell,ReadonlySet<FunctionOwner>>();
+    private readonly projectionChains=new Map<string,ReadonlySet<FunctionOwner>>();
+    private currentContextChain:ReadonlySet<FunctionOwner>|undefined;
+    private readonly projectionSites=new Map<string,ts.Node>();
+    /** A context call's shared result → the higher-order function whose body makes it. */
+    private readonly contextResultOwners=new WeakMap<Cell,FunctionOwner>();
+    private readonly nodeKeys=new WeakMap<ts.Node,number>();
+    /** A stable per-analysis key for a node (positions repeat across files). */
+    private nodeKey(node:ts.Node):number {let key=this.nodeKeys.get(node);if(key===undefined){key=this.nextNodeKey++;this.nodeKeys.set(node,key);}return key;}
+    private nextNodeKey=0;
+    private currentContextSite:ts.Node|undefined;
+    private readonly contextLifts=new Map<FunctionOwner,Cell>();
+    private readonly contextCallSets=new WeakMap<ts.Node,readonly ts.CallExpression[]|null>();
+    private readonly contextCallInputCells=new WeakMap<ts.CallExpression,{callee:Cell;receiver:Cell;parts:readonly ListPart[];direct:boolean}>();
+    private readonly contextReplays=new Map<string,Cell>();
+    private replayingInvocation:FunctionOwner|undefined;
     private readonly ownerAtoms = new WeakMap<ObjectOwner | FunctionOwner, Map<Atom["tag"], Atom>>();
     private readonly promiseAtoms = new WeakMap<Cell, WeakMap<Cell, Atom>>();
     private readonly restLocations = new Map<ts.ParameterDeclaration, {value: Cell; owner: ObjectOwner}>();
@@ -1992,7 +2024,7 @@ class SourceValueFlow {
             }
         }
     }
-    private newCell(): Cell { const cell:Cell={id:this.nextCell++,ownRevision:0,values:new SourceFacts(),users:undefined,stale:false,proofSources:undefined,proofParents:undefined};cell.values.cell=cell;return cell; }
+    private newCell(): Cell { const cell:Cell={id:this.nextCell++,ownRevision:0,values:new SourceFacts(),users:undefined,stale:false,proofSources:undefined,proofParents:undefined};cell.values.cell=cell;if(this.currentContextChain)this.contextChains.set(cell,this.currentContextChain);return cell; }
     /** Cells of literal expressions: their one value never depends on an
      * activation's arguments. */
     private readonly literalCells = new WeakSet<Cell>();
@@ -2013,12 +2045,144 @@ class SourceValueFlow {
         }
         return invariant;
     }
+    /** The calls in a higher-order function's own body (not in nested
+     * functions): an ordinary function, function expression or arrow that
+     * calls one of its own simple, unwritten parameters or passes one to a
+     * higher-order function a callee binding names (a wrapper forwarding a
+     * callback), with no direct
+     * eval, `with` or sloppy `arguments` in its scope. Each invocation that
+     * can replay (a direct call with its actual List, not a construction or
+     * an escape) replays every such call under its return projection, so the
+     * callee, receiver and arguments are that invocation's (`test` and
+     * `compare` are what this call of `compareIf(a, b, test, compare)`
+     * passed, `a` narrowed by `test(a)`); the shared body invokes them only
+     * once some activation cannot replay (the function is lifted), so a
+     * callee's parameters are not bound from the union of every caller's
+     * values. null: not a higher-order function. */
+    private contextCalls(owner:FunctionOwner):readonly ts.CallExpression[]|null {
+        const definition=owner.node;
+        return definition&&owner.kind==="ordinary"?this.contextCallsOf(definition):null;
+    }
+    private contextCallsOf(definition:ts.Node):readonly ts.CallExpression[]|null {
+        if(this.contextCallSets.has(definition))return this.contextCallSets.get(definition)!;
+        // A definition on the resolution path (mutual forwarding) is not yet
+        // known to be higher-order.
+        this.contextCallSets.set(definition,null);
+        let result:ts.CallExpression[]|null=null;
+        if((ts.isFunctionDeclaration(definition)||ts.isFunctionExpression(definition)||ts.isArrowFunction(definition))&&!definition.asteriskToken&&
+            !definition.modifiers?.some(modifier=>modifier.kind===ts.SyntaxKind.AsyncKeyword)&&definition.body&&!this.scopeBlocked(definition)){
+            const calls:ts.CallExpression[]=[];let higher=false;
+            const parameters=new Set(definition.parameters.filter(parameter=>ts.isIdentifier(parameter.name)&&!parameter.dotDotDotToken).map(parameter=>this.bindingSymbol(parameter.name as ts.Identifier)).filter((symbol):symbol is ts.Symbol=>!!symbol&&!(this.bindingWriteSites.get(symbol)?.size)));
+            const parameter=(expression:ts.Expression):boolean=>{const value=unwrap(expression);if(!ts.isIdentifier(value))return false;const symbol=this.bindingSymbol(value);return !!symbol&&parameters.has(symbol);};
+            const visit=(node:ts.Node):void=>{
+                if(node!==definition&&(functionNode(node)||ts.isClassLike(node)))return;
+                if(ts.isCallExpression(node)){
+                    const target=unwrap(node.expression);
+                    if(target.kind!==ts.SyntaxKind.SuperKeyword&&target.kind!==ts.SyntaxKind.ImportKeyword&&!(ts.isIdentifier(target)&&(target.text==="eval"||this.withBindingObjects(target).length))){
+                        calls.push(node);
+                        // A parameter it calls makes it higher-order, and so
+                        // does a parameter it passes to a higher-order
+                        // function its callee names (a wrapper forwarding a
+                        // callback).
+                        if(parameter(target)||node.arguments.some(argument=>!ts.isSpreadElement(argument)&&parameter(argument))&&this.namedHigherOrder(target))higher=true;
+                    }
+                }
+                ts.forEachChild(node,visit);
+            };
+            ts.forEachChild(definition,visit);
+            if(higher)result=calls;
+        }
+        this.contextCallSets.set(definition,result);return result;
+    }
+    /** A callee an unwritten binding names (a function declaration or a
+     * const function or arrow) that is itself higher-order. */
+    private namedHigherOrder(target:ts.Expression):boolean {
+        if(!ts.isIdentifier(target))return false;
+        const symbol=this.bindingSymbol(target);if(!symbol||this.bindingWriteSites.get(symbol)?.size)return false;
+        const declaration=symbol.valueDeclaration;if(!declaration)return false;
+        const definition=ts.isFunctionDeclaration(declaration)?declaration:
+            ts.isVariableDeclaration(declaration)&&ts.isVariableDeclarationList(declaration.parent)&&declaration.parent.flags&ts.NodeFlags.Const&&declaration.initializer&&(ts.isFunctionExpression(unwrap(declaration.initializer))||ts.isArrowFunction(unwrap(declaration.initializer)))?unwrap(declaration.initializer):undefined;
+        return !!definition&&!!this.contextCallsOf(definition);
+    }
+    /** A direct eval, a `with` or sloppy `arguments` in a function's scope. */
+    private scopeBlocked(definition:ts.Node):boolean {
+        let blocked=false;
+        const visit=(node:ts.Node):void=>{
+            if(blocked)return;
+            if(ts.isWithStatement(node))blocked=true;
+            else if(ts.isCallExpression(node)){const callee=unwrap(node.expression);if(ts.isIdentifier(callee)&&callee.text==="eval")blocked=true;}
+            else if(ts.isIdentifier(node)&&node.text==="arguments"&&!isStrictCodeContext(node))blocked=true;
+            ts.forEachChild(node,visit);
+        };
+        visit(definition);return blocked;
+    }
+    private contextLift(owner:FunctionOwner):Cell {
+        let lift=this.contextLifts.get(owner);if(!lift){lift=this.newCell();this.contextLifts.set(owner,lift);}
+        return lift;
+    }
+    private liftContext(owner:FunctionOwner):void {const lift=this.contextLift(owner);if(!lift.values.nonempty)this.publish(lift,this.primitive(true));}
+    /** A context call's inputs, made once (its shared invocation and every
+     * replay project the same cells). */
+    private contextCallInputs(node:ts.CallExpression):{callee:Cell;receiver:Cell;parts:readonly ListPart[];direct:boolean} {
+        let inputs=this.contextCallInputCells.get(node);
+        if(!inputs){
+            const target=unwrap(node.expression);
+            const receiver=ts.isPropertyAccessExpression(target)||ts.isElementAccessExpression(target)
+                ? target.expression.kind===ts.SyntaxKind.SuperKeyword?this.thisBinding(target.expression):ts.isOptionalChain(target)&&target.questionDotToken?this.nonNullish(this.cell(target.expression)):this.cell(target.expression):this.empty;
+            const parts=node.arguments.map(argument=>({cell:this.cell(ts.isSpreadElement(argument)?argument.expression:argument),spread:ts.isSpreadElement(argument)}));
+            const callee=node.questionDotToken?this.nonNullish(this.cell(target)):this.cell(target);
+            inputs={callee,receiver,parts,direct:false};this.contextCallInputCells.set(node,inputs);
+        }
+        return inputs;
+    }
+    /** Register a context call's replay on its result cell: a return
+     * projection replays the invocation with the projected inputs. */
+    private contextCallTransform(node:ts.CallExpression,result:Cell,owner:FunctionOwner):void {
+        if(this.returnTransforms.has(result))return;
+        this.contextResultOwners.set(result,owner);
+        const {callee,receiver,parts}=this.contextCallInputs(node);
+        this.returnTransforms.set(result,{kind:"conversion",inputs:[callee,receiver,...parts.map(part=>part.cell)],evaluate:inputs=>{
+            // Only a context's own projection replays the call. Any other
+            // projection over these cells (a conditional effect's trigger,
+            // say) reads the call's shared result, which every replay and the
+            // lifted body feed: replaying there would invoke the callee again
+            // with that projection's fresh cells, whose records project
+            // further triggers in turn.
+            const site=this.currentContextSite;if(!site)return result;
+            const key=node.pos+":"+node.end+":"+inputs.map(input=>input.id).join(",")+"@"+this.nodeKey(site);
+            let replay=this.contextReplays.get(key);
+            if(!replay){replay=this.newCell();this.contextReplays.set(key,replay);
+                this.invoke(node,inputs[0]!,inputs[1]!,parts.map((part,index)=>({cell:inputs[index+2]!,spread:part.spread})),replay,false,false,site);}
+            return replay;
+        }});
+    }
+    /** Replay a higher-order function's context calls for one invocation,
+     * or lift it where the invocation cannot replay. */
+    private replayContextCalls(owner:FunctionOwner,formals:ReadonlyMap<Cell,Cell>,replayable:boolean,site:ts.Node):boolean {
+        const calls=this.contextCalls(owner);if(!calls)return false;
+        const chain=new Set<FunctionOwner>();
+        for(const actual of formals.values())for(const member of this.contextChains.get(actual)??[])chain.add(member);
+        // A replay inside a replay of the same function would nest without
+        // bound (a recursive higher-order function): its shared body binds,
+        // and the caller takes the shared return (true).
+        const recursive=chain.has(owner);
+        if(!replayable||recursive||!formals.size){this.liftContext(owner);return recursive;}
+        chain.add(owner);
+        const key=owner.returns.id+":"+[...formals].map(([formal,input])=>formal.id+"="+input.id).join(",");
+        if(this.projectionChains.has(key))return false;
+        this.projectionChains.set(key,chain);this.projectionSites.set(key,site);
+        const project=this.projector(owner.returns,formals);if(!project)return false;
+        const outer=this.currentContextChain,outerSite=this.currentContextSite;this.currentContextChain=chain;this.currentContextSite=site;
+        try{for(const call of calls){const shared=this.cell(call);this.contextCallTransform(call,shared,owner);this.copy(project(shared),shared);}}
+        finally{this.currentContextChain=outer;this.currentContextSite=outerSite;}
+        return false;
+    }
     /** Return copy graphs retain actual formal inputs independently of other
      * invocations. Local writes and derived facts stay conservative; the
      * ordinary invocation graph still owns all effects and exceptions. */
     private projectReturn(root:Cell,inputs:ReadonlyMap<Cell,Cell>):Cell {
         if(!inputs.size)return root;
-        const key=root.id+":"+[...inputs].map(([formal,input])=>formal.id+"="+input.id).join(","),prior=this.returnProjections.get(key);if(prior)return prior;
+        const inputKey=[...inputs].map(([formal,input])=>formal.id+"="+input.id).join(","),key=root.id+":"+inputKey,prior=this.returnProjections.get(key);if(prior)return prior;
         let phase=this.returnProjectionPhases.get(key);if(!phase){phase={kind:"return",root};this.returnProjectionPhases.set(key,phase);}
         const projected=new Map<Cell,Cell>(),atoms=new Map<Atom,Atom>(),pending:Cell[]=[];
         // A projection may flow back into the source through a captured
@@ -2034,6 +2198,15 @@ class SourceValueFlow {
             // activation's arguments.
             const inherited=this.projectedCellPhases.get(source);if(phaseSetHas(inherited,phase!)||phaseSetProjects(inherited,root)||this.substitutionInvariant(source))return source;
             let cell=projected.get(source);
+            // A context call's result under the formals of an invocation
+            // that replayed it is that replay's image, whatever root is
+            // projected (a conditional effect's trigger through the
+            // invocation's record, say).
+            const context=cell?undefined:this.contextResultOwners.get(source);
+            if(context){
+                const replayed=this.projectionProjectors.get(context.returns.id+":"+inputKey);
+                if(replayed&&replayed!==project){cell=replayed(source);projected.set(source,cell);return cell;}
+            }
             // A capture's image is the capture of its projected input under
             // the same constraints. Returning that view itself, rather than a
             // cell copying from it, keeps a capture projected through k
@@ -2046,9 +2219,13 @@ class SourceValueFlow {
                 const written=this.knownWriteOrigins.get(source);if(written)this.knownWriteOrigins.set(cell,written);
                 pending.push(source);}return cell;
         };
+        this.projectionProjectors.set(key,project);
         const result=project(root);this.returnProjections.set(key,result);
         const extend=()=>{while(pending.length){const source=pending.pop()!,target=projected.get(source)!;let read!:Rule;
             read=this.rule([source],()=>{
+                // Cells a context's projection makes carry its replay chain.
+                const outer=this.currentContextChain,outerSite=this.currentContextSite,chain=this.projectionChains.get(key);if(chain){this.currentContextChain=chain;this.currentContextSite=this.projectionSites.get(key);}
+                try{
                 const capture=this.captureInputs.get(source);
                 if(capture){this.copy(this.captureProjection(project(capture.source),capture.constraints),target);extend();return;}
                 const transform=this.returnTransforms.get(source);
@@ -2071,9 +2248,18 @@ class SourceValueFlow {
                 }
                 for(const [facts,kind]of source.values.sources){const origin=facts.cell;if(arguments_?.has(origin))continue;this.copy(kind==="value"?project(origin):origin,target,kind);}
                 extend();
+                }finally{this.currentContextChain=outer;this.currentContextSite=outerSite;}
             });
         }};
         extend();return result;
+    }
+    /** The projection of a cell under a return projection's substitution
+     * (made on first use), for replaying an invocation's body calls. */
+    private projector(root:Cell,inputs:ReadonlyMap<Cell,Cell>):((source:Cell)=>Cell)|null {
+        if(!inputs.size)return null;
+        const key=root.id+":"+[...inputs].map(([formal,input])=>formal.id+"="+input.id).join(",");
+        if(!this.projectionProjectors.has(key))this.projectReturn(root,inputs);
+        return this.projectionProjectors.get(key)??null;
     }
     /** The update expression of `for (...; i REL bound; i++)` (or --, prefix
      * or postfix) runs only after its condition read `i` and found it true.
@@ -2658,8 +2844,11 @@ class SourceValueFlow {
      * invocation record (the call site and its actual formals), and the
      * record is covered before the activation sees them, so an effect's
      * origins never find an activation origin without its record. */
-    private recordInvocation(owner:FunctionOwner,node:ts.Node,formals:ReadonlyMap<Cell,Cell>):void {
-        const records=this.invocationRecordsOf(owner),key=[...formals].map(([formal,actual])=>formal.id+"="+actual.id).join(",");
+    private recordInvocation(owner:FunctionOwner,node:ts.Node,formals:ReadonlyMap<Cell,Cell>,site:ts.Node=node):void {
+        // An activation that does not replay its context calls runs them in
+        // the shared body.
+        if(this.replayingInvocation!==owner&&this.contextCalls(owner))this.liftContext(owner);
+        const records=this.invocationRecordsOf(owner),key=[...formals].map(([formal,actual])=>formal.id+"="+actual.id).join(",")+(site!==node?"@"+this.nodeKey(site):"");
         let keys=records.keys.get(node);if(!keys){keys=new Set();records.keys.set(node,keys);}
         if(keys.has(key))return;keys.add(key);
         // onActive reruns its action as the caller's origins grow; the
@@ -2667,7 +2856,7 @@ class SourceValueFlow {
         let recorded=false;
         this.onActive(node,()=>{
             if(recorded)return;recorded=true;
-            const origins=this.escapeInvocationOrigins.get(node)??this.executionOrigins(node),record={node,origins,formals};records.list.push(record);this.publish(records.size,this.primitive(records.list.length));this.copy(origins,records.covered);
+            const origins=this.escapeInvocationOrigins.get(site)??this.executionOrigins(site),record={node,site,origins,formals};records.list.push(record);this.publish(records.size,this.primitive(records.list.length));this.copy(origins,records.covered);
             if(!records.uncovered){
                 if(records.list.length>CONDITIONAL_EFFECT_RECORDS){records.uncovered=true;for(const subscriber of [...records.subscribers])subscriber(null);}
                 else{const subscribers=records.subscribers,count=subscribers.length;for(let index=0;index<count;index++)subscribers[index]!(record);}
@@ -2722,13 +2911,13 @@ class SourceValueFlow {
         const project=(record:SourceInvocationRecord):void=>{
             if(budget.projections<=0){this.copy(record.origins,origins);return;}
             budget.projections--;
-            const projected=this.captureRead(this.projectReturn(trigger,record.formals),record.node);
+            const projected=this.captureRead(this.projectReturn(trigger,record.formals),record.site);
             let fired=false;
             this.rule([projected],()=>{
                 if(fired||![...projected.values].some(fires))return;
                 fired=true;
-                const caller=this.enclosingActivation(record.node);
-                this.copy(caller&&!callers.has(caller)&&callers.size<CONDITIONAL_EFFECT_DEPTH?this.conditionalEffectOrigins(record.node,projected,fires,callers,budget):record.origins,origins);
+                const caller=this.enclosingActivation(record.site);
+                this.copy(caller&&!callers.has(caller)&&callers.size<CONDITIONAL_EFFECT_DEPTH?this.conditionalEffectOrigins(record.site,projected,fires,callers,budget):record.origins,origins);
             });
         };
         const handle=(record:SourceInvocationRecord|null):void=>{
@@ -11591,22 +11780,26 @@ class SourceValueFlow {
      * that function: it is returned as a guard the read checks, so a
      * replaced binding (another function, or unknown code) leaves the read
      * unnarrowed. */
-    private typeofRefinement(node:ts.Identifier):{names:ReadonlySet<string>;guards:readonly {call:ts.CallExpression;definition:ts.FunctionDeclaration}[]}|null {
-        const symbol=this.bindingSymbol(node),declaration=symbol?.valueDeclaration;
-        if(!symbol||!declaration||declaration.getSourceFile()!==node.getSourceFile())return null;
-        const isConst=ts.isVariableDeclaration(declaration)&&ts.isVariableDeclarationList(declaration.parent)&&(declaration.parent.flags&ts.NodeFlags.Const)!==0;
-        if(!isConst&&(this.bindingWriteSites.get(symbol)?.size??0)>0)return null;
-        if(!ts.isParameter(declaration)&&!ts.isVariableDeclaration(declaration))return null;
+    /** The typeof proof rules shared by refinement (a read under its
+     * guards) and predicate evaluation (a function passed as a predicate). */
+    private typeofProverCache:{readonly universe:readonly string[];readonly proven:(condition:ts.Expression,truthy:boolean,same:(expression:ts.Expression)=>boolean,depth:number)=>SourceTypeFact;
+        readonly fact:(names:Iterable<string>,guards?:readonly SourceTypeGuard[])=>SourceTypeFact;readonly complement:(names:readonly string[])=>SourceTypeFact;
+        readonly both:(left:SourceTypeFact,right:SourceTypeFact)=>SourceTypeFact;readonly typeofNames:(text:string)=>readonly string[];readonly name:(expression:ts.Expression)=>string|null;
+        readonly isNull:(expression:ts.Expression)=>boolean}|undefined;
+    private typeofProver():NonNullable<SourceValueFlow["typeofProverCache"]> {
+        if(this.typeofProverCache)return this.typeofProverCache;
         const universe=["undefined","null","object","boolean","number","bigint","string","symbol","function"] as const;
         // typeof's result names in the split form: "object" is also null's.
         const typeofNames=(text:string):readonly string[]=>text==="object"?["object","null"]:text==="null"?[]:universe.includes(text as typeof universe[number])?[text]:[];
-        type Guard={call:ts.CallExpression;definition:ts.FunctionDeclaration};
+        type Guard=SourceTypeGuard;
         // null: the outcome admits every type.
-        type Fact={readonly names:ReadonlySet<string>;readonly guards:readonly Guard[]}|null;
+        type Fact=SourceTypeFact;
         const fact=(names:Iterable<string>,guards:readonly Guard[]=[]):Fact=>({names:new Set(names),guards});
         const complement=(names:readonly string[]):Fact=>fact(universe.filter(text=>!names.includes(text)));
         const both=(left:Fact,right:Fact):Fact=>left===null?right:right===null?left:fact([...left.names].filter(text=>right.names.has(text)),[...left.guards,...right.guards]);
-        const either=(left:Fact,right:Fact):Fact=>left===null||right===null?null:fact([...left.names,...right.names],[...left.guards,...right.guards]);
+        // A predicate parameter's types are known per callee only, so a
+        // disjunction over one cannot be bounded by a union of fixed names.
+        const either=(left:Fact,right:Fact):Fact=>left===null||right===null||[...left.guards,...right.guards].some(guard=>!!guard.predicate)?null:fact([...left.names,...right.names],[...left.guards,...right.guards]);
         const name=(expression:ts.Expression):string|null=>{const value=unwrap(expression);return ts.isStringLiteral(value)||ts.isNoSubstitutionTemplateLiteral(value)?value.text:null;};
         const isNull=(expression:ts.Expression):boolean=>unwrap(expression).kind===ts.SyntaxKind.NullKeyword;
         // `undefined` (the global binding, not a shadowing declaration) or `void e`.
@@ -11647,6 +11840,18 @@ class SourceValueFlow {
             }
             if(ts.isCallExpression(value)&&!value.questionDotToken&&depth<4&&ts.isIdentifier(unwrap(value.expression))){
                 const callee=unwrap(value.expression) as ts.Identifier,symbol=this.bindingSymbol(callee);
+                // A call of an unwritten simple parameter (`test(a)` in
+                // `function compareIf(a, b, test, compare)`): the callee is
+                // whatever function an activation passes, so the guard holds
+                // the call and the narrowing evaluates each function the
+                // callee cell holds (per call, under a return projection).
+                const declared=symbol?.valueDeclaration;
+                if(symbol&&declared&&ts.isParameter(declared)){
+                    if(!ts.isIdentifier(declared.name)||declared.initializer||declared.dotDotDotToken||(this.bindingWriteSites.get(symbol)?.size??0)>0||this.refinementBlocked(declared))return null;
+                    const index=value.arguments.findIndex(argument=>same(argument));
+                    if(index<0||value.arguments.slice(0,index).some(argument=>ts.isSpreadElement(argument)))return null;
+                    return fact(universe,[{call:value,predicate:{index,truthy}}]);
+                }
                 const definition=symbol?symbol.valueDeclaration:this.scriptFunctionDeclaration(callee.text);
                 if(!definition||!ts.isFunctionDeclaration(definition)||!definition.body||definition.asteriskToken||definition.modifiers?.some(modifier=>modifier.kind===ts.SyntaxKind.AsyncKeyword))return null;
                 const [statement,...rest]=definition.body.statements;
@@ -11661,10 +11866,23 @@ class SourceValueFlow {
                 const parameterSymbol=this.bindingSymbol(parameter.name);
                 if(!parameterSymbol||(this.bindingWriteSites.get(parameterSymbol)?.size??0)>0||this.refinementBlocked(parameter))return null;
                 const inner=proven(statement.expression,truthy,expression=>{const operand=unwrap(expression);return ts.isIdentifier(operand)&&this.bindingSymbol(operand)===parameterSymbol;},depth+1);
+                // A parameter call inside the predicate is that predicate's
+                // own activation's callee, not one this read can resolve.
+                if(inner?.guards.some(guard=>!!guard.predicate))return null;
                 return inner&&fact(inner.names,[...inner.guards,{call:value,definition}]);
             }
             return null;
         };
+        return this.typeofProverCache={universe,proven,fact,complement,both,typeofNames,name,isNull};
+    }
+    private typeofRefinement(node:ts.Identifier):{names:ReadonlySet<string>;guards:readonly SourceTypeGuard[]}|null {
+        const symbol=this.bindingSymbol(node),declaration=symbol?.valueDeclaration;
+        if(!symbol||!declaration||declaration.getSourceFile()!==node.getSourceFile())return null;
+        const isConst=ts.isVariableDeclaration(declaration)&&ts.isVariableDeclarationList(declaration.parent)&&(declaration.parent.flags&ts.NodeFlags.Const)!==0;
+        if(!isConst&&(this.bindingWriteSites.get(symbol)?.size??0)>0)return null;
+        if(!ts.isParameter(declaration)&&!ts.isVariableDeclaration(declaration))return null;
+        const {universe,proven,fact,complement,both,typeofNames,name,isNull}=this.typeofProver();
+        type Fact=SourceTypeFact;
         const sameBinding=(expression:ts.Expression):boolean=>{const value=unwrap(expression);return ts.isIdentifier(value)&&this.bindingSymbol(value)===symbol;};
         const outcome=(condition:ts.Expression,truthy:boolean):Fact=>proven(condition,truthy,sameBinding,0);
         // The discriminant's possible names and whether null is split off.
@@ -11750,36 +11968,78 @@ class SourceValueFlow {
     private readonly narrowedValues=new Map<Cell,Map<ReadonlySet<string>,Map<string,Cell>>>();
     /** source narrowed to the types names lists, under the same predicate
      * guards; one cell per input, type set and callee cells. */
-    private narrowedValue(source:Cell,names:ReadonlySet<string>,guards:readonly {callee:Cell;definition:ts.FunctionDeclaration}[]):Cell {
+    private narrowedValue(source:Cell,names:ReadonlySet<string>,guards:readonly SourceTypeCalleeGuard[]):Cell {
         let byNames=this.narrowedValues.get(source);if(!byNames){byNames=new Map();this.narrowedValues.set(source,byNames);}
         let byGuards=byNames.get(names);if(!byGuards){byGuards=new Map();byNames.set(names,byGuards);}
-        const key=guards.map(guard=>guard.callee.id).join(",");
+        const key=guards.map(guard=>guard.callee.id+(guard.predicate?":"+guard.predicate.index+":"+guard.predicate.truthy:"")).join(",");
         let result=byGuards.get(key);if(result)return result;
         result=this.newCell();byGuards.set(key,result);
         this.narrowByType(source,result,names,guards);
-        this.returnTransforms.set(result,{kind:"conversion",inputs:[source,...guards.map(guard=>guard.callee)],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:guards[index]!.definition})))});
+        this.returnTransforms.set(result,{kind:"conversion",inputs:[source,...guards.map(guard=>guard.callee)],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:guards[index]!.definition,predicate:guards[index]!.predicate})))});
         return result;
     }
-    private narrowByType(source:Cell,target:Cell,names:ReadonlySet<string>,guards:readonly {callee:Cell;definition:ts.FunctionDeclaration}[]=[]):void {
-        const split=names.has("null")||names.has(SPLIT_WITHOUT_NULL),selected=new Set<Atom>(),passed=new Set<Atom>();this.narrowedReads.set(target,source);
+    /** The types a function passed as a predicate admits for its argument at
+     * `index` when its call is `truthy`: a non-generator, non-async function
+     * whose body is one return (or an arrow's expression) over a simple,
+     * unwritten parameter, proven by the same rules a read's guards use. */
+    private readonly predicateTypes=new Map<FunctionOwner,Map<string,ReadonlySet<string>|null>>();
+    private predicateTypeNames(owner:FunctionOwner,index:number,truthy:boolean):ReadonlySet<string>|null {
+        let byCall=this.predicateTypes.get(owner);if(!byCall){byCall=new Map();this.predicateTypes.set(owner,byCall);}
+        const key=index+":"+truthy;if(byCall.has(key))return byCall.get(key)!;
+        let result:ReadonlySet<string>|null=null;
+        const definition=owner.node;
+        if(definition&&owner.kind==="ordinary"&&(ts.isFunctionDeclaration(definition)||ts.isFunctionExpression(definition)||ts.isArrowFunction(definition))&&!definition.asteriskToken&&
+            !definition.modifiers?.some(modifier=>modifier.kind===ts.SyntaxKind.AsyncKeyword)&&definition.body){
+            let expression:ts.Expression|undefined;
+            if(ts.isBlock(definition.body)){const [statement,...rest]=definition.body.statements;if(statement&&!rest.length&&ts.isReturnStatement(statement))expression=statement.expression;}
+            else expression=definition.body;
+            const parameter=definition.parameters[index];
+            if(expression&&parameter&&ts.isIdentifier(parameter.name)&&!parameter.initializer&&!parameter.dotDotDotToken&&
+                !definition.parameters.some((other,position)=>position!==index&&ts.isIdentifier(other.name)&&other.name.text===(parameter.name as ts.Identifier).text)){
+                const symbol=this.bindingSymbol(parameter.name);
+                if(symbol&&(this.bindingWriteSites.get(symbol)?.size??0)===0&&!this.refinementBlocked(parameter)){
+                    const fact=this.typeofProver().proven(expression,truthy,candidate=>{const operand=unwrap(candidate);return ts.isIdentifier(operand)&&this.bindingSymbol(operand)===symbol;},1);
+                    if(fact&&!fact.guards.length){const names=new Set(fact.names);if(!names.has("null"))names.add(SPLIT_WITHOUT_NULL);result=names;}
+                }
+            }
+        }
+        byCall.set(key,result);return result;
+    }
+    private narrowByType(source:Cell,target:Cell,fixed:ReadonlySet<string>,guards:readonly SourceTypeCalleeGuard[]=[]):void {
+        const selected=new Set<Atom>(),passed=new Set<Atom>();this.narrowedReads.set(target,source);
+        let selectedNames="";
         this.rule([source,...guards.map(guard=>guard.callee)],()=>{
             // A predicate call's outcome narrows only while its callee is
             // exactly the predicate; until the callee has a value the call
             // has not run, and once it may be anything else every value
-            // passes unnarrowed.
-            let exact=true;
+            // passes unnarrowed. A parameter predicate's callee may hold
+            // several functions: the read keeps the types any of them admits
+            // (each evaluated as a declared predicate is), and a function
+            // whose outcome is not a typeof fact admits every type.
+            let exact=true,names=fixed;
             for(const guard of guards){
-                let called=false;
+                let called=false,admitted:Set<string>|undefined;
                 for(const atom of guard.callee.values){
                     if(atom.tag==="abrupt")continue;
-                    if(atom.tag==="function"&&atom.owner.definition===guard.definition){called=true;continue;}
                     if(atom.tag==="pending-source"){exact=false;continue;}
+                    if(guard.definition&&atom.tag==="function"&&atom.owner.definition===guard.definition){called=true;continue;}
+                    const types=guard.predicate&&atom.tag==="function"?this.predicateTypeNames(atom.owner,guard.predicate.index,guard.predicate.truthy):null;
+                    if(types){called=true;admitted??=new Set();for(const type of types)admitted.add(type);continue;}
                     for(const value of source.values)if(!passed.has(value)){passed.add(value);this.publish(target,value);}
                     return;
                 }
                 if(!called)exact=false;
+                if(admitted){
+                    const both=new Set([...names].filter(type=>type!==SPLIT_WITHOUT_NULL&&admitted!.has(type)));
+                    if(!both.has("null"))both.add(SPLIT_WITHOUT_NULL);
+                    names=both;
+                }
             }
             if(!exact)return;
+            // The admitted types only grow with the callee: atoms rejected
+            // under fewer types are decided again.
+            const key=[...names].sort().join(",");if(key!==selectedNames){selectedNames=key;selected.clear();}
+            const split=names.has("null")||names.has(SPLIT_WITHOUT_NULL);
             for(const atom of source.values){
             if(selected.has(atom))continue;selected.add(atom);
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(target,atom);continue;}
@@ -11988,12 +12248,14 @@ class SourceValueFlow {
             if(refined){for(const atom of refined)this.publish(result,atom);return;}
             const typeNames=ambient?null:this.typeofRefinement(node);
             if(typeNames){
-                const narrowed=result,names=typeNames.names,definitions=typeNames.guards.map(guard=>guard.definition);
+                const narrowed=result,names=typeNames.names,guards=typeNames.guards;
                 result=this.newCell();
-                const callees=typeNames.guards.map(guard=>this.cell(guard.call.expression));
-                this.narrowByType(result,narrowed,names,callees.map((callee,index)=>({callee,definition:definitions[index]!})));
-                // A return projection narrows each call's own read.
-                this.returnTransforms.set(narrowed,{kind:"conversion",inputs:[result,...callees],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,inputs.slice(1).map((callee,index)=>({callee,definition:definitions[index]!})))});
+                const callees=guards.map(guard=>this.cell(guard.call.expression));
+                const calleeGuards=(cells:readonly Cell[]):SourceTypeCalleeGuard[]=>cells.map((callee,index)=>({callee,definition:guards[index]!.definition,predicate:guards[index]!.predicate}));
+                this.narrowByType(result,narrowed,names,calleeGuards(callees));
+                // A return projection narrows each call's own read (with
+                // that call's predicate, for a parameter predicate).
+                this.returnTransforms.set(narrowed,{kind:"conversion",inputs:[result,...callees],evaluate:inputs=>this.narrowedValue(inputs[0]!,names,calleeGuards(inputs.slice(1)))});
             }
             const binding=this.binding(node);
             if(ambient){let absence!:Rule;absence=this.rule([binding],()=>{
@@ -12222,6 +12484,14 @@ class SourceValueFlow {
             const receiver = superOwner ? superOwner.receiver : ts.isNewExpression(node) ? constructedReceiver : ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)
                 ? target.expression.kind===ts.SyntaxKind.SuperKeyword ? this.thisBinding(target.expression) : ts.isOptionalChain(target)&&target.questionDotToken ? this.nonNullish(this.cell(target.expression)) : this.cell(target.expression) : objects.length ? this.newCell() : this.empty;
             for (const object of objects) this.copy(object, receiver);
+            const owner=activation&&ts.isCallExpression(node)&&!superOwner?activation:null;
+            if(owner&&this.contextCalls(owner)?.includes(node as ts.CallExpression)){
+                // A context call: its replays carry each invocation's
+                // inputs; the shared body invokes it only once lifted.
+                const call=node as ts.CallExpression,inputs=this.contextCallInputs(call),lift=this.contextLift(owner);this.contextCallTransform(call,result,owner);
+                let invoked=false;this.rule([lift],()=>{if(invoked||!lift.values.nonempty)return;invoked=true;this.invoke(call,inputs.callee,inputs.receiver,inputs.parts,result);});
+                return;
+            }
             const parts = (node.arguments ?? []).map(argument => ({ cell: this.cell(ts.isSpreadElement(argument) ? argument.expression : argument), spread: ts.isSpreadElement(argument) }));
             const callee = ts.isCallExpression(node) && node.questionDotToken ? this.nonNullish(this.cell(target)) : this.cell(target);
             this.invoke(node,superOwner?.base ?? callee,receiver,parts,result,ts.isNewExpression(node) || !!superOwner,
@@ -12360,8 +12630,10 @@ class SourceValueFlow {
             });
         });
     }
-    private invoke(node: ts.Node, callee: Cell, receiver: Cell, parts: readonly ListPart[], result: Cell, construct = false, direct = false): void {
-        const signature=callee.id+":"+receiver.id+":"+parts.map(part=>part.cell.id+":"+part.spread+":"+!!part.abstractList).join(",")+":"+construct+":"+direct;
+    /** `site`: a context call's replay is recorded at the call site of the
+     * one invocation whose context it replays (see replayContextCalls). */
+    private invoke(node: ts.Node, callee: Cell, receiver: Cell, parts: readonly ListPart[], result: Cell, construct = false, direct = false, site?: ts.Node): void {
+        const signature=callee.id+":"+receiver.id+":"+parts.map(part=>part.cell.id+":"+part.spread+":"+!!part.abstractList).join(",")+":"+construct+":"+direct+(site?":"+this.nodeKey(site):"");
         let calls=this.callResults.get(node);
         if(!calls){calls=new Map();this.callResults.set(node,calls);}
         const existing=calls.get(signature);
@@ -13550,7 +13822,8 @@ class SourceValueFlow {
                                 if(ts.isIdentifier(parameter.name)){const formal=this.binding(parameter.name);let sources=this.formalInputs.get(formal);if(!sources){sources=new Set();this.formalInputs.set(formal,sources);}sources.add(actual);actualFormals.set(formal,actual);}
                             }
                         }
-                        this.recordInvocation(atom.owner,node,actualFormals);
+                        this.replayingInvocation=atom.owner;
+                        try{this.recordInvocation(atom.owner,node,actualFormals,site);}finally{this.replayingInvocation=undefined;}
                         // Unknown code calls an escaped callable with the values it
                         // holds, never a call-specific List, so projecting its
                         // return per escape point refines nothing; the shared
@@ -13564,8 +13837,12 @@ class SourceValueFlow {
                         // ordinary functions are projected: an async or generator
                         // projection also clones its resumption state, which the
                         // shared return already covers.
-                        const projectionFormals:ReadonlyMap<Cell,Cell>=!this.escapedInvocationOrigins.has(node)?actualFormals:
+                        let projectionFormals:ReadonlyMap<Cell,Cell>=!this.escapedInvocationOrigins.has(node)?actualFormals:
                             this.nativeEscapeInvocations.has(node)&&atom.owner.kind==="ordinary"?this.nativeEscapeFormals(atom.owner,actualFormals):new Map();
+                        // A replay nested in a replay of the same function
+                        // takes the shared return: projecting it would replay
+                        // its own recursive call again with fresh cells.
+                        if(this.replayContextCalls(atom.owner,actualFormals,projectionFormals===actualFormals&&!invocation.construct,site??node))projectionFormals=new Map();
                         if (atom.owner.kind.includes("generator")) this.copy(this.generatorInstance(atom.owner,projectionFormals,node),result);
                         else if (atom.owner.kind === "async") {
                             // Async return resolution runs in the callee activation, which
