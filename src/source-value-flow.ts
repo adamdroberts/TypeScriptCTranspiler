@@ -1571,7 +1571,9 @@ class SourceValueFlow {
     private readonly symbolAllocations = new Map<ts.Node, Map<string | undefined, symbol>>();
     private readonly symbolDescriptionInputs = new Map<Cell, Cell>();
     private readonly symbolRegistry = new Map<string, symbol>();
-    private readonly stringProtocolCalls = new Set<ts.Node>();
+    private readonly stringProtocolCalls = new Set<string>();
+    private readonly protocolArgumentParts = new Map<Cell,{regexps:Cell;objects:Cell;primitives:Cell}>();
+    private readonly protocolArgumentPartCells = new Set<Cell>();
     private readonly proxyTrapResults = new Map<Cell, Cell>();
     private readonly wellKnownSymbols = new Map([...runtimeWellKnownSymbolDescriptions].map(([name, description]) => [name, Symbol(description)]));
     private readonly nonString: Atom = { tag: "non-string" };
@@ -7125,6 +7127,18 @@ class SourceValueFlow {
     /** Whether every unknown-key definition of the owner has a numeric key
      * domain (canonical numeric Strings only) and no accessor has an unknown
      * key. */
+    private primitiveTextAtom(atom:Atom):boolean {return atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation";}
+    /** A String method's argument split into its RegExp values, its other
+     * Object values (abrupt and pending marks included) and its primitives,
+     * one triple per cell. */
+    private protocolArgumentClass(atom:Atom):"regexp"|"object"|"primitive" {return this.primitiveTextAtom(atom)?"primitive":this.regexpOwnerData(atom)?"regexp":"object";}
+    private protocolArgumentPartition(argument:Cell):{regexps:Cell;objects:Cell;primitives:Cell} {
+        let parts=this.protocolArgumentParts.get(argument);if(parts)return parts;
+        parts={regexps:this.newCell(),objects:this.newCell(),primitives:this.newCell()};this.protocolArgumentParts.set(argument,parts);const created=parts;
+        for(const cell of [created.regexps,created.objects,created.primitives])this.protocolArgumentPartCells.add(cell);
+        this.rule([argument],()=>{for(const atom of argument.values){const kind=this.protocolArgumentClass(atom);this.publish(kind==="primitive"?created.primitives:kind==="regexp"?created.regexps:created.objects,atom);}});
+        return parts;
+    }
     private numericUnknownKeys(owner:ObjectOwner,rule:Rule):boolean {
         if(owner.accessors.has(null))return false;
         const record=this.unknownPropertyLocations.get(owner);if(!record)return false;
@@ -13271,6 +13285,16 @@ class SourceValueFlow {
                         if(argv)for(const input of argv){this.watch(rule,input);const kinds=this.primitiveKinds(input);if(!kinds)pendingArgument=true;else if(kinds&~KIND_PRIMITIVE)objectArgument=true;}
                         // A RegExp argument dispatches to its @@-method (sec-string.prototype.match and siblings).
                         const regexpMember=memberKind==="string"?REGEXP_STRING_MEMBERS.get(member.slice("string:".length)):undefined;
+                        // An argument that may be a RegExp, another Object or a
+                        // primitive takes each path for its own values (22.1.3.13
+                        // step 2: GetMethod only for an Object, and Call(matcher,
+                        // regexp) with the object the method came from): the same
+                        // method runs once per class of the argument's values.
+                        if(regexpMember&&argv?.length&&objectArgument&&!pendingArgument&&!this.protocolArgumentPartCells.has(argv[0]!)&&new Set([...argv[0]!.values].map(value=>this.protocolArgumentClass(value))).size>1){
+                            const parts=this.protocolArgumentPartition(argv[0]!),callee=this.newCell();this.publish(callee,atom);
+                            for(const part of [parts.regexps,parts.objects,parts.primitives])this.invoke(node,callee,invocation.receiver,[{cell:part,spread:false},...argv.slice(1).map(cell=>({cell,spread:false}))],result);
+                            continue;
+                        }
                         if(regexpMember&&argv?.length&&argv[0]!.values.nonempty&&[...argv[0]!.values].every(atom=>atom.tag==="abrupt"||atom.tag==="pending-source"||!!this.regexpOwnerData(atom))){
                             const [text]=this.convertList([invocation.receiver],node,"text");
                             if(member.endsWith(":replaceAll")&&handler)this.publish(handler,this.nativeException(node,"TypeError"));
@@ -13285,8 +13309,9 @@ class SourceValueFlow {
                         if(!argv&&protocolArgument)this.watch(rule,protocolArgument);
                         const protocolKinds=protocolArgument?this.primitiveKinds(protocolArgument):KIND_UNDEFINED;
                         if((regexpMember==="match"||regexpMember==="matchAll"||regexpMember==="search")&&(argv?!objectArgument:!!invocation.sequence&&!!protocolKinds&&!(protocolKinds&~KIND_PRIMITIVE))){
-                            if(pendingArgument||this.stringProtocolCalls.has(node))continue;
-                            this.stringProtocolCalls.add(node);
+                            const protocolKey=this.nodeKey(node)+":"+(protocolArgument?.id??"none");
+                            if(pendingArgument||this.stringProtocolCalls.has(protocolKey))continue;
+                            this.stringProtocolCalls.add(protocolKey);
                             if(receiverKinds&(KIND_UNDEFINED|KIND_NULL)){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
                             const [text]=this.convertList([invocation.receiver],node,"text"),omitted=this.newCell(),flags=this.newCell();
                             this.publish(omitted,this.primitive(undefined));this.publish(flags,regexpMember==="matchAll"?this.primitive("g"):this.primitive(undefined));
@@ -13343,8 +13368,9 @@ class SourceValueFlow {
                         // the argument are converted (ToString, RegExpCreate) and a new
                         // RegExp's native method runs. One model per call site.
                         if(regexpMember&&argv?.length&&[...argv[0]!.values].some(value=>!!this.ordinaryOwner(value)&&!this.regexpOwnerData(value))){
-                            if(this.stringProtocolCalls.has(node))continue;
-                            this.stringProtocolCalls.add(node);
+                            const protocolKey=this.nodeKey(node)+":"+argv[0]!.id;
+                            if(this.stringProtocolCalls.has(protocolKey))continue;
+                            this.stringProtocolCalls.add(protocolKey);
                             if(receiverKinds&(KIND_UNDEFINED|KIND_NULL)){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
                             const argument=argv[0]!,hook=this.property(argument,this.wellKnownSymbols.get(regexpMember)!,node);
                             const callee=this.newCell(),returned=this.newCell();
