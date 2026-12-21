@@ -4,21 +4,26 @@ import ts from 'typescript';
 import {sourceEvaluationInvocations} from '../../src/source-value-flow';
 
 /* A higher-order function (one that calls its own parameter, as
- * `compareIf(a, b, test, compare)` does, or passes it on to a call, as a
- * wrapper forwarding a callback does) replays the calls in its body for
+ * `compareIf(a, b, test, compare)` does, or passes it in a callback position
+ * of another higher-order function, as a wrapper forwarding a callback does)
+ * replays the calls in its body for
  * each invocation, with that invocation's callee and arguments, and an
  * argument read under a call of a parameter predicate (`test(a) ? f(a) : …`)
- * is narrowed by the predicates that invocation passes. Its shared body
- * invokes those calls only once some activation cannot replay (a
- * construction, an escape to native or unknown code, a recursive replay), so
- * a callback's parameters are bound from the values its own callers pass,
- * not from every caller of the higher-order function.
+ * is narrowed by the predicates that invocation passes. A replay nested in
+ * a replay of the same function (direct or mutual recursion) selects the
+ * function's context for the callback values it passes, shared by every
+ * such replay with the same callbacks. Its shared body invokes those calls
+ * only once some activation cannot replay (a construction, an escape to
+ * native or unknown code), so a callback's parameters are bound from the
+ * values its own callers pass, not from every caller of the higher-order
+ * function.
  *
- * Generated predicate/callback pairs through wrapper chains of varying depth
- * are checked against the Node 26 reference for soundness and for exact
- * choices; recursive, `.call` and native-callback activations (which lift
- * the shared body) are checked for soundness; a 64-deep wrapper chain is
- * analysed in bounded time. */
+ * Generated predicate/callback pairs through wrapper chains of varying
+ * depth, through a self-recursive wrapper and through a mutually recursive
+ * pair are checked against the Node 26 reference for exact choices;
+ * `.call` and native-callback activations (which lift the shared body) are
+ * checked for soundness; a 64-deep wrapper chain is analysed in bounded
+ * time. */
 
 function proposed(source:string):(readonly string[]|null)[] {
  const name='source.js',options={allowJs:true,noLib:true,target:ts.ScriptTarget.ESNext},host=ts.createCompilerHost(options);
@@ -43,15 +48,17 @@ const pairs=[
  {value:'7',predicate:'function isNum(v){return typeof v==="number";}',name:'isNum',callback:'function fn(n){return typeof n==="number"?n+";":"bad;";}',callee:'fn'},
  {value:'function(){return "f;";}',predicate:'const isFn=v=>typeof v==="function";',name:'isFn',callback:'function ff(g){return typeof g==="function"?g():"bad;";}',callee:'ff'},
 ];
-type Shape='chain'|'recursive'|'call'|'native';
+type Shape='chain'|'recursive'|'mutual'|'call'|'native';
 function program(depth:number,order:readonly number[],shape:Shape):string {
  const wrappers=[`function w0(a,test,f){return test(a)?f(a):"n;";}`];
  for(let level=1;level<=depth;level++)wrappers.push(shape==='recursive'&&level===depth
   ?`function w${level}(a,test,f,n){return n>0?w${level}(a,test,f,n-1):w${level-1}(a,test,f);}`
+  :shape==='mutual'&&level===depth
+  ?`function m${level}(a,test,f,n){return m${level}b(a,test,f,n);}function w${level}(a,test,f,n){return n>0?m${level}(a,test,f,n-1):w${level-1}(a,test,f);}function m${level}b(a,test,f,n){return w${level}(a,test,f,n);}`
   :`function w${level}(a,test,f){return w${level-1}(a,test,f);}`);
  const call=(pair:typeof pairs[number])=>{
   const args=`${pair.value},${pair.name},${pair.callee}`;
-  if(shape==='recursive')return `w${depth}(${args},2)`;
+  if(shape==='recursive'||shape==='mutual')return `w${depth}(${args},2)`;
   if(shape==='call')return `w${depth}.call(null,${args})`;
   if(shape==='native')return `Reflect.apply(w${depth},null,[${args}])`;
   return `w${depth}(${args})`;
@@ -59,14 +66,14 @@ function program(depth:number,order:readonly number[],shape:Shape):string {
  return [...pairs.map(pair=>pair.predicate+pair.callback),...wrappers,...order.map(index=>`eval(${call(pairs[index]!)});`)].join('\n');
 }
 
-test('higher-order calls through wrapper chains propose exactly each call\'s source, and lifted activations stay sound',()=>{
+test('higher-order calls through wrapper chains and recursion propose exactly each call\'s source, and lifted activations stay sound',()=>{
  const cases:{source:string;exact:boolean}[]=[];
  for(let seed=1;seed<=40;seed++){
   const random=rng(seed),depth=Math.floor(random()*4),count=1+Math.floor(random()*4);
   const order=Array.from({length:count},()=>Math.floor(random()*pairs.length));
   cases.push({source:program(depth,order,'chain'),exact:true});
-  const lifted:Shape[]=['recursive','call','native'];
-  cases.push({source:program(Math.max(depth,1),order,lifted[seed%3]!),exact:false});
+  cases.push({source:program(Math.max(depth,1),order,seed%2?'recursive':'mutual'),exact:true});
+  cases.push({source:program(Math.max(depth,1),order,seed%2?'call':'native'),exact:false});
  }
  const actuals=evaluated(cases.map(entry=>entry.source));
  for(const [index,{source,exact}] of cases.entries()){

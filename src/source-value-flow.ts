@@ -1518,6 +1518,12 @@ class SourceValueFlow {
     private readonly projectionSites=new Map<string,ts.Node>();
     /** A context call's shared result → the higher-order function whose body makes it. */
     private readonly contextResultOwners=new WeakMap<Cell,FunctionOwner>();
+    /** A higher-order function's callback parameter positions. */
+    private readonly callableParameterSets=new WeakMap<ts.Node,ReadonlySet<number>>();
+    /** Recursive replays' contexts, by function and callback values. */
+    private readonly keyedContexts=new Map<string,{readonly formals:ReadonlyMap<Cell,Cell>;readonly result:Cell}>();
+    private readonly atomKeys=new WeakMap<Atom,number>();
+    private nextAtomKey=0;
     private readonly nodeKeys=new WeakMap<ts.Node,number>();
     /** A stable per-analysis key for a node (positions repeat across files). */
     private nodeKey(node:ts.Node):number {let key=this.nodeKeys.get(node);if(key===undefined){key=this.nextNodeKey++;this.nodeKeys.set(node,key);}return key;}
@@ -2047,16 +2053,18 @@ class SourceValueFlow {
     }
     /** The calls in a higher-order function's own body (not in nested
      * functions): an ordinary function, function expression or arrow that
-     * calls one of its own simple, unwritten parameters or passes one to a
-     * higher-order function a callee binding names (a wrapper forwarding a
-     * callback), with no direct
-     * eval, `with` or sloppy `arguments` in its scope. Each invocation that
+     * calls one of its own simple, unwritten parameters (a callback) or
+     * passes one in a callback position of a higher-order function a callee
+     * binding names (a wrapper forwarding a callback), with no direct eval,
+     * `with` or sloppy `arguments` in its scope. Each invocation that
      * can replay (a direct call with its actual List, not a construction or
      * an escape) replays every such call under its return projection, so the
      * callee, receiver and arguments are that invocation's (`test` and
      * `compare` are what this call of `compareIf(a, b, test, compare)`
-     * passed, `a` narrowed by `test(a)`); the shared body invokes them only
-     * once some activation cannot replay (the function is lifted), so a
+     * passed, `a` narrowed by `test(a)`); a replay nested in a replay of the
+     * same function selects its callbacks' context (keyedContext); the
+     * shared body invokes them only once some activation cannot replay (the
+     * function is lifted), so a
      * callee's parameters are not bound from the union of every caller's
      * values. null: not a higher-order function. */
     private contextCalls(owner:FunctionOwner):readonly ts.CallExpression[]|null {
@@ -2065,44 +2073,72 @@ class SourceValueFlow {
     }
     private contextCallsOf(definition:ts.Node):readonly ts.CallExpression[]|null {
         if(this.contextCallSets.has(definition))return this.contextCallSets.get(definition)!;
-        // A definition on the resolution path (mutual forwarding) is not yet
-        // known to be higher-order.
-        this.contextCallSets.set(definition,null);
-        let result:ts.CallExpression[]|null=null;
-        if((ts.isFunctionDeclaration(definition)||ts.isFunctionExpression(definition)||ts.isArrowFunction(definition))&&!definition.asteriskToken&&
-            !definition.modifiers?.some(modifier=>modifier.kind===ts.SyntaxKind.AsyncKeyword)&&definition.body&&!this.scopeBlocked(definition)){
-            const calls:ts.CallExpression[]=[];let higher=false;
-            const parameters=new Set(definition.parameters.filter(parameter=>ts.isIdentifier(parameter.name)&&!parameter.dotDotDotToken).map(parameter=>this.bindingSymbol(parameter.name as ts.Identifier)).filter((symbol):symbol is ts.Symbol=>!!symbol&&!(this.bindingWriteSites.get(symbol)?.size)));
-            const parameter=(expression:ts.Expression):boolean=>{const value=unwrap(expression);if(!ts.isIdentifier(value))return false;const symbol=this.bindingSymbol(value);return !!symbol&&parameters.has(symbol);};
-            const visit=(node:ts.Node):void=>{
-                if(node!==definition&&(functionNode(node)||ts.isClassLike(node)))return;
-                if(ts.isCallExpression(node)){
-                    const target=unwrap(node.expression);
-                    if(target.kind!==ts.SyntaxKind.SuperKeyword&&target.kind!==ts.SyntaxKind.ImportKeyword&&!(ts.isIdentifier(target)&&(target.text==="eval"||this.withBindingObjects(target).length))){
-                        calls.push(node);
-                        // A parameter it calls makes it higher-order, and so
-                        // does a parameter it passes to a higher-order
-                        // function its callee names (a wrapper forwarding a
-                        // callback).
-                        if(parameter(target)||node.arguments.some(argument=>!ts.isSpreadElement(argument)&&parameter(argument))&&this.namedHigherOrder(target))higher=true;
+        // The definitions it names as callees, transitively, decide together
+        // which parameters are callbacks (a wrapper forwarding to a wrapper,
+        // or a mutually recursive pair): a least fixpoint over their shapes.
+        const shapes=new Map<ts.Node,ReturnType<SourceValueFlow["contextShape"]>>(),pending=[definition];
+        while(pending.length){
+            const next=pending.pop()!;if(shapes.has(next)||this.contextCallSets.has(next))continue;
+            const shape=this.contextShape(next);shapes.set(next,shape);
+            if(shape)for(const forward of shape.forwards)pending.push(forward.definition);
+        }
+        const callable=(node:ts.Node):ReadonlySet<number>|undefined=>this.contextCallSets.has(node)?this.callableParameterSets.get(node):shapes.get(node)?.callable;
+        for(let changed=true;changed;){
+            changed=false;
+            for(const shape of shapes.values())if(shape)for(const forward of shape.forwards){
+                const positions=callable(forward.definition);if(!positions)continue;
+                for(const [position,index] of forward.arguments)if(positions.has(position)&&!shape.callable.has(index)){shape.callable.add(index);changed=true;}
+            }
+        }
+        for(const [node,shape] of shapes){
+            const result=shape&&shape.callable.size?shape.calls:null;
+            this.contextCallSets.set(node,result);if(result)this.callableParameterSets.set(node,shape!.callable);
+        }
+        return this.contextCallSets.get(definition)!;
+    }
+    /** A function's calls in its own body, the parameters it calls, and the
+     * parameters it passes to callees that unwritten bindings name (by
+     * argument position); null for a definition that cannot replay. */
+    private contextShape(definition:ts.Node):{readonly calls:ts.CallExpression[];readonly callable:Set<number>;readonly forwards:{readonly definition:ts.Node;readonly arguments:readonly (readonly [number,number])[]}[]}|null {
+        if(!(ts.isFunctionDeclaration(definition)||ts.isFunctionExpression(definition)||ts.isArrowFunction(definition))||definition.asteriskToken||
+            definition.modifiers?.some(modifier=>modifier.kind===ts.SyntaxKind.AsyncKeyword)||!definition.body||this.scopeBlocked(definition))return null;
+        const calls:ts.CallExpression[]=[],callable=new Set<number>(),forwards:{definition:ts.Node;arguments:(readonly [number,number])[]}[]=[];
+        const parameters=new Map<ts.Symbol,number>();
+        for(const [index,declaration] of definition.parameters.entries())if(ts.isIdentifier(declaration.name)&&!declaration.dotDotDotToken){
+            const symbol=this.bindingSymbol(declaration.name);if(symbol&&!this.bindingWriteSites.get(symbol)?.size)parameters.set(symbol,index);
+        }
+        const parameter=(expression:ts.Expression):number|undefined=>{const value=unwrap(expression);if(!ts.isIdentifier(value))return undefined;const symbol=this.bindingSymbol(value);return symbol?parameters.get(symbol):undefined;};
+        const visit=(node:ts.Node):void=>{
+            if(node!==definition&&(functionNode(node)||ts.isClassLike(node)))return;
+            if(ts.isCallExpression(node)){
+                const target=unwrap(node.expression);
+                if(target.kind!==ts.SyntaxKind.SuperKeyword&&target.kind!==ts.SyntaxKind.ImportKeyword&&!(ts.isIdentifier(target)&&(target.text==="eval"||this.withBindingObjects(target).length))){
+                    calls.push(node);
+                    // A parameter it calls is a callback, and so is one it
+                    // passes in a callback position of a named higher-order
+                    // function (a wrapper forwarding a callback).
+                    const called=parameter(target);if(called!==undefined)callable.add(called);
+                    const named=this.namedDefinition(target);
+                    if(named){
+                        const passed:(readonly [number,number])[]=[];
+                        for(const [position,argument] of node.arguments.entries()){if(ts.isSpreadElement(argument))break;const index=parameter(argument);if(index!==undefined)passed.push([position,index]);}
+                        if(passed.length)forwards.push({definition:named,arguments:passed});
                     }
                 }
-                ts.forEachChild(node,visit);
-            };
-            ts.forEachChild(definition,visit);
-            if(higher)result=calls;
-        }
-        this.contextCallSets.set(definition,result);return result;
+            }
+            ts.forEachChild(node,visit);
+        };
+        ts.forEachChild(definition,visit);
+        return {calls,callable,forwards};
     }
-    /** A callee an unwritten binding names (a function declaration or a
-     * const function or arrow) that is itself higher-order. */
-    private namedHigherOrder(target:ts.Expression):boolean {
-        if(!ts.isIdentifier(target))return false;
-        const symbol=this.bindingSymbol(target);if(!symbol||this.bindingWriteSites.get(symbol)?.size)return false;
-        const declaration=symbol.valueDeclaration;if(!declaration)return false;
-        const definition=ts.isFunctionDeclaration(declaration)?declaration:
+    /** The function an unwritten binding names: a function declaration, or a
+     * const function expression or arrow. */
+    private namedDefinition(target:ts.Expression):ts.Node|undefined {
+        if(!ts.isIdentifier(target))return undefined;
+        const symbol=this.bindingSymbol(target);if(!symbol||this.bindingWriteSites.get(symbol)?.size)return undefined;
+        const declaration=symbol.valueDeclaration;if(!declaration)return undefined;
+        return ts.isFunctionDeclaration(declaration)?declaration:
             ts.isVariableDeclaration(declaration)&&ts.isVariableDeclarationList(declaration.parent)&&declaration.parent.flags&ts.NodeFlags.Const&&declaration.initializer&&(ts.isFunctionExpression(unwrap(declaration.initializer))||ts.isArrowFunction(unwrap(declaration.initializer)))?unwrap(declaration.initializer):undefined;
-        return !!definition&&!!this.contextCallsOf(definition);
     }
     /** A direct eval, a `with` or sloppy `arguments` in a function's scope. */
     private scopeBlocked(definition:ts.Node):boolean {
@@ -2157,25 +2193,63 @@ class SourceValueFlow {
         }});
     }
     /** Replay a higher-order function's context calls for one invocation,
-     * or lift it where the invocation cannot replay. */
+     * or lift it where the invocation cannot replay. true: a recursive
+     * replay, whose result keyedContext gives. */
     private replayContextCalls(owner:FunctionOwner,formals:ReadonlyMap<Cell,Cell>,replayable:boolean,site:ts.Node):boolean {
         const calls=this.contextCalls(owner);if(!calls)return false;
         const chain=new Set<FunctionOwner>();
         for(const actual of formals.values())for(const member of this.contextChains.get(actual)??[])chain.add(member);
+        if(!replayable||!formals.size){this.liftContext(owner);return false;}
         // A replay inside a replay of the same function would nest without
-        // bound (a recursive higher-order function): its shared body binds,
-        // and the caller takes the shared return (true).
-        const recursive=chain.has(owner);
-        if(!replayable||recursive||!formals.size){this.liftContext(owner);return recursive;}
+        // bound (a recursive higher-order function): the caller binds it to
+        // the context of its callback values instead (keyedContext).
+        if(chain.has(owner))return true;
         chain.add(owner);
-        const key=owner.returns.id+":"+[...formals].map(([formal,input])=>formal.id+"="+input.id).join(",");
-        if(this.projectionChains.has(key))return false;
-        this.projectionChains.set(key,chain);this.projectionSites.set(key,site);
-        const project=this.projector(owner.returns,formals);if(!project)return false;
-        const outer=this.currentContextChain,outerSite=this.currentContextSite;this.currentContextChain=chain;this.currentContextSite=site;
-        try{for(const call of calls){const shared=this.cell(call);this.contextCallTransform(call,shared,owner);this.copy(project(shared),shared);}}
-        finally{this.currentContextChain=outer;this.currentContextSite=outerSite;}
+        this.registerContext(owner,formals,chain,site);
         return false;
+    }
+    /** Make the projection of `owner`'s return under `formals` a context:
+     * its context calls replay with that projection's inputs. */
+    private registerContext(owner:FunctionOwner,formals:ReadonlyMap<Cell,Cell>,chain:ReadonlySet<FunctionOwner>,site:ts.Node):void {
+        const key=owner.returns.id+":"+[...formals].map(([formal,input])=>formal.id+"="+input.id).join(",");
+        if(this.projectionChains.has(key))return;
+        this.projectionChains.set(key,chain);this.projectionSites.set(key,site);
+        const project=this.projector(owner.returns,formals);if(!project)return;
+        const outer=this.currentContextChain,outerSite=this.currentContextSite;this.currentContextChain=chain;this.currentContextSite=site;
+        try{for(const call of this.contextCalls(owner)!){const shared=this.cell(call);this.contextCallTransform(call,shared,owner);this.copy(project(shared),shared);}}
+        finally{this.currentContextChain=outer;this.currentContextSite=outerSite;}
+    }
+    /** A recursive replay's result: each set of values its callback
+     * parameters hold selects one context of the function (made once per
+     * function and set), whose formals take those values and, merged, the
+     * other actuals of every invocation that selects it. Callback values are
+     * finitely many, so recursion through the function reuses its contexts
+     * instead of nesting new ones, and each context invokes only the
+     * callbacks it was selected by. The set is read as it grows; a grown set
+     * selects another context, and the result joins every one selected. Its
+     * replays' origins are the function's own activations' (the context is
+     * shared by every invocation that selects it). */
+    private keyedContext(owner:FunctionOwner,formals:ReadonlyMap<Cell,Cell>,node:ts.Node,result:Cell):void {
+        const definition=owner.node!,callable=this.callableParameterSets.get(definition)!;
+        const callbacks=new Set<Cell>();
+        for(const [index,declaration] of definition.parameters.entries())if(callable.has(index)&&ts.isIdentifier(declaration.name)){const formal=this.binding(declaration.name);if(formals.has(formal))callbacks.add(formal);}
+        const watched=[...formals].filter(([formal])=>callbacks.has(formal)).map(([,actual])=>actual),selected=new Set<string>();
+        const atomKey=(atom:Atom):number=>{let key=this.atomKeys.get(atom);if(key===undefined){key=this.nextAtomKey++;this.atomKeys.set(atom,key);}return key;};
+        this.rule(watched,()=>{
+            const key=owner.returns.id+"#"+watched.map(actual=>[...actual.values].map(atomKey).sort((left,right)=>left-right).join(".")).join("|");
+            if(selected.has(key))return;selected.add(key);
+            let context=this.keyedContexts.get(key);
+            if(!context){
+                const chain=new Set([owner]),outer=this.currentContextChain;this.currentContextChain=chain;
+                const contextFormals=new Map<Cell,Cell>();
+                try{for(const [formal,actual] of formals){const cell=this.newCell();contextFormals.set(formal,cell);if(callbacks.has(formal))for(const atom of actual.values)this.publish(cell,atom);}}
+                finally{this.currentContextChain=outer;}
+                this.registerContext(owner,contextFormals,chain,(definition as ts.FunctionLikeDeclaration).body!);
+                context={formals:contextFormals,result:this.projectReturn(owner.returns,contextFormals)};this.keyedContexts.set(key,context);
+            }
+            for(const [formal,actual] of formals)if(!callbacks.has(formal))this.copy(actual,context.formals.get(formal)!);
+            this.copyRead(context.result,result,node);
+        });
     }
     /** Return copy graphs retain actual formal inputs independently of other
      * invocations. Local writes and derived facts stay conservative; the
@@ -13840,9 +13914,9 @@ class SourceValueFlow {
                         let projectionFormals:ReadonlyMap<Cell,Cell>=!this.escapedInvocationOrigins.has(node)?actualFormals:
                             this.nativeEscapeInvocations.has(node)&&atom.owner.kind==="ordinary"?this.nativeEscapeFormals(atom.owner,actualFormals):new Map();
                         // A replay nested in a replay of the same function
-                        // takes the shared return: projecting it would replay
-                        // its own recursive call again with fresh cells.
-                        if(this.replayContextCalls(atom.owner,actualFormals,projectionFormals===actualFormals&&!invocation.construct,site??node))projectionFormals=new Map();
+                        // takes its callbacks' context: projecting it would
+                        // replay its own recursive call again with fresh cells.
+                        const keyed=this.replayContextCalls(atom.owner,actualFormals,projectionFormals===actualFormals&&!invocation.construct,site??node);
                         if (atom.owner.kind.includes("generator")) this.copy(this.generatorInstance(atom.owner,projectionFormals,node),result);
                         else if (atom.owner.kind === "async") {
                             // Async return resolution runs in the callee activation, which
@@ -13866,7 +13940,8 @@ class SourceValueFlow {
                             // opaque value. Capture with the same ordering
                             // proof used for location reads; dynamic callers
                             // keep the complete conservative union.
-                            } else this.copyRead(this.projectReturn(atom.owner.returns,projectionFormals), result!,node);
+                            } else if(keyed)this.keyedContext(atom.owner,actualFormals,node,result!);
+                            else this.copyRead(this.projectReturn(atom.owner.returns,projectionFormals), result!,node);
                             const handler = this.exceptionHandlers.get(node);
                             if (handler) this.copy(atom.owner.throws, handler);
                         }
