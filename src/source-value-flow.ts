@@ -13349,14 +13349,20 @@ class SourceValueFlow {
                                             // (22.1.3.13, .14, .23), as for a non-Object argument.
                                             const [text]=this.convertList([invocation.receiver],node,"text"),flags=this.newCell();
                                             this.publish(flags,regexpMember==="matchAll"?this.primitive("g"):this.primitive(undefined));
+                                            // Those conversions and the new RegExp's method are
+                                            // modelled: nothing escapes to unknown code.
                                             const rx=this.regexpConstruct(argument,flags,node,false),method=this.property(rx,this.wellKnownSymbols.get(regexpMember)!,node);
                                             this.invoke(node,method,rx,[{cell:text!,spread:false}],result);
+                                            continue;
                                         }else this.publish(result,this.unknown);
                                         if(handler)this.publish(handler,this.nativeException(node));
                                         this.onActive(node,()=>{for(const actual of [invocation.receiver,...argv])this.escapeCallableArgument(actual,node);});
-                                    }else if(value.tag==="function"||value.tag==="bound")this.publish(callee,value);
+                                    }else if(value.tag==="function"||value.tag==="bound"||value.tag==="operation"||value.tag==="builtin"&&value.normalResult!=="not-callable"||value.tag==="intrinsic"&&(value.domain==="constructor"||value.domain==="prototype"&&value.kind==="ordinary")||this.ordinaryOwner(value)?.proxy?.callable)this.publish(callee,value);
                                     else if(value.tag==="abrupt"||value.tag==="pending-source")this.publish(result,value);
-                                    else{this.publish(result,this.unknown);this.activateOpaqueEffect(node);if(handler)this.publish(handler,this.unknown);}
+                                    else if(value.tag==="unknown"||value.tag==="opaque-object"||this.ordinaryOwner(value)?.proxy){this.publish(result,this.unknown);this.activateOpaqueEffect(node);if(handler)this.publish(handler,this.unknown);}
+                                    // GetMethod (7.3.11): a method that is neither undefined,
+                                    // null nor callable is a TypeError, before O is converted.
+                                    else{this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
                                 }
                             });
                             continue;

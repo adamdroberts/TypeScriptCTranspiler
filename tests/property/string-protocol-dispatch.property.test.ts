@@ -58,7 +58,11 @@ import {nodeReferenceSync} from './node-reference';
  * whose exec is the program's set its lastIndex to +0 and back or past an
  * empty match, call exec with the String and read the result's index or "0"
  * (listed); a String method whose Object argument has no @@-method invokes a
- * new RegExp's @@-method, which the program may replace (listed). Object.keys
+ * new RegExp's @@-method, which the program may replace (listed); an
+ * undefined or null @@-method is no method (exact unless the converted
+ * argument or the replaced method writes), and any other non-callable one
+ * throws a TypeError before the argument is converted (GetMethod, 7.3.11:
+ * its toString never runs). Object.keys
  * of an array lists its elements' keys as index Strings, so a computed read
  * by them reads no other key (exact). A Math method's result is a Number even while
  * its operand is fed back through a loop (exact); a computed write whose key
@@ -158,6 +162,10 @@ const shapes:Record<string,{source:string;exact:string[]|null}>={
  genericSearchSetter:{source:`var w='1';var o={get lastIndex(){return 3},set lastIndex(v){if(v===0)w='2'},exec(){return null}};RegExp.prototype[Symbol.search].call(o,'a');${P}`,exact:["print('1')","print('2')"]},
  genericMatchExec:{source:`var w='1';var o={flags:'',lastIndex:0,exec(s){w=s;return null}};RegExp.prototype[Symbol.match].call(o,'3');${P}`,exact:["print('1')","print('3')"]},
  stringHooklessSearch:{source:`var w='1';RegExp.prototype[Symbol.search]=function(s){w=s;return 0};'4'.search({toString(){return 'x'}});${P}`,exact:["print('1')","print('4')"]},
+ nullishHook:{source:`var w='1';"ab".match({[Symbol.match]:undefined,toString(){return 'a'}});"ab".search({[Symbol.search]:null,toString(){return 'b'}});${P}`,exact:["print('1')"]},
+ nullishHookConverts:{source:`var w='1';"ab".search({[Symbol.search]:null,toString(){w='2';return 'b'}});${P}`,exact:["print('1')","print('2')"]},
+ nullishHookReplaced:{source:`var w='1';RegExp.prototype[Symbol.match]=function(s){w=s;return null};"5".match({[Symbol.match]:undefined});${P}`,exact:["print('1')","print('5')"]},
+ nonCallableHook:{source:`var w='1';try{"ab".match({[Symbol.match]:1,toString(){w='2';return ''}})}catch(e){w+='T'}${P}`,exact:["print('1')","print('1T')"]},
  keysIndexDomain:{source:`var w='1';var o={k:{toString(){w='2';return ''}}};var m='ab'.match(/a/);var ks=Object.keys(m);var t=''+o[ks[0]];${P}`,exact:["print('1')"]},
  mathFeedback:{source:`var w='1';var s=7;for(var i=0;i<48;i++){s=(Math.imul(s,1664525)+1013904223)>>>0;}w=typeof s;${P}`,exact:["print('number')"]},
  conditionalKey:{source:`var w='1';var o={};o[print.length>=0?'j':'k']=1;w=String(o.k);${P}`,exact:["print('1')","print('undefined')"]},
@@ -198,6 +206,9 @@ test('String prototype methods dispatch to their argument protocol, sound agains
  expect(observed[names.indexOf('conditionalKey')]).toEqual(["print('undefined')"]);
  expect(observed[names.indexOf('genericMatchExec')]).toEqual(["print('3')"]);
  expect(observed[names.indexOf('stringHooklessSearch')]).toEqual(["print('4')"]);
+ expect(observed[names.indexOf('nullishHookConverts')]).toEqual(["print('2')"]);
+ expect(observed[names.indexOf('nullishHookReplaced')]).toEqual(["print('5')"]);
+ expect(observed[names.indexOf('nonCallableHook')]).toEqual(["print('1T')"]);
  for(const name of ['prototypeWriteConversion','prototypeWriteLater'])expect({name,observed:observed[names.indexOf(name)]}).toEqual({name,observed:["print('2')"]});
  expect(observed[names.indexOf('typeofExcludedRewritten')]).toEqual(["print('3')"]);
  expect(observed[names.indexOf('nativeThrown')]).toEqual(["print('string')"]);
