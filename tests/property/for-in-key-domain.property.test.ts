@@ -10,7 +10,9 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * %Array.prototype% add only what the program defines on them enumerably. A
  * key that may have been deleted, or whose enumerability is not decided, is
  * still listed (a sound superset), and an undefined or null expression
- * enumerates nothing.
+ * enumerates nothing. A function or class enumerates only its program-defined
+ * enumerable keys (its static fields, not its methods or accessors), and
+ * %Function.prototype% only what the program defines on it.
  *
  * Generated objects (literals, arrays, strings, Object.create chains up to
  * four deep, non-enumerable properties from Object.defineProperty, writes to
@@ -73,6 +75,41 @@ test('for-in keys are the enumerable keys along the prototype chain',()=>{
   const listed=choices[0]===null?null:[...choices[0]!].sort();
   expect({source,sound:listed===null||seen.every(key=>listed.includes(key))}).toEqual({source,sound:true});
   if(exact)expect({source,listed}).toEqual({source,listed:seen});
+ }
+},600_000);
+
+// Functions and classes: a function's own keys are its program-defined
+// properties (length, name and prototype are non-enumerable), %Function.prototype%
+// adds only what the program defines on it, and a class's methods, accessors
+// and static methods are non-enumerable while its static fields are
+// enumerable (ES2026 10.2.5, 10.2.8, 15.7.14).
+function callableProgram(random:()=>number):string {
+ const pick=<T,>(items:readonly T[]):T=>items[Math.floor(random()*items.length)]!;
+ const lines:string[]=[];
+ if(random()<0.3)lines.push(`Function.prototype.${pick(['fa','fb'])}=1;`);
+ const kind=pick(['declaration','expression','generator','arrow','class','native']);
+ if(kind==='declaration')lines.push('function o(){}');
+ else if(kind==='expression')lines.push('var o=function(){};');
+ else if(kind==='generator')lines.push('var o=function*(){};');
+ else if(kind==='arrow')lines.push('var o=()=>1;');
+ else if(kind==='native')lines.push(`var o=${pick(['Object.keys','Math.max','Array.prototype.map'])};`);
+ else {
+  const members=[pick(['m(){}','get g(){return 1}','set g(v){}']),pick(['static s=1;','static t(){}','static get u(){return 1}','']),pick(['n(){}',''])];
+  lines.push(`class o{${members.join(' ')}}`);
+  if(random()<0.5)lines.push('for(var q in o.prototype)eval(q);');
+ }
+ if(kind!=='native'&&random()<0.5)lines.push(`o.${pick(['a','b'])}=1;`);
+ lines.push('for(var k in o)eval(k);');
+ return lines.join('\n');
+}
+
+test('for-in over functions and classes lists their enumerable keys exactly',()=>{
+ const sources=Array.from({length:120},(_,seed)=>callableProgram(rng((seed+1)*2654435761)));
+ const actuals=evaluated(sources);
+ for(const [index,source] of sources.entries()){
+  const choices=proposed(source),seen=[...new Set(actuals[index]!.filter((value):value is string=>typeof value==='string'))].sort();
+  const listed=[...new Set(choices.flatMap(choice=>choice===null?['<unknown>']:[...choice]))].sort();
+  expect({source,listed}).toEqual({source,listed:seen});
  }
 },600_000);
 

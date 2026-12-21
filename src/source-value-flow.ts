@@ -5277,7 +5277,7 @@ class SourceValueFlow {
         if(context&&(ts.isGetAccessorDeclaration(context)||ts.isSetAccessorDeclaration(context)))this.copy(value,accessor[kind]);
         else this.copyWrite(value,accessor[kind],context);
         if(key===null)this.recordUnknownProperty(owner,"define",context,keys);
-        else {if(context&&(ts.isGetAccessorDeclaration(context)||ts.isSetAccessorDeclaration(context))){const location=this.ownPresence(owner,key);location.initial=true;this.publish(location.enumerable,this.primitive(true));}this.publish(this.presence(owner,key),this.primitive(true));}
+        else {if(context&&(ts.isGetAccessorDeclaration(context)||ts.isSetAccessorDeclaration(context))){const location=this.ownPresence(owner,key);location.initial=true;this.publish(location.enumerable,this.primitive(!ts.isClassLike(context.parent)));}this.publish(this.presence(owner,key),this.primitive(true));}
         if (typeof key === "symbol" && this.freshSymbols.has(key)) this.publish(this.presence(owner,key),this.primitive(false));
     }
     /** The "__proto__" setter an unknown-key [[Set]] may select: the intrinsic
@@ -7127,9 +7127,6 @@ class SourceValueFlow {
     }
     private readonly forInKeyCells=new Map<ts.Node,Cell>();
     private readonly ownKeyElements=new WeakMap<Cell,Cell>();
-    /** Whether every unknown-key definition of the owner has a numeric key
-     * domain (canonical numeric Strings only) and no accessor has an unknown
-     * key. */
     private primitiveTextAtom(atom:Atom):boolean {return atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation";}
     /** A String method's argument split into its RegExp values, its other
      * Object values (abrupt and pending marks included) and its primitives,
@@ -7142,6 +7139,9 @@ class SourceValueFlow {
         this.rule([argument],()=>{for(const atom of argument.values){const kind=this.protocolArgumentClass(atom);this.publish(kind==="primitive"?created.primitives:kind==="regexp"?created.regexps:created.objects,atom);}});
         return parts;
     }
+    /** Whether every unknown-key definition of the owner has a numeric key
+     * domain (canonical numeric Strings only) and no accessor has an unknown
+     * key. */
     private numericUnknownKeys(owner:ObjectOwner,rule:Rule):boolean {
         if(owner.accessors.has(null))return false;
         const record=this.unknownPropertyLocations.get(owner);if(!record)return false;
@@ -10471,7 +10471,7 @@ class SourceValueFlow {
             let owner=this.intrinsicOwners.get(atom);
             if(!owner){
                 const prototype=this.newCell();this.publish(prototype,this.intrinsic("prototype","ordinary",atom.tag==="operation"?atom.realm:this.currentRealm));
-                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype};this.intrinsicOwners.set(atom,owner);
+                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");
                 const frozen=atom.tag==="operation"&&atom.operation==="throw-type-error";
                 if(!frozen)this.copy(this.opaqueMutation,owner.shape);
                 const text=this.newCell(),length=this.newCell();this.publish(text,this.primitive(nativeMethod.name));this.publish(length,this.primitive(nativeMethod.length));this.defineField(owner,"name",text,false);this.defineField(owner,"length",length,false);
@@ -10480,47 +10480,47 @@ class SourceValueFlow {
             return owner;
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("callback-timer:")){
-            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);const spelling=atom.operation.slice("callback-timer:".length),descriptor=runtimeCallbackTimerDescriptors.get(spelling)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(spelling));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);}return owner;
+            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);const spelling=atom.operation.slice("callback-timer:".length),descriptor=runtimeCallbackTimerDescriptors.get(spelling)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(spelling));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);}return owner;
         }
         if(atom.tag === "bound")return atom.fields;
         if(atom.tag === "builtin")return atom.fields;
         if(atom.tag==="operation"&&atom.operation.startsWith("atomics-member:")){
-            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const operation=atom.operation.slice("atomics-member:".length),descriptor=runtimeAtomicsMethods.get(operation)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(operation));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&(atom.operation.startsWith("iterator-helper:")||atom.operation.startsWith("wrap-iterator:")||atom.operation==="regexp-string-iterator-next"||atom.operation==="string-iterator"||atom.operation==="string-iterator-next"||atom.operation==="iterator-helper-next"||atom.operation==="iterator-helper-return")){
-            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const member=atom.operation==="string-iterator"?"[Symbol.iterator]":atom.operation==="iterator-helper-return"?"return":atom.operation==="regexp-string-iterator-next"||atom.operation==="string-iterator-next"||atom.operation==="iterator-helper-next"?"next":atom.operation.slice(atom.operation.indexOf(":")+1),name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(member));this.publish(length,this.primitive(member==="from"?1:runtimeIteratorMethodLengths.get(member)??0));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("math-member:")){
-            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const operation=atom.operation.slice("math-member:".length),descriptor=runtimeMathMethods.get(operation)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(operation));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("primitive-member:")){
-            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const member=atom.operation.slice("primitive-member:".length),name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(member.slice(member.indexOf(":")+1)));this.publish(length,this.primitive(PRIMITIVE_MEMBER_LENGTHS.get(member)!));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&(atom.operation.startsWith("regexp-flag:")||atom.operation.startsWith("regexp-member:"))){
             let owner=this.intrinsicOwners.get(atom);if(!owner){
-                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const member=atom.operation.slice(atom.operation.indexOf(":")+1),flag=atom.operation.startsWith("regexp-flag:"),method=REGEXP_METHODS.get(member);
                 const name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(flag?`get ${member}`:method?.symbol?`[Symbol.${member}]`:member));this.publish(length,this.primitive(flag?0:method?.length??0));
                 this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("set-composition:")){
-            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+            let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const name=this.newCell(),length=this.newCell(),operation=atom.operation.slice("set-composition:".length);this.publish(name,this.primitive([...runtimeSetCompositionMethods].find(([,value])=>value===operation)![0]));this.publish(length,this.primitive(1));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&(jsonOperations.has(atom.operation as JSONSourceOperation)||atom.operation==="util-format"||atom.operation==="error-brand"||atom.operation==="array-brand"||atom.operation==="array-from")) {
             let owner=this.intrinsicOwners.get(atom);
             if(!owner) {
-                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);
+                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");
                 this.copy(this.opaqueMutation,owner.shape);
                 const descriptor=atom.operation==="util-format"?{name:"format",length:1}:atom.operation==="error-brand"?{name:"isError",length:1}:atom.operation==="array-brand"?{name:"isArray",length:1}:atom.operation==="array-from"?{name:"from",length:1}:jsonOperations.get(atom.operation as JSONSourceOperation)!,name=this.newCell(),length=this.newCell();
                 this.publish(name,this.primitive(descriptor.name));this.publish(length,this.primitive(descriptor.length));
@@ -10530,7 +10530,7 @@ class SourceValueFlow {
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("generator-member:")){
             let owner=this.intrinsicOwners.get(atom);if(!owner){
-                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const completion=atom.operation.split(":")[2],entry=[...runtimeGeneratorMethods].find(([,entry])=>entry.completion===completion)!;
                 const name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(entry[0]));this.publish(length,this.primitive(entry[1].length));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
@@ -10538,7 +10538,7 @@ class SourceValueFlow {
         if(atom.tag === "operation" && (atom.operation==="agent-start"||atom.operation.startsWith("agent-member:"))){
             let owner=this.intrinsicOwners.get(atom);
             if(!owner){
-                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);
+                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");
                 const name=atom.operation==="agent-start"?"start":atom.operation.slice("agent-member:".length),descriptor=test262AgentOperations.get(name)!;
                 const named=this.newCell(),length=this.newCell();this.publish(named,this.primitive(name));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",named,false);this.defineField(owner,"length",length,false);
             }
@@ -10548,7 +10548,7 @@ class SourceValueFlow {
             let owner=this.intrinsicOwners.get(atom);
             if(!owner){
                 const prototype=this.newCell();this.publish(prototype,this.intrinsic("prototype","ordinary",atom.realm));
-                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
+                owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");this.copy(this.opaqueMutation,owner.shape);
                 const name=this.newCell(),length=this.newCell();this.publish(name,this.unknownString);
                 const numeric=this.nonStringKinds(KIND_NUMBER);this.publish(length,numeric);
                 this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
@@ -10559,6 +10559,10 @@ class SourceValueFlow {
             let owner=this.intrinsicOwners.get(atom);
             if(!owner){
                 owner={fields:new Map(),accessors:new Map(),shape:this.newCell()};this.intrinsicOwners.set(atom,owner);
+                // Built-in function objects and these prototypes have ordinary
+                // own-property internal methods (ES2026 10.3, 27.3.3, 27.5.1):
+                // their own keys are exactly the fields defined here.
+                this.markPropertyAlgorithm(owner,"ordinary");
                 if(atom.domain==="prototype"){
                     if(atom.kind==="ordinary"){const name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(""));this.publish(length,this.primitive(0));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);}
                     if(atom.kind!=="ordinary"){const tag=this.newCell();this.publish(tag,this.primitive(runtimeDynamicFunctionDescriptors.get(atom.kind)!.name));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);}
@@ -10934,8 +10938,11 @@ class SourceValueFlow {
             const prototype: ObjectOwner = {fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.newCell()};
             this.sourceObjectOwners.add(prototype);this.markPropertyAlgorithm(prototype,"ordinary");
             const prototypeValue = this.field(owner.fields, "prototype");
-            this.publish(prototypeValue, {tag:"object",owner:prototype});this.ownPresence(owner.fields,"prototype").initial=true;this.publish(this.presence(owner.fields,"prototype"),this.primitive(true));
-            this.defineField(prototype,"constructor",this.cell(node));
+            // MakeConstructor and ClassDefinitionEvaluation (ES2026 10.2.5,
+            // 15.7.14): "prototype" and the prototype's "constructor" are
+            // non-enumerable.
+            this.publish(prototypeValue, {tag:"object",owner:prototype});const prototypePresence=this.ownPresence(owner.fields,"prototype");prototypePresence.initial=true;this.publish(prototypePresence.enumerable,this.primitive(false));this.publish(this.presence(owner.fields,"prototype"),this.primitive(true));
+            this.defineField(prototype,"constructor",this.cell(node),false);
             const heritage = node.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
             if (heritage) {
                 const base = this.cell(heritage.expression), parent = this.newCell();
@@ -10999,11 +11006,14 @@ class SourceValueFlow {
                 this.projectMemberKeys(member.name,member,key=>{
                     if(ts.isGetAccessorDeclaration(member)||ts.isSetAccessorDeclaration(member))this.defineAccessor(target,key,ts.isGetAccessorDeclaration(member)?"get":"set",decoratedValue(member,this.cell(member)),member);
                     else {
-                        if(ts.isMethodDeclaration(member))this.defineField(target,key,decoratedValue(member,this.cell(member)));
+                        // A class method is non-enumerable, a static field enumerable
+                        // (DefineMethodProperty, CreateDataPropertyOrThrow: ES2026
+                        // 10.2.8, 7.3.6).
+                        if(ts.isMethodDeclaration(member))this.defineField(target,key,decoratedValue(member,this.cell(member)),false);
                         if(isStatic&&ts.isPropertyDeclaration(member)){
                             const value=member.initializer?this.cell(member.initializer):this.newCell();
                             if(!member.initializer)this.publish(value,this.primitive(undefined));
-                            this.defineField(target,key,decoratedValue(member,value));
+                            this.defineField(target,key,decoratedValue(member,value),true);
                         }
                     }
                 },target);
