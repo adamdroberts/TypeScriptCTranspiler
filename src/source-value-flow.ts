@@ -1996,7 +1996,7 @@ class SourceValueFlow {
                         // never returns a Symbol key (ES2026 14.7.5.9), so an
                         // array pattern in the head iterates it with
                         // %String.prototype%[@@iterator].
-                        if(ts.isForInStatement(node))this.publish(value,this.unknownString);
+                        if(ts.isForInStatement(node))this.copy(this.forInKeys(node),value);
                         if(iterable)this.iteratorCloseEffects(value,node);
                         if (ts.isVariableDeclarationList(node.initializer)) for (const declaration of node.initializer.declarations) this.bind(declaration.name, value,undefined,node);
                         else this.writeTarget(node.initializer, value, node);
@@ -6985,6 +6985,7 @@ class SourceValueFlow {
             this.publish(values,{tag:"object",owner:pair});
         };
         const owner=this.descriptorOwner(context),values=this.newCell(),indices=this.newCell(),length=this.newCell();
+        this.ownKeyElements.set(result,values);
         this.arrayOwner(context,owner);
         this.defineField(owner,"length",length,false);this.publish(indices,this.nonStringKinds(KIND_NUMBER));
         this.defineField(owner,null,values,true,indices);
@@ -7039,7 +7040,10 @@ class SourceValueFlow {
             const represented=algorithm?.values.has(this.primitive("ordinary"))||this.literalLists.has(source)||this.primitiveStringFields.has(source)||!!source.boxed;
             const names=this.ownerKeys(source,rule);if(names===undefined)continue;
             const opaqueAlgorithm=!!source.proxy||!!algorithm?.values.has(this.primitive("opaque"));
-            let uncertain=names===null||!represented||this.opaqueShape(source,context)||opaqueAlgorithm,pending=false,count=0,indexed=false;
+            // A key that may be absent, or whose enumerability is not
+            // decided, is listed (a sound superset of the keys) and leaves
+            // only the length open.
+            let uncertain=names===null||!represented||this.opaqueShape(source,context)||opaqueAlgorithm,pending=false,count=0,indexed=false,counted=true;
             for(const key of names??[]){
                 if(key===null){if(!uncertain&&this.numericUnknownKeys(source,rule))indexed=true;else uncertain=true;continue;}
                 if(kind!=="all"&&typeof key!==kind)continue;
@@ -7051,10 +7055,10 @@ class SourceValueFlow {
                     // leaves the length open, like the spread copy.
                     const enumerable=this.ownPresence(source,key).enumerable;this.watch(rule,enumerable);
                     if(enumerable.values.nonempty&&!enumerable.values.has(this.primitive(true)))continue;
-                    if(!enumerable.values.nonempty||enumerable.values.has(this.primitive(false)))uncertain=true;
+                    if(!enumerable.values.nonempty||enumerable.values.has(this.primitive(false)))counted=false;
                 }
                 element(key);count++;
-                if(present.values.has(this.primitive(false)))uncertain=true;
+                if(present.values.has(this.primitive(false)))counted=false;
             }
             // A builtin's exotic [[OwnPropertyKeys]] (a String wrapper, a
             // TypedArray) is native and runs no code; only a Proxy's ownKeys
@@ -7088,10 +7092,36 @@ class SourceValueFlow {
                     }
                 }
                 incomplete(nested,valuesKnown);
-            }else if(uncertain)incomplete(false,false,true);else if(indexed)indexedIncomplete();else if(!pending)this.publish(length,this.primitive(count));
+            }else if(uncertain)incomplete(false,false,true);else if(indexed)indexedIncomplete();else if(!counted)this.publish(length,unknownNumber);else if(!pending)this.publish(length,this.primitive(count));
         }});
         return result;
     }
+    /** The keys a for-in statement enumerates (EnumerateObjectProperties,
+     * ES2026 14.7.5.9): the enumerable own String keys of the object and of
+     * each object on its prototype chain, as Object.keys lists them for
+     * each (a key a non-enumerable own property shadows is included, a sound
+     * superset). An undefined or null expression enumerates nothing. A
+     * Proxy, a native or unknown object, or a chain no ordinary owner
+     * represents gives some String: its traps and their effects are
+     * modelled with the statement (proxyInternalMethod). */
+    private forInKeys(node:ts.ForInStatement):Cell {
+        let keys=this.forInKeyCells.get(node);if(keys)return keys;
+        keys=this.newCell();this.forInKeyCells.set(node,keys);
+        const chain=this.newCell(),ordinary=this.newCell(),seen=new Set<Atom>();
+        this.copy(this.objectValue(this.nonNullish(this.cell(node.expression)),node),chain);
+        const prototype=this.getPrototype(ordinary,node,false);
+        this.rule([prototype],()=>{for(const atom of prototype.values)if(atom!==this.primitive(null)&&atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.publish(chain,atom);});
+        this.rule([chain],()=>{for(const atom of chain.values){
+            if(seen.has(atom))continue;seen.add(atom);
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            const owner=this.ordinaryOwner(atom);
+            if(owner&&!owner.proxy)this.publish(ordinary,atom);else this.publish(keys!,this.unknownString);
+        }});
+        this.copy(this.ownKeyElements.get(this.ownKeyArray(ordinary,node,"string",false,"keys"))!,keys);
+        return keys;
+    }
+    private readonly forInKeyCells=new Map<ts.Node,Cell>();
+    private readonly ownKeyElements=new WeakMap<Cell,Cell>();
     /** Whether every unknown-key definition of the owner has a numeric key
      * domain (canonical numeric Strings only) and no accessor has an unknown
      * key. */
@@ -7645,17 +7675,17 @@ class SourceValueFlow {
                 }
                 if (descriptor.normalResult !== "not-callable") fields.prototype = this.callablePrototype("ordinary");
                 if(NATIVE_PROTOTYPE_CONSTRUCTORS.has(key)){this.defineField(fields,"prototype",this.nativeConstructorPrototype(key),false);this.markReadonly(fields,"prototype");}
-                if(runtimeErrorKinds.has(key)){this.defineField(fields,"prototype",this.errorPrototype(key));if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
-                if(key==="Object")this.defineField(fields,"prototype",this.objectPrototype());
+                if(runtimeErrorKinds.has(key)){this.defineField(fields,"prototype",this.errorPrototype(key),false);if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
+                if(key==="Object")this.defineField(fields,"prototype",this.objectPrototype(),false);
                 if(key==="Array"){
-                    this.defineField(fields,"prototype",this.arrayPrototype());
+                    this.defineField(fields,"prototype",this.arrayPrototype(),false);
                     const getter=this.newCell();this.publish(getter,this.operation("species-getter"));
                     this.defineAccessor(fields,this.wellKnownSymbols.get("species")!,"get",getter);
                     this.ownPresence(fields,this.wellKnownSymbols.get("species")!).initial=true;
                 }
-                if(key==="Map"||key==="Set")this.defineField(fields,"prototype",this.collectionPrototype(key));
+                if(key==="Map"||key==="Set")this.defineField(fields,"prototype",this.collectionPrototype(key),false);
                 if(key==="Promise"){
-                    this.defineField(fields,"prototype",this.promisePrototype());
+                    this.defineField(fields,"prototype",this.promisePrototype(),false);
                     for(const [name,member]of runtimePromiseMethods)if(member.static){const value=this.newCell();this.publish(value,this.operation(`promise-member:${name}`));this.defineField(fields,name,value,false);}
                     const getter=this.newCell();this.publish(getter,this.operation("species-getter"));
                     this.defineAccessor(fields,this.wellKnownSymbols.get("species")!,"get",getter);
@@ -7673,7 +7703,7 @@ class SourceValueFlow {
                     }
                 }
                 if(key==="Iterator"){
-                    this.defineField(fields,"prototype",this.iteratorPrototype());
+                    this.defineField(fields,"prototype",this.iteratorPrototype(),false);
                     const from=this.newCell();this.publish(from,this.operation("iterator-helper:from"));this.defineField(fields,"from",from,false);
                 }
                 if(key==="RegExp"){
@@ -8408,7 +8438,7 @@ class SourceValueFlow {
         const prior=this.collectionPrototypes.get(kind);if(prior)return prior;
         const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true};
         this.collectionPrototypes.set(kind,value);this.publish(value,{tag:"object",owner});this.copy(this.opaqueMutation,owner.shape);
-        this.defineField(owner,"constructor",this.globalBinding(kind));
+        this.defineField(owner,"constructor",this.globalBinding(kind),false);
         const tag=this.newCell();this.publish(tag,this.primitive(kind));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);
         let values:Cell|undefined;
         for(const descriptor of runtimeCollectionMethods.values()){
@@ -8803,11 +8833,11 @@ class SourceValueFlow {
         value=this.newCell();this.errorPrototypes.set(name,value);
         const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:name==="Error"?this.objectPrototype():this.errorPrototype("Error")};
         this.copy(this.opaqueMutation,owner.shape);this.copy(this.globalMutation,owner.shape);this.publish(value,{tag:"object",owner});
-        const spelling=this.newCell();this.publish(spelling,this.primitive(name));this.defineField(owner,"name",spelling);
-        this.defineField(owner,"constructor",this.globalBinding(name));
+        const spelling=this.newCell();this.publish(spelling,this.primitive(name));this.defineField(owner,"name",spelling,false);
+        this.defineField(owner,"constructor",this.globalBinding(name),false);
         if(name==="Error"){
             const message=this.newCell(),method=this.newCell();this.publish(message,this.primitive(""));this.publish(method,this.operation("error-text"));
-            this.defineField(owner,"message",message);this.defineField(owner,"toString",method);
+            this.defineField(owner,"message",message,false);this.defineField(owner,"toString",method,false);
         }
         return value;
     }
@@ -9279,10 +9309,13 @@ class SourceValueFlow {
         if (!this.ordinaryObjectPrototype) {
             this.ordinaryObjectPrototype=this.newCell();
             const owner: ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.newCell()};
-            owner.ordinary=true;
+            // An immutable prototype exotic object (10.4.7): only
+            // [[SetPrototypeOf]] differs, so its own keys are its fields.
+            owner.ordinary=true;this.markPropertyAlgorithm(owner,"ordinary");
             this.copy(this.opaqueMutation,owner.shape);this.publish(owner.prototype!,this.primitive(null));
             this.publish(this.ordinaryObjectPrototype,{tag:"object",owner});
-            this.defineField(owner,"constructor",this.globalBinding("Object"));
+            // Every built-in property is non-enumerable (ES2026 clause 18).
+            this.defineField(owner,"constructor",this.globalBinding("Object"),false);
             // Object.prototype.__proto__ (sec-object.prototype.__proto__): a
             // non-enumerable accessor whose getter reports and whose setter
             // changes the receiver's [[Prototype]].
@@ -9290,7 +9323,7 @@ class SourceValueFlow {
             const proto=this.ownPresence(owner,"__proto__");proto.initial=true;this.publish(proto.enumerable,this.primitive(false));
             for(const[name,normalResult]of runtimeObjectPrototypeMethods){
                 const value=this.newCell(),fields:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};
-                const operation=SOURCE_OBJECT_PROTOTYPE_OPERATIONS.get(name);this.publish(value,operation?this.operation(operation):{tag:"builtin",name,normalResult,fields});this.defineField(owner,name,value);
+                const operation=SOURCE_OBJECT_PROTOTYPE_OPERATIONS.get(name);this.publish(value,operation?this.operation(operation):{tag:"builtin",name,normalResult,fields});this.defineField(owner,name,value,false);
             }
         }
         return this.ordinaryObjectPrototype;
@@ -9347,8 +9380,8 @@ class SourceValueFlow {
             const fields:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),closedIndices:true,closedOwn:true,ordinary:true};
             this.markPropertyAlgorithm(fields,"ordinary");
             this.copy(this.opaqueMutation,fields.shape);this.publish(value,{tag:"builtin",name:"Array.prototype",normalResult:"not-callable",fields});
-            const length=this.newCell();this.publish(length,this.primitive(0));this.defineField(fields,"length",length);fields.listLength=this.field(fields,"length");
-            this.defineField(fields,"constructor",this.globalBinding("Array"));
+            const length=this.newCell();this.publish(length,this.primitive(0));this.defineField(fields,"length",length,false);fields.listLength=this.field(fields,"length");
+            this.defineField(fields,"constructor",this.globalBinding("Array"),false);
             for(const[operation,descriptor]of SOURCE_NATIVE_METHODS)if(descriptor.owner==="Array"){
                 const member=this.newCell();this.publish(member,this.operation(operation));this.defineField(fields,descriptor.name,member,false);
             }
@@ -10416,7 +10449,7 @@ class SourceValueFlow {
         if(atom.tag === "builtin")return atom.fields;
         if(atom.tag==="operation"&&atom.operation.startsWith("atomics-member:")){
             let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
-                const operation=atom.operation.slice("atomics-member:".length),descriptor=runtimeAtomicsMethods.get(operation)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(operation));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name);this.defineField(owner,"length",length);
+                const operation=atom.operation.slice("atomics-member:".length),descriptor=runtimeAtomicsMethods.get(operation)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(operation));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&(atom.operation.startsWith("iterator-helper:")||atom.operation.startsWith("wrap-iterator:")||atom.operation==="regexp-string-iterator-next"||atom.operation==="string-iterator"||atom.operation==="string-iterator-next"||atom.operation==="iterator-helper-next"||atom.operation==="iterator-helper-return")){
@@ -10426,7 +10459,7 @@ class SourceValueFlow {
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("math-member:")){
             let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
-                const operation=atom.operation.slice("math-member:".length),descriptor=runtimeMathMethods.get(operation)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(operation));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name);this.defineField(owner,"length",length);
+                const operation=atom.operation.slice("math-member:".length),descriptor=runtimeMathMethods.get(operation)!,name=this.newCell(),length=this.newCell();this.publish(name,this.primitive(operation));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("primitive-member:")){
@@ -10444,7 +10477,7 @@ class SourceValueFlow {
         }
         if(atom.tag==="operation"&&atom.operation.startsWith("set-composition:")){
             let owner=this.intrinsicOwners.get(atom);if(!owner){owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.copy(this.opaqueMutation,owner.shape);
-                const name=this.newCell(),length=this.newCell(),operation=atom.operation.slice("set-composition:".length);this.publish(name,this.primitive([...runtimeSetCompositionMethods].find(([,value])=>value===operation)![0]));this.publish(length,this.primitive(1));this.defineField(owner,"name",name);this.defineField(owner,"length",length);
+                const name=this.newCell(),length=this.newCell(),operation=atom.operation.slice("set-composition:".length);this.publish(name,this.primitive([...runtimeSetCompositionMethods].find(([,value])=>value===operation)![0]));this.publish(length,this.primitive(1));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
         if(atom.tag==="operation"&&(jsonOperations.has(atom.operation as JSONSourceOperation)||atom.operation==="util-format"||atom.operation==="error-brand"||atom.operation==="array-brand"||atom.operation==="array-from")) {
@@ -10454,7 +10487,7 @@ class SourceValueFlow {
                 this.copy(this.opaqueMutation,owner.shape);
                 const descriptor=atom.operation==="util-format"?{name:"format",length:1}:atom.operation==="error-brand"?{name:"isError",length:1}:atom.operation==="array-brand"?{name:"isArray",length:1}:atom.operation==="array-from"?{name:"from",length:1}:jsonOperations.get(atom.operation as JSONSourceOperation)!,name=this.newCell(),length=this.newCell();
                 this.publish(name,this.primitive(descriptor.name));this.publish(length,this.primitive(descriptor.length));
-                this.defineField(owner,"name",name);this.defineField(owner,"length",length);
+                this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }
             return owner;
         }
@@ -10470,7 +10503,7 @@ class SourceValueFlow {
             if(!owner){
                 owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);
                 const name=atom.operation==="agent-start"?"start":atom.operation.slice("agent-member:".length),descriptor=test262AgentOperations.get(name)!;
-                const named=this.newCell(),length=this.newCell();this.publish(named,this.primitive(name));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",named);this.defineField(owner,"length",length);
+                const named=this.newCell(),length=this.newCell();this.publish(named,this.primitive(name));this.publish(length,this.primitive(descriptor.length));this.defineField(owner,"name",named,false);this.defineField(owner,"length",length,false);
             }
             return owner;
         }
@@ -10837,9 +10870,9 @@ class SourceValueFlow {
         // evaluated (a declaration's is instantiated with its scope).
         // The position is the expression's parent, where it is evaluated.
         if((ts.isFunctionExpression(node)||ts.isArrowFunction(node)||ts.isClassExpression(node))&&node.parent)this.ownerCreations.set(owner.fields,node.parent);
-        const length=this.newCell();this.publish(length,this.primitive(activation?expectedArgumentCount(activation):0));this.defineField(owner.fields,"length",length);
+        const length=this.newCell();this.publish(length,this.primitive(activation?expectedArgumentCount(activation):0));this.defineField(owner.fields,"length",length,false);
         const name = this.newCell(), input = callableNameInput(node);
-        this.defineField(owner.fields, "name", name);
+        this.defineField(owner.fields, "name", name, false);
         this.projectMemberKeys(input.key, input.definition ?? node, key => {
             const text = typeof key === "symbol" ? key.description === undefined ? "" : "[" + key.description + "]" : key;
             this.publish(name, text === null ? this.unknown : this.primitive(input.prefix ? `${input.prefix} ${text}` : text));
