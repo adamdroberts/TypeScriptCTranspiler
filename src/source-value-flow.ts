@@ -2509,6 +2509,9 @@ class SourceValueFlow {
         // method of an operand at most once.
         if (ts.isBinaryExpression(node) && CONVERTING_BINARY_OPERATORS.has(node.operatorToken.kind))
             return this.conversionCalls(node.left, owner, node, rule) + this.conversionCalls(node.right, owner, node, rule);
+        // Unary +, - and ~ convert their operand once (ToNumber, ToNumeric).
+        if (ts.isPrefixUnaryExpression(node) && (node.operator === ts.SyntaxKind.PlusToken || node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.TildeToken))
+            return this.conversionCalls(node.operand, owner, node, rule);
         if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return Infinity;
         const args = node.arguments ?? [];
         if (args.some(ts.isSpreadElement)) return Infinity;

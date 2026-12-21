@@ -12,7 +12,8 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * bound counts every invocation the analysis records, however the function
  * is reached: by name, through a parameter or an alias, as a method, by
  * Function.prototype.call, through the global object (a Script's function
- * declaration is a global property), or by a native callback. Programs
+ * declaration is a global property), as a conversion method of a unary
+ * +, - or ~ operand, or by a native callback. Programs
  * cross that transport and the number of invocations with the form of the
  * write. Every source node:vm evaluates must be admitted (or the site left
  * unproven), and a function invoked once must be proven exactly. */
@@ -42,6 +43,9 @@ const transports:readonly ((count:number)=>string)[]=[
  count=>'fn.call();'.repeat(count),
  count=>`fn();${'globalThis.fn();'.repeat(count-1)}`,
  count=>`function outer(f) { function inner(h) { ${'h();'.repeat(count)} } inner(f); }\nouter(fn);`,
+ // A unary +, - or ~ converts its operand once (ToNumber, ToNumeric).
+ count=>`var o = {valueOf: fn};\n${['+o;','-o;'].slice(0,count).join('')}`,
+ count=>`var o = {[Symbol.toPrimitive]: fn};\n${'~o;'.repeat(count)}`,
 ];
 // A native's callback calls are not counted (that needs the length of the
 // Array it iterates): unbounded, so the site is sound but never exact.
