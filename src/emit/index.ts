@@ -3,6 +3,7 @@ import { consoleOperations } from "../console-operations";
 import { cryptoExports } from "../crypto-exports";
 import type { SourceEvalPlan, EvalSourceEntry, DirectEvalSourceEntry, IndirectEvalSourceEntry } from "../eval-source";
 import { classPrivateNames, classPrivateNamesInScope, externalPrivateNames, resolveClassPrivateName } from "./private-names";
+import { familyRegExpPattern, sourceFamilyHoles } from "../eval-source-family";
 import { moduleRequestFromDeclaration, moduleRequestKey, type ModuleRequest } from "../module-request";
 import { exportedModuleNames, moduleNamespaceBinding, resolveModuleExport, type ModuleExportRecord } from "../module-export-resolution";
 import { definitionEvaluationChildren, moduleHasTopLevelAwait } from "./module-evaluation";
@@ -12167,25 +12168,27 @@ class Emitter {
         const directEvalEntries = (this.options.sourceEval ?? this.options.test262Observation)?.directEvalEntries ?? [];
         if (directEvalEntries.length > 0 || this.options.unsafeEval) {
             out.line("static tsc_value_t test262_direct_eval_dispatch(tsc_str_t* source, bool strict_caller, unsigned context) {");
-            for (const [index, entry] of directEvalEntries.entries()) {
-                out.line(
-                    `    ${index === 0 ? "if" : "else if"} (` +
-                    `strict_caller == ${entry.strictCaller ? "true" : "false"} && context == ${entry.context ?? 0}u && ` +
-                    `tsc_str_eq(source, ${this.cStringLiteral(entry.source)})) {`,
-                );
+            const directCondition = (entry: DirectEvalSourceEntry): string => `strict_caller == ${entry.strictCaller ? "true" : "false"} && context == ${entry.context ?? 0}u`;
+            const directEvaluate = (entry: EvalSourceEntry, indent: string): void => {
                 if (entry.entry === null) {
-                    out.line("        tsc_throw_error(TSC_ERROR_SYNTAX, tsc_str_from_cstr(\"invalid direct eval source\"));");
-                } else {
-                    const moduleId = this.graph.fileToModuleId.get(path.resolve(entry.entry));
-                    if (!moduleId) {
-                        throw new Error(`Test262 direct eval entry is absent from the module graph: ${entry.entry}`);
-                    }
-                    for (const name of externalPrivateNames(this.graph.modules.get(moduleId)!.sf))
-                        out.line(`        if (!tsc_environment_has_private_name(${this.cStringLiteral(name)})) tsc_throw_error(TSC_ERROR_SYNTAX, tsc_str_from_cstr("private name is absent from the eval environment"));`);
-                    out.line(`        return mod_evaluate_${moduleId}();`);
+                    out.line(`${indent}tsc_throw_error(TSC_ERROR_SYNTAX, tsc_str_from_cstr("invalid direct eval source"));`);
+                    return;
                 }
+                const moduleId = this.graph.fileToModuleId.get(path.resolve(entry.entry));
+                if (!moduleId) {
+                    throw new Error(`Test262 direct eval entry is absent from the module graph: ${entry.entry}`);
+                }
+                for (const name of externalPrivateNames(this.graph.modules.get(moduleId)!.sf))
+                    out.line(`${indent}if (!tsc_environment_has_private_name(${this.cStringLiteral(name)})) tsc_throw_error(TSC_ERROR_SYNTAX, tsc_str_from_cstr("private name is absent from the eval environment"));`);
+                if (entry.family) out.line(`${indent}tsc_eval_family_enter(units, ${sourceFamilyHoles(entry.family.family).length});`);
+                out.line(`${indent}return mod_evaluate_${moduleId}();`);
+            };
+            for (const entry of directEvalEntries.filter(entry => !entry.family)) {
+                out.line(`    if (${directCondition(entry)} && tsc_str_eq(source, ${this.cStringLiteral(entry.source)})) {`);
+                directEvaluate(entry, "        ");
                 out.line("    }");
             }
+            this.emitEvalFamilyDispatch(out, directEvalEntries, directCondition, directEvaluate);
             if (this.options.unsafeEval) out.line("    return tsc_node_eval(source);");
             else out.line("    tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr(\"direct eval source is outside the finite AOT graph\"));");
             out.line("    return tsc_value_undefined();");
@@ -12195,22 +12198,24 @@ class Emitter {
         const indirectEvalEntries = (this.options.sourceEval ?? this.options.test262Observation)?.indirectEvalEntries ?? [];
         if (indirectEvalEntries.length > 0 || this.options.unsafeEval) {
             out.line("static tsc_value_t test262_indirect_eval_dispatch(tsc_str_t* source) {");
-            for (const [index, entry] of indirectEvalEntries.entries()) {
-                out.line(
-                    `    ${index === 0 ? "if" : "else if"} (` +
-                    `tsc_str_eq(source, ${this.cStringLiteral(entry.source)})) {`,
-                );
+            const indirectEvaluate = (entry: EvalSourceEntry, indent: string): void => {
                 if (entry.entry === null) {
-                    out.line("        tsc_throw_error(TSC_ERROR_SYNTAX, tsc_str_from_cstr(\"invalid indirect eval source\"));");
-                } else {
-                    const moduleId = this.graph.fileToModuleId.get(path.resolve(entry.entry));
-                    if (!moduleId) {
-                        throw new Error(`Test262 indirect eval entry is absent from the module graph: ${entry.entry}`);
-                    }
-                    out.line(`        return mod_evaluate_${moduleId}();`);
+                    out.line(`${indent}tsc_throw_error(TSC_ERROR_SYNTAX, tsc_str_from_cstr("invalid indirect eval source"));`);
+                    return;
                 }
+                const moduleId = this.graph.fileToModuleId.get(path.resolve(entry.entry));
+                if (!moduleId) {
+                    throw new Error(`Test262 indirect eval entry is absent from the module graph: ${entry.entry}`);
+                }
+                if (entry.family) out.line(`${indent}tsc_eval_family_enter(units, ${sourceFamilyHoles(entry.family.family).length});`);
+                out.line(`${indent}return mod_evaluate_${moduleId}();`);
+            };
+            for (const entry of indirectEvalEntries.filter(entry => !entry.family)) {
+                out.line(`    if (tsc_str_eq(source, ${this.cStringLiteral(entry.source)})) {`);
+                indirectEvaluate(entry, "        ");
                 out.line("    }");
             }
+            this.emitEvalFamilyDispatch(out, indirectEvalEntries, () => "true", indirectEvaluate);
             if (this.options.unsafeEval) out.line("    return tsc_node_eval(source);");
             else out.line("    tsc_throw_error(TSC_ERROR_TYPE, tsc_str_from_cstr(\"indirect eval source is outside the finite AOT graph\"));");
             out.line("    return tsc_value_undefined();");
@@ -31343,6 +31348,13 @@ class Emitter {
             const lastSlash = text.lastIndexOf("/");
             const pattern = text.slice(1, lastSlash);
             const flags = text.slice(lastSlash + 1);
+            // In a source family's eval code, a pattern holding a hole is the
+            // evaluated member's code units (src/eval-source-family.ts).
+            const familyPattern = familyRegExpPattern(expr);
+            if (familyPattern) return {
+                c: `tsc_value_regexp(tsc_regexp_new(tsc_eval_family_text((const int32_t[]){${familyPattern.join(", ")}}, ${familyPattern.length}), tsc_str_from_lit("${escapeCString(flags)}", ${utf8ByteLen(flags)})))`,
+                ty: T_VALUE,
+            };
             return {
                 c: `tsc_value_regexp(tsc_regexp_new(tsc_str_from_lit("${escapeCString(pattern)}", ${utf8ByteLen(pattern)}), tsc_str_from_lit("${escapeCString(flags)}", ${utf8ByteLen(flags)})))`,
                 ty: T_VALUE,
@@ -34451,6 +34463,51 @@ class Emitter {
             `tsc_environment_private_names_project(${scope}.record, ${privateProjection}, ${privateNames.length}); ` +
             `(void)tsc_environment_swap(${scope}.record); ` +
             `tsc_test262_direct_eval_call(${callee}, ${receiver}, ${argumentsValue}, ${this.nodeIsInStrictMode(call) ? "true" : "false"}, ${directEvalContext(call)}u, ${isTailPositionCall(call) ? "true" : "false"}); })`;
+    }
+
+    /** Dispatch for the classes of eval source families (src/eval-source-family.ts):
+     * one block per family and caller condition matches the source against
+     * the family's fixed text and hole code-unit sets, finds the member's
+     * class from sorted member-index ranges, and evaluates the class's code
+     * with the member's hole units recorded in the parse unit (the invalid
+     * class throws its SyntaxError). */
+    private emitEvalFamilyDispatch<Entry extends EvalSourceEntry>(out: CBuf, entries: readonly Entry[], condition: (entry: Entry) => string,
+        evaluate: (entry: Entry, indent: string) => void): void {
+        const groups = new Map<string, Entry[]>();
+        for (const entry of entries) {
+            if (!entry.family) continue;
+            const key = JSON.stringify([condition(entry), entry.family.key]);
+            const group = groups.get(key);
+            if (group) group.push(entry); else groups.set(key, [entry]);
+        }
+        for (const group of groups.values()) {
+            const family = group[0]!.family!.family, holes = sourceFamilyHoles(family);
+            const pattern: number[] = [], domains: number[] = [], rows: [number, number, number][] = [];
+            for (const segment of family.segments) {
+                if ("text" in segment) for (let index = 0; index < segment.text.length; index++) pattern.push(segment.text.charCodeAt(index));
+                else pattern.push(-1);
+            }
+            for (const hole of holes) domains.push(hole.units.length, ...hole.units.flat());
+            group.forEach((entry, index) => { for (const [low, high] of entry.family!.members) rows.push([low, high, index]); });
+            rows.sort((left, right) => left[0] - right[0]);
+            out.line(`    if (${condition(group[0]!)}) {`);
+            out.line(`        static const int32_t pattern[] = {${pattern.join(", ")}};`);
+            out.line(`        static const uint32_t domains[] = {${domains.join(", ")}};`);
+            out.line(`        static const uint32_t classes[] = {${rows.flat().join(", ")}};`);
+            out.line(`        uint16_t units[${holes.length}];`);
+            out.line("        uint32_t member = 0;");
+            out.line(`        if (tsc_eval_family_member(source, pattern, ${pattern.length}, domains, units, &member)) {`);
+            out.line(`            switch (tsc_eval_family_class(member, classes, ${rows.length})) {`);
+            group.forEach((entry, index) => {
+                out.line(`            case ${index}: {`);
+                evaluate(entry, "                ");
+                out.line("            }");
+            });
+            out.line("            default: break;");
+            out.line("            }");
+            out.line("        }");
+            out.line("    }");
+        }
     }
 
     private cStringLiteral(value: string): string {

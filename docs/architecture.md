@@ -184,6 +184,22 @@ Admitted direct eval source records now validate external private names against 
 
 Verification: source/compliance builds and runtime C syntax checks pass. Independent Node differential native-observation properties pass in both memory modes with the retained depth stress input; ordinary private static semantics and retained direct-eval cell neighbors also pass. Final pinned method/initializer private-eval tests pass, with independent frozen-source metadata, corpus/report/implementation digests, containment and native artifact audits. Their sec-privatefieldget source anchor remains unmapped on the ineligible host. This evidence covers admitted eval records and does not claim ordinary CLI nonconstant eval admission or full target compliance.
 
+Eval source families (src/eval-source-family.ts): an eval argument made of fixed text and String.fromCharCode code units is one SourceFamily. Its segments are text or a hole (a set of UTF-16 code units), and it has at most 65,536 members. SourceValueFlow.sourceFamilies derives a family from the argument's cell: string-codes gives a hole, while `+` with a String operand, templates and ToString concatenate. An eval invocation reports `families` beside its `choices`. sourceFamilyRequests (src/eval-source.ts) parses every member, checks the RegExp literals of all members in one validator run (primeRegExpLiterals), and groups the members by familyMemberShape. Each class becomes one eval request whose `family` holds the member ranges and the RegExp literals whose pattern has a hole. Generated dispatch matches a family once per caller condition, then picks the class by member index. The class's code reads the hole units from the current parse unit; functions it creates are kept out of this because their holes stay in the key.
+
+```mermaid
+flowchart LR
+  A["eval(argument)"] --> B["sourceFamilies: fixed text + code-unit holes"]
+  B --> C["sourceFamilyRequests: parse every member"]
+  C --> D{"familyMemberShape"}
+  D -->|same shape| E["one class = one eval module"]
+  D -->|parse or early error| F["invalid class"]
+  E --> G["dispatch: tsc_eval_family_member, then tsc_eval_family_class"]
+  F --> G
+  G -->|class| H["tsc_eval_family_enter(units), then mod_evaluate_X"]
+  G -->|invalid| I["SyntaxError"]
+  H --> J["RegExp literal with a hole: tsc_eval_family_text"]
+```
+
 Private class elements now use one lexical name collection, fresh identities retained by each evaluated class constructor, and a separate runtime PrivateElement collection. The shared ordered ClassElement List installs private method/accessor brands before field initializers; ordinary, destructuring and resumed References retain the same receiver and name identity for get/set/brand checks. Getter/setter pairs share an identity, nested heritage uses the outer private environment, and private fields remain writable on frozen receivers in the selected nonbrowser profile. The same collection validates private-name early errors before code generation, including duplicate declarations, unresolved names, deletion and super access. This closes the represented private-element path; direct eval/private-environment integration, remaining class semantics and eligible full target coverage remain open.
 
 Verification: source/compliance builds, independent Node differential CLI/native-observation checks in both memory modes with one deep retained owner graph, generated private-name static-semantic partitions, imported typed E2E in both memory modes with an independent Node comparison, the public resumed-class neighbor and the continuation model checks all pass. Final pinned private-method immutability and duplicate-brand tests pass at exact current anchors; the public/private-name collision and static/instance accessor early-error tests also pass but retain their unmapped legacy/pending source anchors. Independent metadata-aware audits validate the frozen source, corpus/report digests, implementation manifest, containment and native/compiler transcripts. These remain diagnostic records on an ineligible host, not a full target claim.

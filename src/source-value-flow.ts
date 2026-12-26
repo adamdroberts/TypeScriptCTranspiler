@@ -6,6 +6,8 @@ import {bufferStaticDescriptors} from "./buffer-statics";
 import ts from "typescript";
 import * as os from "node:os";
 import { callableSourceText } from "./callable-source-text";
+import { ALL_CODE_UNITS, SOURCE_FAMILY_MEMBER_BOUND, codeUnitRanges, familyRegExpPattern, normalizeSourceFamily, sourceFamilyHasHoles, sourceFamilyKey, sourceFamilyMemberCount,
+    type SourceFamily, type SourceFamilySegment } from "./eval-source-family";
 import {classPrivateNames,classPrivateNamesInScope,resolveClassPrivateName,type ClassPrivateName} from "./emit/private-names";
 import { normalizeAssignmentTarget, unwrapTransparentExpression as unwrap } from "./emit/binding-tree";
 import { classConstructorMember, isClassConstructor, isTypeOnlyClassElement } from "./emit/class-definition";
@@ -43,7 +45,11 @@ export interface SourceValueGraphEntries {
      * Without a host either may be an external input. */
     readonly host?: "test262"|"runtime";
     readonly functions?: readonly FunctionConstructorEntry[];
-    readonly evaluations?: readonly { readonly source: string; readonly entry: string | null; readonly kind?: string; readonly domain?: string }[];
+    /** Compiled eval code: its source, its entry file (null when PerformEval
+     * rejects the source) and, for one class of a source family
+     * (src/eval-source-family.ts), the family it belongs to; `source` is then
+     * the class's representative member. */
+    readonly evaluations?: readonly { readonly source: string; readonly entry: string | null; readonly kind?: string; readonly domain?: string; readonly family?: {readonly key:string} }[];
 }
 function evaluationContextKey(source:string,kind:string|undefined):string {
     // Reused text does not merge direct caller environments with Realm-global
@@ -82,6 +88,9 @@ export interface EvaluationInvocation {
      * it may already evaluate. Discovery generates them, so the completions
      * they wait on are decided in the next solve. */
     readonly pendingChoices?: readonly string[];
+    /** The source families the argument may also be (one code unit in each
+     * hole, src/eval-source-family.ts), beside the Strings in `choices`. */
+    readonly families?: readonly SourceFamily[];
 }
 
 type FunctionNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction |
@@ -929,6 +938,12 @@ const CAPTURE_ORIGIN_BOUND = 32;
  * list, and a boolean result is either boolean. It also bounds the steps of a
  * search for one normal completion (primitiveCompletions). */
 const PRIMITIVE_CHOICE_PRODUCT_LIMIT = 65_536;
+/** ToUint16 (ES2026 7.1.9) of a Number. */
+function toUint16(value:number):number {
+    if(!Number.isFinite(value))return 0;
+    const integer=Math.trunc(value)%65536;
+    return integer<0?integer+65536:integer;
+}
 /** Tuples one text operation evaluates when a pending guard looks for an
  * already-known satisfying value (a cost bound on an optimistic check:
  * fewer tuples only defer the branch to its complete proof). */
@@ -1110,7 +1125,7 @@ const DEFAULT_SOURCE_ANALYSIS_CELL_BUDGET = 8_000_000;
  * as an unknown source (a site enumerating every code unit would otherwise
  * generate tens of thousands of eval code files). TSC2C_EVAL_SOURCE_CHOICES
  * overrides the limit. */
-function evalSourceChoiceLimit(): number {
+export function evalSourceChoiceLimit(): number {
     const raw = process.env.TSC2C_EVAL_SOURCE_CHOICES;
     if (raw === undefined || raw === "") return 1024;
     if (!/^[1-9][0-9]{0,9}$/.test(raw)) throw new Error(`TSC2C_EVAL_SOURCE_CHOICES must be a positive integer, got ${JSON.stringify(raw)}`);
@@ -1668,6 +1683,9 @@ class SourceValueFlow {
     /** Every value a program callable throws when a native calls it (the
      * union of the native escape graphs' thrown cells). */
     private readonly nativeThrown = this.newCell();
+    /** The representative sources of each source family's compiled classes,
+     * by family key (src/eval-source-family.ts). */
+    private readonly familySources = new Map<string,Set<string>>();
     private readonly opaqueEffects = new Map<ts.Node, Atom>();
     private readonly opaqueEffectActivations=new WeakSet<ts.Node>();
     private readonly invocationRecords=new WeakMap<FunctionOwner,SourceInvocationRecords>();
@@ -1822,6 +1840,9 @@ class SourceValueFlow {
         }
         for (const entry of entries.evaluations ?? []) {
             const contextKey=evaluationContextKey(entry.source,entry.kind);
+            // A family's class is evaluated as its representative member's
+            // source; calls whose argument is the family read every class.
+            if(entry.family){const sources=this.familySources.get(entry.family.key)??new Set<string>();sources.add(entry.source);this.familySources.set(entry.family.key,sources);}
             if (entry.entry === null) {
                 this.invalidEvaluations.add(contextKey);
                 const completion = this.newCell(); this.publish(completion, this.abrupt);
@@ -12384,7 +12405,9 @@ class SourceValueFlow {
         }
         if (ts.isRegularExpressionLiteral(node)) {
             const close=node.text.lastIndexOf("/"),source=this.newCell(),flags=this.newCell();
-            this.publish(source,this.primitive(node.text.slice(1,close)));this.publish(flags,this.primitive(canonicalRegExpFlags(node.text.slice(close+1))??""));
+            // In a source family's class the pattern holds the evaluated
+            // member's code units (src/eval-source-family.ts).
+            this.publish(source,familyRegExpPattern(node)?this.unknownString:this.primitive(node.text.slice(1,close)));this.publish(flags,this.primitive(canonicalRegExpFlags(node.text.slice(close+1))??""));
             this.copy(this.regexpInstance(node,source,flags),result);return;
         }
         if (ts.isStringLiteralLike(node)) this.publish(result, this.text(node.text));
@@ -14327,7 +14350,24 @@ class SourceValueFlow {
                                 this.watchText(rule, source);
                                 const proof = this.primitiveChoiceProof(source);
                                 if (proof.primitiveComplete && !proof.values.length) this.publish(result!, this.abrupt);
-                                for (const text of proof.values) {
+                                // A source family evaluates as one of its compiled classes,
+                                // each read as its representative member's source; before
+                                // they are compiled its completion is pending.
+                                const familyTexts:string[]=[];
+                                const family=!proof.primitiveComplete&&atom.operation==="eval"?this.sourceFamilies(source):null;
+                                if(family&&family.families.length){
+                                    familyTexts.push(...family.texts);
+                                    for(const member of family.families){
+                                        const sources=this.familySources.get(sourceFamilyKey(member));
+                                        if(sources)familyTexts.push(...sources);
+                                        else{
+                                            this.publish(result!,this.pendingSource);
+                                            const handler=this.exceptionHandlers.get(node);
+                                            if(handler)this.onActive(node,()=>this.publish(handler,this.pendingSource));
+                                        }
+                                    }
+                                }
+                                for (const text of new Set<Primitive>([...proof.values,...familyTexts])) {
                                     if (atom.operation === "eval" && typeof text !== "string") {
                                         this.publish(result!, this.primitive(text));
                                         continue;
@@ -14545,6 +14585,105 @@ class SourceValueFlow {
         // operand still without facts, which may later turn out to throw.
         if(first.value.kind==="normal")this.primitiveNormalCache.set(root,true);
         return true;
+    }
+    /** The source families an eval argument may be (src/eval-source-family.ts):
+     * fixed text with holes, each one UTF-16 code unit. String.fromCharCode
+     * gives one code unit per argument (ToUint16 of ToNumber: the argument's
+     * known values, or any code unit); the String concatenation of `+`, a
+     * template and ToString keep their operands' holes; a value with a finite
+     * proof is its Strings. A value eval returns without evaluating (an
+     * Object at the root) and an abrupt completion are no source. Null when
+     * some String it may be is none of these (an unknown String, an Object
+     * converted inside a concatenation, a cycle), or when the alternatives or
+     * one family's members exceed the bounds. */
+    private sourceFamilies(root:Cell):{texts:string[];families:SourceFamily[]}|null {
+        type Value={readonly kind:"text";readonly segments:readonly SourceFamilySegment[]}|{readonly kind:"primitive";readonly value:Primitive};
+        const memo=new Map<Cell,readonly Value[]|null>(),active=new Set<Cell>();
+        const text=(value:Value):readonly SourceFamilySegment[]|null=>value.kind==="text"?value.segments:typeof value.value==="symbol"?null:[{text:String(value.value)}];
+        const product=(lists:readonly (readonly Value[])[]):(readonly Value[])[]|null=>{
+            if(lists.reduce((size,list)=>size*list.length,1)>PRIMITIVE_CHOICE_PRODUCT_LIMIT)return null;
+            let tuples:(readonly Value[])[]=[[]];
+            for(const list of lists)tuples=tuples.flatMap(tuple=>list.map(value=>[...tuple,value]));
+            return tuples;
+        };
+        const values=(cell:Cell,top:boolean):readonly Value[]|null=>{
+            const known=top?undefined:memo.get(cell);if(known!==undefined)return known;
+            if(active.has(cell))return null;
+            const proof=this.primitiveChoiceProof(cell);
+            if(proof.primitiveComplete){
+                const result=proof.values.map(value=>typeof value==="string"?{kind:"text" as const,segments:[{text:value}]}:{kind:"primitive" as const,value});
+                if(!top)memo.set(cell,result);return result;
+            }
+            active.add(cell);
+            const result:Value[]=[];let failed=false;
+            for(const atom of cell.values){
+                if(atom.tag==="primitive"){result.push(typeof atom.value==="string"?{kind:"text",segments:[{text:atom.value}]}:{kind:"primitive",value:atom.value});continue;}
+                if(atom.tag==="abrupt")continue;
+                if(atom.tag==="text-operation"){
+                    const produced=operation(atom);
+                    if(!produced){failed=true;break;}
+                    result.push(...produced);continue;
+                }
+                // At the root an Object is returned unevaluated (PerformEval
+                // step 2); anywhere else it is converted by code the family
+                // cannot describe.
+                if(top&&!(atom.tag==="unknown"&&!atom.object)&&atom.tag!=="unknown-string"&&atom.tag!=="non-string"&&atom.tag!=="pending-source")continue;
+                failed=true;break;
+            }
+            active.delete(cell);
+            const settled=failed||result.length>PRIMITIVE_CHOICE_PRODUCT_LIMIT?null:result;
+            if(!top)memo.set(cell,settled);
+            return settled;
+        };
+        const operation=(atom:Extract<Atom,{tag:"text-operation"}>):readonly Value[]|null=>{
+            if(atom.operation==="string-codes"&&atom.coding==="unit"){
+                const segments:SourceFamilySegment[]=[];
+                for(const part of atom.parts){
+                    const proof=this.primitiveChoiceProof(part);
+                    if(!proof.primitiveComplete){segments.push({units:ALL_CODE_UNITS});continue;}
+                    // ToNumber of a Symbol or BigInt throws: no code unit.
+                    const units=proof.values.flatMap(value=>typeof value==="symbol"||typeof value==="bigint"?[]:[toUint16(Number(value))]);
+                    if(!units.length)return [];
+                    segments.push({units:codeUnitRanges(units)});
+                }
+                return [{kind:"text",segments}];
+            }
+            const operands=atom.parts.map(part=>values(part,false));
+            if(operands.some(list=>list===null))return null;
+            const tuples=product(operands as readonly (readonly Value[])[]);
+            if(!tuples)return null;
+            const result:Value[]=[];
+            for(const tuple of tuples){
+                if(atom.operation==="template"||atom.operation==="to-string"){
+                    const pieces=(atom.operation==="to-string"?tuple.slice(0,1):tuple).map(text);
+                    if(pieces.some(piece=>piece===null))continue;
+                    result.push({kind:"text",segments:pieces.flatMap(piece=>piece!)});continue;
+                }
+                if(atom.operation==="numeric"&&atom.numeric!.form==="binary"&&atom.numeric!.token===ts.SyntaxKind.PlusToken&&tuple.some(value=>value.kind==="text")){
+                    // ApplyStringOrNumericBinaryOperator: a String operand makes `+` a
+                    // concatenation of both ToString results.
+                    const pieces=tuple.map(text);
+                    if(pieces.some(piece=>piece===null))continue;
+                    result.push({kind:"text",segments:pieces.flatMap(piece=>piece!)});continue;
+                }
+                if(tuple.some(value=>value.kind==="text"&&value.segments.some(segment=>"units" in segment)))return null;
+                const outcome=this.evaluatePrimitiveTuple(atom,tuple.map(value=>value.kind==="text"?value.segments.map(segment=>"text" in segment?segment.text:"").join(""):value.value));
+                if(outcome.kind==="unknown")return null;
+                if(outcome.kind==="normal")result.push(typeof outcome.value==="string"?{kind:"text",segments:[{text:outcome.value}]}:{kind:"primitive",value:outcome.value});
+            }
+            return result;
+        };
+        const top=values(root,true);
+        if(!top)return null;
+        const texts=new Set<string>(),families=new Map<string,SourceFamily>();
+        for(const value of top){
+            if(value.kind!=="text")continue;
+            const family=normalizeSourceFamily(value.segments);
+            if(!sourceFamilyHasHoles(family)){texts.add(family.segments.map(segment=>"text" in segment?segment.text:"").join(""));continue;}
+            if(sourceFamilyMemberCount(family)>SOURCE_FAMILY_MEMBER_BOUND)return null;
+            families.set(sourceFamilyKey(family),family);
+        }
+        return {texts:[...texts],families:[...families.values()]};
     }
     private primitiveChoiceProof(root: Cell): PrimitiveChoiceProof {
         this.flushPrimitiveChanges();
@@ -14857,7 +14996,10 @@ class SourceValueFlow {
                     // (PerformEval step 2), so an unknown Object is no source.
                     [...source.values].some(value => value.tag === "unknown" && !(operation === "eval" && value.object) || value.tag === "pending-source") ||
                     !proof!.textComplete || operation !== "eval" && !proof!.primitiveComplete);
-                const listed = unresolved ? null : source
+                // A direct or indirect eval whose argument is fixed text around
+                // code-unit holes lists its finite Strings and its families.
+                const family = unresolved && !this.unresolvedPrivate && !unknown && source && operation === "eval" && source.values.nonempty ? this.sourceFamilies(source) : null;
+                const listed = family && family.families.length ? family.texts : unresolved ? null : source
                     ? [...new Set(primitives.filter(value => operation !== "eval" || typeof value === "string").map(String))]
                     : operation !== "eval" ? ["undefined"] : [];
                 const choices = listed && listed.length > evalSourceChoiceLimit() ? null : listed;
@@ -14872,7 +15014,8 @@ class SourceValueFlow {
                     for (const value of primitives) if (typeof value === "string") pendingChoices.add(value);
                     for (const outcome of this.primitiveCompletions(source!)) if (outcome.kind === "normal" && typeof outcome.value === "string") pendingChoices.add(outcome.value);
                 }
-                return { node: invocation.node, operation, direct: invocation.direct, choices,...(pendingChoices.size && pendingChoices.size <= evalSourceChoiceLimit() ? {pendingChoices:[...pendingChoices]} : {}),...(this.domain?{domain:this.domain}:{}) };
+                return { node: invocation.node, operation, direct: invocation.direct, choices,...(pendingChoices.size && pendingChoices.size <= evalSourceChoiceLimit() ? {pendingChoices:[...pendingChoices]} : {}),
+                    ...(family && family.families.length && choices ? {families:family.families} : {}),...(this.domain?{domain:this.domain}:{}) };
             })],
         };
     }

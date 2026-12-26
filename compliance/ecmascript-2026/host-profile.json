@@ -78,6 +78,7 @@
     "src/source-numeric-operations.ts",
     "src/tail-position.ts",
     "src/function-constructor-source.ts",
+    "src/eval-source-family.ts",
     "src/eval-source.ts",
     "src/emit/async-cfg.ts",
     "src/emit/async-ir.ts",

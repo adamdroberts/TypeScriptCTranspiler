@@ -32,6 +32,7 @@ import { invokeCc } from "./link/cc";
 import { emitNetPolicyC, NetPolicyError, parseNetPolicy, type NetPolicy } from "./link/net-policy";
 import { commonJsRequireSpecifierArgument, staticStringExpressionText, staticStringExpressionTexts } from "./module-specifiers";
 import { evaluationSourceRequests, evalSourceIsValid, evalSourceKey, evalSourceRequest, type EvalSourceRequest, type SourceEvalPlan } from "./eval-source";
+import { setEvalSourceFamilyClass } from "./eval-source-family";
 import { addEvalSourceEntry, addEvalSourceReferrer, setEvalSourceContext } from "./eval-context";
 import { setSourceAnalysisWarningWriter, sourceConstructorInvocations, sourceEvaluationInvocations } from "./source-value-flow";
 import { declarativeSourceBindingSymbol, sourceDeclarationIntroducesBinding } from "./source-bindings";
@@ -902,6 +903,7 @@ async function compileWithDiagnostics(opts: CompileOptions, writeDiagnostic: (me
                     entry = path.join(buildDir, `eval-source-${createHash("sha256").update(key).digest("hex")}.js`);
                     if (request.kind === "direct") setEvalSourceContext(entry, request.context);
                     if (request.kind === "direct" || request.kind === "indirect") addEvalSourceEntry(entry);
+                    if (request.family) setEvalSourceFamilyClass(entry, request.family);
                     await fs.writeFile(entry, Buffer.from("\ufeff" + request.source, "utf16le"));
                     addedRoot = true;
                 }

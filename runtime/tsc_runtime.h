@@ -177,6 +177,20 @@ struct tsc_array; /* fwd */
 
 tsc_str_t* tsc_str_from_lit(const char* data, size_t len);
 tsc_str_t* tsc_str_from_cstr(const char* s);
+/* Eval source families (src/eval-source-family.ts). A pattern is the
+ * family's code units with -1 at each hole; domains are, per hole, a pair
+ * count followed by that many inclusive (low, high) code-unit ranges. On a
+ * match the member's hole units and member index (mixed radix, the last hole
+ * fastest) are written. A class table is rows of (low, high, class) member
+ * ranges sorted by low; the result is -1 outside every row. */
+bool tsc_eval_family_member(const tsc_str_t* source, const int32_t* pattern, size_t length,
+                            const uint32_t* domains, uint16_t* units, uint32_t* member);
+int64_t tsc_eval_family_class(uint32_t member, const uint32_t* classes, size_t rows);
+/* Records the evaluated member's hole units in the current parse unit. */
+void tsc_eval_family_enter(const uint16_t* units, size_t count);
+/* Text of code units (>= 0) and hole references (-(hole + 1)) read from the
+ * current parse unit. */
+tsc_str_t* tsc_eval_family_text(const int32_t* pieces, size_t count);
 
 /* ------------- embedded Node bridge ------------- */
 tsc_value_t tsc_node_eval(tsc_str_t* source);

@@ -410,7 +410,17 @@ tsc_function_identity_t* tsc_function_identity_register(tsc_function_identity_t*
 }
 
 
-struct tsc_parse_unit { unsigned char identity; };
+/* A parse unit is one evaluation of one Script, Module or eval code. For a
+ * member of an eval source family (src/eval-source-family.ts) it also holds
+ * the member's code units at the family's holes: the class's compiled code
+ * reads them wherever the member's text differs from the representative's
+ * (a RegularExpressionLiteral pattern), and functions the eval code creates
+ * keep the parse unit, so they read the same units later. */
+struct tsc_parse_unit {
+    unsigned char identity;
+    uint16_t* family_units;
+    size_t family_unit_count;
+};
 
 tsc_parse_unit_t* tsc_parse_unit_new(void) {
     return (tsc_parse_unit_t*)TSC_GC_MALLOC(sizeof(tsc_parse_unit_t));
@@ -422,6 +432,67 @@ tsc_parse_unit_t* tsc_parse_unit_swap(tsc_parse_unit_t* unit) {
     tsc_parse_unit_t* previous = g_current_parse_unit;
     g_current_parse_unit = unit;
     return previous;
+}
+
+bool tsc_eval_family_member(const tsc_str_t* source, const int32_t* pattern, size_t length,
+                            const uint32_t* domains, uint16_t* units, uint32_t* member) {
+    size_t source_length = 0;
+    const uint16_t* code_units = tsc_str_utf16_units(source, &source_length);
+    if (source_length != length) return false;
+    size_t holes = 0;
+    for (size_t index = 0; index < length; index++) {
+        if (pattern[index] < 0) units[holes++] = code_units[index];
+        else if (code_units[index] != (uint16_t)pattern[index]) return false;
+    }
+    uint32_t index_value = 0;
+    const uint32_t* domain = domains;
+    for (size_t hole = 0; hole < holes; hole++) {
+        uint32_t pairs = *domain++, rank = 0, size = 0;
+        bool found = false;
+        for (uint32_t pair = 0; pair < pairs; pair++) {
+            uint32_t low = domain[2 * pair], high = domain[2 * pair + 1];
+            if (!found && units[hole] >= low && units[hole] <= high) { rank = size + (units[hole] - low); found = true; }
+            size += high - low + 1;
+        }
+        domain += 2 * pairs;
+        if (!found) return false;
+        index_value = index_value * size + rank;
+    }
+    *member = index_value;
+    return true;
+}
+
+int64_t tsc_eval_family_class(uint32_t member, const uint32_t* classes, size_t rows) {
+    size_t low = 0, high = rows;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        const uint32_t* row = classes + 3 * middle;
+        if (member < row[0]) high = middle;
+        else if (member > row[1]) low = middle + 1;
+        else return (int64_t)row[2];
+    }
+    return -1;
+}
+
+void tsc_eval_family_enter(const uint16_t* units, size_t count) {
+    tsc_parse_unit_t* unit = g_current_parse_unit;
+    if (!unit) tsc_panic("eval source family evaluated outside a parse unit");
+    uint16_t* copy = (uint16_t*)TSC_GC_MALLOC_ATOMIC(tsc_alloc_size(count ? count : 1, sizeof(uint16_t)));
+    memcpy(copy, units, count * sizeof(uint16_t));
+    unit->family_units = copy;
+    unit->family_unit_count = count;
+}
+
+tsc_str_t* tsc_eval_family_text(const int32_t* pieces, size_t count) {
+    tsc_parse_unit_t* unit = g_current_parse_unit;
+    uint16_t* text = (uint16_t*)TSC_GC_MALLOC_ATOMIC(tsc_alloc_size(count ? count : 1, sizeof(uint16_t)));
+    for (size_t index = 0; index < count; index++) {
+        if (pieces[index] >= 0) { text[index] = (uint16_t)pieces[index]; continue; }
+        size_t hole = (size_t)(-pieces[index] - 1);
+        if (!unit || hole >= unit->family_unit_count) tsc_panic("eval source family hole read outside its evaluation");
+        text[index] = unit->family_units[hole];
+    }
+    return tsc_str_from_units_range(text, 0, count);
 }
 
 tsc_realm_t* tsc_realm_new(void) {

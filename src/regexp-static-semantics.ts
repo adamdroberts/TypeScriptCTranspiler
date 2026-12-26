@@ -142,6 +142,12 @@ function splitLiteral(text: string): { pattern: string; flags: string } {
     return { pattern: text.slice(1, close), flags: text.slice(close + 1) };
 }
 
+/** Validates every RegularExpressionLiteral of many sources in one validator
+ * run, so the per-source checks that follow read cached verdicts. */
+export function primeRegExpLiterals(sourceFiles: readonly ts.SourceFile[]): void {
+    validate(sourceFiles.flatMap(sourceFile => regularExpressionLiterals(sourceFile).map(literal => splitLiteral(literal.text))));
+}
+
 /** The first RegularExpressionLiteral in source order whose flags or pattern
  * the runtime grammar rejects, or null when every literal is valid. */
 export function earlyRegExpLiteralFailure(sourceFile: ts.SourceFile): FunctionStaticSemanticsFailure | null {
