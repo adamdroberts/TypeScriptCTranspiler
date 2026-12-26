@@ -565,6 +565,42 @@ function newTargetOwner(node: ts.Node): ts.Node | null {
     return null;
 }
 
+const TYPESCRIPT_ONLY_MODIFIERS: ReadonlySet<ts.SyntaxKind> = new Set([
+    ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword,
+    ts.SyntaxKind.AbstractKeyword, ts.SyntaxKind.DeclareKeyword, ts.SyntaxKind.OverrideKeyword, ts.SyntaxKind.AccessorKeyword,
+    ts.SyntaxKind.InKeyword, ts.SyntaxKind.OutKeyword,
+]);
+
+/** U+0085 (NEL) and U+200B (ZERO WIDTH SPACE) are neither WhiteSpace (ES2026
+ * 12.2: TAB, VT, FF, ZWNBSP and the Zs category), LineTerminators nor
+ * IdentifierName code points, but TypeScript's scanner skips both as
+ * whitespace. One outside a comment (or a hashbang) and outside a String,
+ * Template or RegularExpression literal is therefore an invalid token. */
+function invalidWhitespaceFailure(sourceFile: ts.SourceFile): FunctionStaticSemanticsFailure | null {
+    const text = sourceFile.text, pattern = /[\u0085\u200b]/g;
+    const hashbang = ts.getShebang(text)?.length ?? 0;
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+        const at = match.index;
+        if (at < hashbang) continue;
+        // The token whose full span (leading trivia and text) holds the code unit.
+        let token: ts.Node = sourceFile;
+        for (;;) {
+            const child = token.getChildren(sourceFile).find(candidate => candidate.pos <= at && at < candidate.end);
+            if (!child) break;
+            token = child;
+        }
+        const start = token.getStart(sourceFile);
+        if (at >= start) {
+            if (ts.isStringLiteral(token) || ts.isNoSubstitutionTemplateLiteral(token) || ts.isTemplateHead(token) ||
+                ts.isTemplateMiddle(token) || ts.isTemplateTail(token) || ts.isRegularExpressionLiteral(token) || ts.isJsxText(token)) continue;
+            return { node: token, message: "invalid character in ECMAScript source" };
+        }
+        if ((ts.getLeadingCommentRanges(text, token.pos) ?? []).some(range => range.pos <= at && at < range.end)) continue;
+        return { node: token, message: "invalid character in ECMAScript source" };
+    }
+    return null;
+}
+
 export function earlyFunctionStaticSemanticsFailure(
     sourceFile: ts.SourceFile,
     evalContext: number | null = evalSourceContext(sourceFile),
@@ -572,6 +608,7 @@ export function earlyFunctionStaticSemanticsFailure(
 ): FunctionStaticSemanticsFailure | null {
     const module = ecmaParseGoal(sourceFile) === "module";
     const javascript = isJavaScriptSourceFile(sourceFile);
+    if (javascript) { const invalid = invalidWhitespaceFailure(sourceFile); if (invalid) return invalid; }
     const worklist: Array<{ node: ts.Node; allowAwait: boolean; allowYield: boolean }> = [
         { node: sourceFile, allowAwait: module, allowYield: false },
     ];
@@ -599,9 +636,20 @@ export function earlyFunctionStaticSemanticsFailure(
             ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node) ||
             ts.isNonNullExpression(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||
             ts.isEnumDeclaration(node) || ts.isImportEqualsDeclaration(node) ||
-            ts.isParameter(node) && (!!node.questionToken || ts.isIdentifier(node.name) && node.name.text === "this"))) {
+            ts.isParameter(node) && (!!node.questionToken || ts.isIdentifier(node.name) && node.name.text === "this") ||
+            // TypeScript's parser also admits these in JavaScript without a
+            // parse diagnostic: a definite-assignment `!`, an optional class
+            // member, TypeScript-only modifiers and an `implements` clause.
+            (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) && !!node.exclamationToken ||
+            (ts.isPropertyDeclaration(node) || ts.isMethodDeclaration(node)) && !!node.questionToken && ts.isClassLike(node.parent) ||
+            ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some(modifier => TYPESCRIPT_ONLY_MODIFIERS.has(modifier.kind)) ||
+            ts.isHeritageClause(node) && node.token === ts.SyntaxKind.ImplementsKeyword)) {
             return { node, message: "TypeScript syntax is not permitted in ECMAScript source" };
         }
+        // VariableDeclarationList and BindingList have no trailing comma; the
+        // TypeScript parser admits one and only its checker reports it.
+        if (ts.isVariableDeclarationList(node) && node.declarations.hasTrailingComma)
+            return { node, message: "a declaration list has no trailing comma" };
         // A FunctionExpression's own BindingIdentifier is parsed with [~Yield]
         // unless it is a generator and [~Await] unless it is async.
         const expressionName = ts.isIdentifier(node) && ts.isFunctionExpression(node.parent) && node.parent.name === node ? node.parent : null;

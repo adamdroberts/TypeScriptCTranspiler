@@ -13,7 +13,11 @@ import {nodeReferenceSync} from './node-reference';
  * SyntaxError and the analysis gives the call that exception, not an
  * unknown. SerializeJSONProperty reads toJSON before treating a callable
  * value as undefined; no built-in function or constructor owns or inherits
- * one, so JSON.stringify(TypeError) is the known undefined. Generated
+ * one, so JSON.stringify(TypeError) is the known undefined. TypeScript-only
+ * syntax that TypeScript's parser admits in JavaScript (definite assignment,
+ * accessibility and other TypeScript modifiers, optional members,
+ * `implements`) and the code units TypeScript's scanner skips as whitespace
+ * though ES2026 WhiteSpace excludes them (U+0085, U+200B) are SyntaxErrors. Generated
  * programs catch invalid sources and format their constructors into
  * messages while a trailing direct eval must stay finite; one program with
  * many such sites is the stress input. */
@@ -22,8 +26,17 @@ function rng(seed:number):()=>number{
  let state=seed>>>0;
  return()=>{state=(state+0x6d2b79f5)>>>0;let t=state;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296;};
 }
-const invalid=['super.property;','super();','return 1;','yield 1;','1 +;','{','new.target.x = ;','let let = 1;','break;','for (;;) { continue outer; }'];
-const valid=['1;','"ok";','typeof undefinedName;','[1, 2].length;'];
+const invalid=['super.property;','super();','return 1;','yield 1;','1 +;','{','new.target.x = ;','let let = 1;','break;','for (;;) { continue outer; }',
+ // TypeScript-only syntax TypeScript's parser accepts in JavaScript.
+ 'var definite!;','declare var ambient;','(class { private x; });','(class { readonly x = 1; });','(class { x?; });','(class { m?() {} });',
+ '(class implements I {});','var trailing,;','let lexical, = 1;','(abstract class {});','(class { override m() {} });','(class { declare x; });',
+ // U+0085 and U+200B are not WhiteSpace (not Zs), though TypeScript skips them.
+ '1\u0085;','var a\u200B;','\u200B1;'];
+const valid=['1;','"ok";','typeof undefinedName;','[1, 2].length;',
+ // ES2026 relational operators, not a call with type arguments.
+ 'var f = 1, number = 2; f<number>(1);',
+ // Zs WhiteSpace and ZWNBSP; U+0085 and U+200B inside a comment or a string.
+ '1\u00a0+\u30002\ufeff;','/* \u0085 \u200b */ "\u0085\u200b".length;','// \u0085\u200b\n3;'];
 const constructors=['SyntaxError','TypeError','Error','RangeError','Array','Object','Function','Promise','Map','Symbol','JSON.stringify','Math.max'];
 function block(random:()=>number,index:number):string{
  const source=random()<0.7?invalid[Math.floor(random()*invalid.length)]!:valid[Math.floor(random()*valid.length)]!;

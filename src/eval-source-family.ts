@@ -94,14 +94,16 @@ export function sourceFamilyMember(family: SourceFamily, index: number): { reado
 }
 
 /** One class of a family's members: the member-index ranges it covers and,
- * in its representative's eval code, each RegularExpressionLiteral (by its
- * preorder ordinal) whose pattern holds a hole, as pattern code units with a
- * hole written -(hole index + 1). */
+ * in its representative's eval code, each RegularExpressionLiteral whose
+ * pattern holds a hole and each Identifier a var declaration declares whose
+ * name holds one (by preorder ordinal among the literals or identifiers),
+ * as code units with a hole written -(hole index + 1). */
 export interface EvalSourceFamilyClass {
     readonly key: string;
     readonly family: SourceFamily;
     readonly members: readonly (readonly [number, number])[];
     readonly regexps: readonly { readonly ordinal: number; readonly pattern: readonly number[] }[];
+    readonly identifiers: readonly { readonly ordinal: number; readonly pattern: readonly number[] }[];
 }
 
 const familyEntries = new Map<string, EvalSourceFamilyClass>();
@@ -120,6 +122,44 @@ export function regularExpressionLiteralsInOrder(source: ts.SourceFile): ts.Regu
         for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]!);
     }
     return literals;
+}
+/** The Identifiers of a source in preorder. */
+export function identifiersInOrder(source: ts.SourceFile): ts.Identifier[] {
+    const identifiers: ts.Identifier[] = [], pending: ts.Node[] = [source];
+    while (pending.length) {
+        const node = pending.pop()!;
+        if (ts.isIdentifier(node)) { identifiers.push(node); continue; }
+        const children: ts.Node[] = [];
+        ts.forEachChild(node, child => { children.push(child); });
+        for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]!);
+    }
+    return identifiers;
+}
+/** The text of a pattern for one member's hole code units. */
+export function familyPatternText(pattern: readonly number[], units: readonly number[]): string {
+    return String.fromCharCode(...pattern.map(unit => unit < 0 ? units[-unit - 1]! : unit));
+}
+const identifierOrdinals = new WeakMap<ts.SourceFile, Map<ts.Node, number>>();
+/** For the declared name of a var in a family class's eval code whose name
+ * holds a hole: its code units, holes written -(hole index + 1). */
+export function familyIdentifierName(node: ts.Identifier): readonly number[] | undefined {
+    const source = node.getSourceFile(), family = evalSourceFamilyClass(source.fileName);
+    if (!family || !family.identifiers.length) return undefined;
+    let ordinals = identifierOrdinals.get(source);
+    if (!ordinals) { ordinals = new Map(identifiersInOrder(source).map((identifier, index) => [identifier, index])); identifierOrdinals.set(source, ordinals); }
+    const ordinal = ordinals.get(node);
+    return family.identifiers.find(identifier => identifier.ordinal === ordinal)?.pattern;
+}
+/** For each var declaration of a family class whose name holds a hole (by
+ * its identifier ordinal): every name it declares over the class's members. */
+export function familyDeclaredNames(family: EvalSourceFamilyClass): Map<number, Set<string>> {
+    const names = new Map(family.identifiers.map(identifier => [identifier.ordinal, new Set<string>()]));
+    if (!family.identifiers.length) return names;
+    for (const [low, high] of family.members) for (let index = low; index <= high; index++) {
+        const { units } = sourceFamilyMember(family.family, index);
+        for (const identifier of family.identifiers) names.get(identifier.ordinal)!.add(familyPatternText(identifier.pattern, units));
+    }
+    return names;
 }
 const literalOrdinals = new WeakMap<ts.SourceFile, Map<ts.Node, number>>();
 /** For a RegularExpressionLiteral of a family class's eval code whose pattern

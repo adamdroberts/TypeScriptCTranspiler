@@ -549,10 +549,63 @@ void object_reserve(tsc_object_t* o, size_t cap) {
     o->cap = next;
 }
 
+/* An object with many properties (a global object an eval declares names
+ * on, a dictionary) finds keys through an open-addressing index of prop
+ * positions over the keys' semantic hashes, so each lookup is constant
+ * time instead of a scan. Props are only appended (the "add" shape change
+ * extends the index) or deleted (the "delete" shape change drops it; the
+ * next lookup rebuilds it); a lookup also rebuilds an index whose owner or
+ * indexed length is not the object's, so a stale index is never read. */
+#define TSC_OBJECT_INDEX_MIN 16
+struct tsc_object_key_index {
+    const tsc_object_t* owner;
+    size_t indexed;
+    size_t mask;
+    size_t* slots; /* prop position + 1; 0 is empty */
+};
+
+static void object_index_insert(struct tsc_object_key_index* index, const tsc_object_t* o, size_t position) {
+    size_t slot = (size_t)tsc_str_cached_hash(o->props[position].key) & index->mask;
+    while (index->slots[slot]) slot = (slot + 1) & index->mask;
+    index->slots[slot] = position + 1;
+}
+
+static struct tsc_object_key_index* object_index_build(tsc_object_t* o) {
+    size_t capacity = 64;
+    while (capacity < o->len * 2 + 2) capacity *= 2;
+    struct tsc_object_key_index* index = (struct tsc_object_key_index*)TSC_GC_MALLOC(sizeof(*index));
+    index->owner = o;
+    index->mask = capacity - 1;
+    index->slots = (size_t*)TSC_GC_MALLOC_ATOMIC(tsc_alloc_size(capacity, sizeof(size_t)));
+    memset(index->slots, 0, capacity * sizeof(size_t));
+    for (size_t position = 0; position < o->len; position++) object_index_insert(index, o, position);
+    index->indexed = o->len;
+    o->key_index = index;
+    return index;
+}
+
+/* After an append: extends a current index (rebuilding it past half full). */
+static void object_index_appended(tsc_object_t* o) {
+    struct tsc_object_key_index* index = o->key_index;
+    if (!index) return;
+    if (index->owner != o || index->indexed + 1 != o->len || (o->len * 2 + 2) > index->mask + 1) { o->key_index = NULL; return; }
+    object_index_insert(index, o, o->len - 1);
+    index->indexed = o->len;
+}
+
 ssize_t object_find(const tsc_object_t* o, const tsc_str_t* key) {
     if (!o) return -1;
-    for (size_t i = 0; i < o->len; i++) {
-        if (o->props[i].key == key || tsc_str_eq(o->props[i].key, key)) return (ssize_t)i;
+    if (o->len < TSC_OBJECT_INDEX_MIN) {
+        for (size_t i = 0; i < o->len; i++) {
+            if (o->props[i].key == key || tsc_str_eq(o->props[i].key, key)) return (ssize_t)i;
+        }
+        return -1;
+    }
+    struct tsc_object_key_index* index = o->key_index;
+    if (!index || index->owner != o || index->indexed != o->len) index = object_index_build((tsc_object_t*)o);
+    for (size_t slot = (size_t)tsc_str_cached_hash(key) & index->mask; index->slots[slot]; slot = (slot + 1) & index->mask) {
+        size_t position = index->slots[slot] - 1;
+        if (o->props[position].key == key || tsc_str_eq(o->props[position].key, key)) return (ssize_t)position;
     }
     return -1;
 }
@@ -1073,6 +1126,7 @@ bool tsc_object_define_desc(tsc_object_t* o, tsc_str_t* key, tsc_value_t value, 
     o->props[o->len].enumerable = has_enumerable ? enumerable : false;
     o->props[o->len].configurable = has_configurable ? configurable : false;
     o->len++;
+    object_index_appended(o);
     object_shape_changed(o, "add", key);
     return true;
 }
@@ -1202,6 +1256,7 @@ bool tsc_object_define_accessor(tsc_object_t* o, tsc_str_t* key, tsc_accessor_ge
     o->props[o->len].enumerable = has_enumerable ? enumerable : false;
     o->props[o->len].configurable = has_configurable ? configurable : false;
     o->len++;
+    object_index_appended(o);
     object_shape_changed(o, "add", key);
     return true;
 }
@@ -1543,6 +1598,7 @@ bool tsc_object_delete(tsc_object_t* o, const tsc_str_t* key) {
         o->props[i - 1] = o->props[i];
     }
     o->len--;
+    o->key_index = NULL;
     object_shape_changed(o, "delete", key);
     return true;
 }

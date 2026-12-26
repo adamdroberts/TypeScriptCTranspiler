@@ -3,7 +3,7 @@ import { consoleOperations } from "../console-operations";
 import { cryptoExports } from "../crypto-exports";
 import type { SourceEvalPlan, EvalSourceEntry, DirectEvalSourceEntry, IndirectEvalSourceEntry } from "../eval-source";
 import { classPrivateNames, classPrivateNamesInScope, externalPrivateNames, resolveClassPrivateName } from "./private-names";
-import { familyRegExpPattern, sourceFamilyHoles } from "../eval-source-family";
+import { familyIdentifierName, familyRegExpPattern, sourceFamilyHoles } from "../eval-source-family";
 import { moduleRequestFromDeclaration, moduleRequestKey, type ModuleRequest } from "../module-request";
 import { exportedModuleNames, moduleNamespaceBinding, resolveModuleExport, type ModuleExportRecord } from "../module-export-resolution";
 import { definitionEvaluationChildren, moduleHasTopLevelAwait } from "./module-evaluation";
@@ -21880,9 +21880,12 @@ class Emitter {
                 buf.line(`${plan}[${index - 1}].value_gc_root = tsc_value_gc_root(${plan}[${index - 1}].value);`);
             }
             for (const name of declarations.vars) {
+                // A source family's var whose name holds a hole declares the
+                // evaluated member's name (src/eval-source-family.ts).
+                const familyName = familyIdentifierName(name);
                 buf.line(
                     `${plan}[${index++}] = (tsc_global_declaration_t){ ` +
-                    `${this.test262GlobalBindingKey(name.text)}, ` +
+                    `${familyName ? `tsc_eval_family_text((const int32_t[]){${familyName.join(", ")}}, ${familyName.length})` : this.test262GlobalBindingKey(name.text)}, ` +
                     `${sloppyEval ? "TSC_GLOBAL_DECL_EVAL_VAR" : "TSC_GLOBAL_DECL_VAR"}, ` +
                     `tsc_value_undefined(), NULL };`,
                 );

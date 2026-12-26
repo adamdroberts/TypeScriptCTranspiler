@@ -9,7 +9,7 @@ import { createEcmaSourceFile, ecmaDirectivePrologueHasUseStrict, ecmaParseGoal 
 import { sourceEvaluationInvocations } from "./source-value-flow";
 import type { SourceValueGraphEntries } from "./source-value-flow";
 import { evalSourceChoiceLimit } from "./source-value-flow";
-import { SOURCE_FAMILY_MEMBER_BOUND, codeUnitRanges, regularExpressionLiteralsInOrder, sourceFamilyHoles, sourceFamilyKey, sourceFamilyMember, sourceFamilyMemberCount,
+import { SOURCE_FAMILY_MEMBER_BOUND, codeUnitRanges, identifiersInOrder, regularExpressionLiteralsInOrder, sourceFamilyHoles, sourceFamilyKey, sourceFamilyMember, sourceFamilyMemberCount,
     type EvalSourceFamilyClass, type SourceFamily } from "./eval-source-family";
 
 export interface EvalSourceEntry { readonly source: string; readonly entry: string | null; readonly domain?: string; readonly family?: EvalSourceFamilyClass; }
@@ -119,12 +119,14 @@ export function evalSourceIsValid(request: EvalSourceRequest): boolean {
  * text, which Function.prototype.toString returns. Comments and other trivia
  * are not nodes: a hole there leaves the key as it is. */
 function familyMemberShape(file: ts.SourceFile, holes: readonly number[], units: readonly number[],
-    regexps: { ordinal: number; pattern: number[] }[]): string {
+    regexps: { ordinal: number; pattern: number[] }[], identifiers: { ordinal: number; pattern: number[] }[]): string {
     // A function's code runs after its evaluation returns, when the current
     // parse unit is its caller's: a hole inside one is never read at run
     // time, so the code unit stays in the key (one class per code unit).
     const parts: string[] = [], pending: { node: ts.Node; fixed: boolean }[] = [{ node: file, fixed: false }];
-    let ordinal = 0;
+    const names = new Map<string, number>();
+    for (const identifier of identifiersInOrder(file)) names.set(identifier.text, (names.get(identifier.text) ?? 0) + 1);
+    let ordinal = 0, identifierOrdinal = 0;
     while (pending.length) {
         const { node, fixed: enclosed } = pending.pop()!, start = node.getStart(file), end = node.end;
         parts.push(`${node.kind}:${start}:${end}`);
@@ -147,6 +149,25 @@ function familyMemberShape(file: ts.SourceFile, holes: readonly number[], units:
                     parts.push(`/${pattern.map(unit => unit < 0 ? `#${-unit}` : String(unit)).join(",")}/${text.slice(close - start + 1)}`);
                 } else parts.push(JSON.stringify(text));
                 ordinal++;
+            } else if (ts.isIdentifier(node)) {
+                // The name a var declaration (no initializer, outside a
+                // function) declares, and that no other identifier of the
+                // code spells: only EvalDeclarationInstantiation reads it, by
+                // its String value, so its holes are read at run time.
+                const declaration = node.parent;
+                if (!fixed && covered.length && !text.includes("\\") && names.get(node.text) === 1 &&
+                    ts.isVariableDeclaration(declaration) && declaration.name === node && !declaration.initializer &&
+                    ts.isVariableDeclarationList(declaration.parent) && !(declaration.parent.flags & ts.NodeFlags.BlockScoped) &&
+                    ts.isVariableStatement(declaration.parent.parent)) {
+                    const pattern: number[] = [];
+                    for (let at = start; at < end; at++) {
+                        const hole = holes.indexOf(at);
+                        pattern.push(hole >= 0 ? -(hole + 1) : file.text.charCodeAt(at));
+                    }
+                    identifiers.push({ ordinal: identifierOrdinal, pattern });
+                    parts.push(`$${pattern.map(unit => unit < 0 ? `#${-unit}` : String(unit)).join(",")}`);
+                } else parts.push(JSON.stringify(text));
+                identifierOrdinal++;
             } else parts.push(JSON.stringify(text));
         }
         for (let index = children.length - 1; index >= 0; index--) pending.push({ node: children[index]!, fixed });
@@ -179,20 +200,20 @@ function partitionSourceFamily(family: SourceFamily, kind: EvalSourceRequest["ki
         return { member, request, parsed: evalSourceFile(request) };
     });
     primeRegExpLiterals(members.map(entry => entry.parsed.file));
-    const classes = new Map<string, { first: number; indices: number[]; regexps: { ordinal: number; pattern: number[] }[] }>();
+    const classes = new Map<string, { first: number; indices: number[]; regexps: { ordinal: number; pattern: number[] }[]; identifiers: { ordinal: number; pattern: number[] }[] }>();
     for (const [index, { member, request, parsed }] of members.entries()) {
-        const regexps: { ordinal: number; pattern: number[] }[] = [];
+        const regexps: { ordinal: number; pattern: number[] }[] = [], identifiers: { ordinal: number; pattern: number[] }[] = [];
         // Offsets in the parsed Script: past a HashbangComment, the inserted
         // prologue moves the source.
         const offsets = holes.map(offset => offset < parsed.at ? offset : offset + parsed.inserted);
-        const shape = evalSourceFileIsValid(request, parsed.file) ? familyMemberShape(parsed.file, offsets, member.units, regexps) : "invalid";
+        const shape = evalSourceFileIsValid(request, parsed.file) ? familyMemberShape(parsed.file, offsets, member.units, regexps, identifiers) : "invalid";
         const existing = classes.get(shape);
         if (existing) existing.indices.push(index);
-        else classes.set(shape, { first: index, indices: [index], regexps });
+        else classes.set(shape, { first: index, indices: [index], regexps, identifiers });
         if (classes.size > evalSourceChoiceLimit()) return null;
     }
-    return [...classes.values()].map(({ first, indices, regexps }) => ({
+    return [...classes.values()].map(({ first, indices, regexps, identifiers }) => ({
         ...members[first]!.request,
-        family: { key, family, members: codeUnitRanges(indices), regexps },
+        family: { key, family, members: codeUnitRanges(indices), regexps, identifiers },
     }));
 }

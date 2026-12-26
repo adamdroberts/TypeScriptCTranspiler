@@ -6,8 +6,8 @@ import {bufferStaticDescriptors} from "./buffer-statics";
 import ts from "typescript";
 import * as os from "node:os";
 import { callableSourceText } from "./callable-source-text";
-import { ALL_CODE_UNITS, SOURCE_FAMILY_MEMBER_BOUND, codeUnitRanges, familyRegExpPattern, normalizeSourceFamily, sourceFamilyHasHoles, sourceFamilyKey, sourceFamilyMemberCount,
-    type SourceFamily, type SourceFamilySegment } from "./eval-source-family";
+import { ALL_CODE_UNITS, SOURCE_FAMILY_MEMBER_BOUND, codeUnitRanges, familyRegExpPattern, identifiersInOrder, normalizeSourceFamily, sourceFamilyHasHoles, sourceFamilyKey, sourceFamilyMemberCount,
+    familyDeclaredNames, type EvalSourceFamilyClass, type SourceFamily, type SourceFamilySegment } from "./eval-source-family";
 import {classPrivateNames,classPrivateNamesInScope,resolveClassPrivateName,type ClassPrivateName} from "./emit/private-names";
 import { normalizeAssignmentTarget, unwrapTransparentExpression as unwrap } from "./emit/binding-tree";
 import { classConstructorMember, isClassConstructor, isTypeOnlyClassElement } from "./emit/class-definition";
@@ -49,7 +49,7 @@ export interface SourceValueGraphEntries {
      * rejects the source) and, for one class of a source family
      * (src/eval-source-family.ts), the family it belongs to; `source` is then
      * the class's representative member. */
-    readonly evaluations?: readonly { readonly source: string; readonly entry: string | null; readonly kind?: string; readonly domain?: string; readonly family?: {readonly key:string} }[];
+    readonly evaluations?: readonly { readonly source: string; readonly entry: string | null; readonly kind?: string; readonly domain?: string; readonly family?: EvalSourceFamilyClass }[];
 }
 function evaluationContextKey(source:string,kind:string|undefined):string {
     // Reused text does not merge direct caller environments with Realm-global
@@ -1858,6 +1858,18 @@ class SourceValueFlow {
                 this.evaluationEnvironments.set(file,environment);
                 if(entry.kind !== "script" && !isStrictCodeContext(file)){
                     for(const entry of moduleVarDeclaredNames(file))if(ts.isIdentifier(entry.node))environment.declarations.set(entry.name,{node:entry.node});
+                    // A source family class's var whose name holds a hole declares
+                    // each member's name (src/eval-source-family.ts); all of them
+                    // are the one undefined binding of its declaration.
+                    if(entry.family?.identifiers.length){
+                        const identifiers=identifiersInOrder(file);
+                        for(const [ordinal,names] of familyDeclaredNames(entry.family)){
+                            const node=identifiers[ordinal];
+                            if(!node||environment.declarations.get(node.text)?.node!==node)throw new Error("eval source family declared name is absent from its eval code");
+                            environment.declarations.delete(node.text);
+                            for(const name of names)environment.declarations.set(name,{node});
+                        }
+                    }
                     for(const statement of file.statements)if(ts.isFunctionDeclaration(statement)&&statement.name)
                         environment.declarations.set(statement.name.text,{node:statement.name,function:statement});
                     // B.3.2.3: a block-level function of the eval code is one of

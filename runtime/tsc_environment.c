@@ -25,6 +25,11 @@ typedef struct {
 struct tsc_environment {
     tsc_environment_t* parent;
     tsc_environment_binding_t* bindings;
+    /* Bindings in the list, and a hash index of them by name once there are
+     * many (a direct eval declaring names in a loop); see
+     * environment_own_binding. */
+    size_t binding_count;
+    struct environment_binding_index* binding_index;
     tsc_array_t* private_names;
     bool variable_scope;
     /* Parameters are being evaluated: the specification keeps them in a
@@ -85,9 +90,57 @@ tsc_environment_t* tsc_environment_module_new(void) {
     return record;
 }
 
+/* A record with many bindings finds names through an open-addressing index
+ * over the names' semantic hashes instead of walking its list. A created
+ * binding is added (replacing an equal name, as the list's first match is
+ * the newest); a deleted one drops the index, which the next lookup
+ * rebuilds. A lookup rebuilds an index whose owner or count is not the
+ * record's, so a stale index is never read. */
+#define ENVIRONMENT_INDEX_MIN 16
+struct environment_binding_index {
+    const tsc_environment_t* owner;
+    size_t indexed;
+    size_t mask;
+    tsc_environment_binding_t** slots;
+};
+
+static void environment_index_insert(struct environment_binding_index* index, tsc_environment_binding_t* binding) {
+    size_t slot = (size_t)tsc_str_cached_hash(binding->name) & index->mask;
+    for (; index->slots[slot]; slot = (slot + 1) & index->mask) {
+        if (tsc_str_eq(index->slots[slot]->name, binding->name)) { index->slots[slot] = binding; return; }
+    }
+    index->slots[slot] = binding;
+}
+
+static struct environment_binding_index* environment_index_build(tsc_environment_t* environment) {
+    size_t capacity = 64;
+    while (capacity < environment->binding_count * 2 + 2) capacity *= 2;
+    struct environment_binding_index* index = TSC_GC_MALLOC(sizeof(*index));
+    index->owner = environment;
+    index->mask = capacity - 1;
+    index->slots = TSC_GC_MALLOC(tsc_alloc_size(capacity, sizeof(*index->slots)));
+    /* Oldest first, so a newer binding of an equal name replaces it. */
+    tsc_environment_binding_t** ordered = TSC_GC_MALLOC(tsc_alloc_size(environment->binding_count ? environment->binding_count : 1, sizeof(*ordered)));
+    size_t count = 0;
+    for (tsc_environment_binding_t* binding = environment->bindings; binding; binding = binding->next) ordered[count++] = binding;
+    if (count != environment->binding_count) tsc_panic("environment binding count disagrees with its list");
+    while (count) environment_index_insert(index, ordered[--count]);
+    index->indexed = environment->binding_count;
+    environment->binding_index = index;
+    return index;
+}
+
 static tsc_environment_binding_t* environment_own_binding(tsc_environment_t* environment, tsc_str_t* name) {
-    for (tsc_environment_binding_t* binding = environment ? environment->bindings : NULL; binding; binding = binding->next)
-        if (tsc_str_eq(binding->name, name)) return binding;
+    if (!environment) return NULL;
+    if (environment->binding_count < ENVIRONMENT_INDEX_MIN) {
+        for (tsc_environment_binding_t* binding = environment->bindings; binding; binding = binding->next)
+            if (tsc_str_eq(binding->name, name)) return binding;
+        return NULL;
+    }
+    struct environment_binding_index* index = environment->binding_index;
+    if (!index || index->owner != environment || index->indexed != environment->binding_count) index = environment_index_build(environment);
+    for (size_t slot = (size_t)tsc_str_cached_hash(name) & index->mask; index->slots[slot]; slot = (slot + 1) & index->mask)
+        if (tsc_str_eq(index->slots[slot]->name, name)) return index->slots[slot];
     return NULL;
 }
 
@@ -106,6 +159,13 @@ static tsc_environment_binding_t* environment_create_binding(tsc_environment_t* 
     binding->cell = (tsc_async_cell_ref_t){ &binding->value, &binding->value_root, &binding->initialized };
     binding->next = environment->bindings;
     environment->bindings = binding;
+    environment->binding_count++;
+    struct environment_binding_index* index = environment->binding_index;
+    if (index && index->owner == environment && index->indexed + 1 == environment->binding_count &&
+        environment->binding_count * 2 + 2 <= index->mask + 1) {
+        environment_index_insert(index, binding);
+        index->indexed = environment->binding_count;
+    } else environment->binding_index = NULL;
     return binding;
 }
 
@@ -504,6 +564,8 @@ bool tsc_environment_reference_delete_captured(const tsc_reference_t* reference)
         if (!tsc_str_eq(binding->name, reference->name)) { cursor = &binding->next; continue; }
         if (!binding->deletable) return false;
         *cursor = binding->next;
+        environment->binding_count--;
+        environment->binding_index = NULL;
         return true;
     }
     return true;

@@ -12,10 +12,12 @@ import {nodeReferenceSync} from './node-reference';
  * text with one UTF-16 code unit (ToUint16 of the argument) in the hole.
  * PerformEval parses each member on its own, so where the code unit lands
  * (inside a comment, ending a line comment, inside a RegularExpressionLiteral
- * body or escape, or breaking the parse) decides its evaluation. The
+ * body or escape, in the name a var declaration declares, or breaking the
+ * parse) decides its evaluation. The
  * compiler partitions the 65,536 code units by how the instantiated source
  * parses and compiles each class once; a class whose hole sits in a regular
- * expression body builds that pattern from the actual code unit at run time.
+ * expression body or a declared var's name builds that pattern or name from
+ * the actual code unit at run time.
  * Generated programs evaluate each shape over code-unit ranges, directly and
  * indirectly, with the hole reached through variables and templates, and
  * fold every outcome (a RegExp's source, flags and match of the code unit,
@@ -38,6 +40,8 @@ const shapes:readonly (readonly [string,string])[]=[
  ['"/*var "','"x = 1*/ 2"'],
  ['"// "','"\\n 3"'],
  ['"[/"','"/][0]"'],
+ ['"var _"','""'],
+ ['"var a, _"','", b"'],
 ];
 type Hole='direct'|'template'|'hex'|'variable';
 const holes:readonly Hole[]=['direct','template','hex','variable'];
@@ -55,7 +59,8 @@ function site(shape:readonly [string,string],hole:Hole,indirect:boolean,low:numb
       const value = ${call};
       outcome = value instanceof RegExp ? "r" + value.source + "/" + value.flags + value.test(String.fromCharCode(cu)) : typeof value + String(value);
     } catch (e) { outcome = "e" + e.constructor.name; }
-    outcome += "|" + globalThis.y + "|" + globalThis.x;
+    const declared = "_" + String.fromCharCode(cu);
+    outcome += "|" + globalThis.y + "|" + globalThis.x + "|" + Object.prototype.hasOwnProperty.call(globalThis, declared);
     counts[outcome[0]] = (counts[outcome[0]] || 0) + 1;
     for (let i = 0; i < outcome.length; i++) hash = (Math.imul(hash, 31) + outcome.charCodeAt(i)) >>> 0;
   }
@@ -67,7 +72,7 @@ function program(random:()=>number,count:number,full:boolean):string{
  let text='var out = [];\n';
  for(let index=0;index<count;index++){
   const shape=full?shapes[index%shapes.length]!:shapes[Math.floor(random()*shapes.length)]!;
-  const hole=full?holes[index%holes.length]!:holes[Math.floor(random()*holes.length)]!;
+  const hole=full?holes[Math.floor(index/shapes.length)%holes.length]!:holes[Math.floor(random()*holes.length)]!;
   const low=full?0:Math.floor(random()*0x10000),high=full?0xffff:Math.min(0xffff,low+Math.floor(random()*4096));
   text+=site(shape,hole,random()<0.3,low,high,index);
  }

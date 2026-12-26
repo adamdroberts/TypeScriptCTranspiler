@@ -10,7 +10,11 @@ import {tierLargeFunctions} from '../../src/link/large-functions';
  * partitions: a definition under the limit, one over it, a prototype (no
  * body), a struct and an initializer (column-0 `};` closes neither), nested
  * blocks whose closing braces are indented, `#line` directives inside a body,
- * and generated definitions of 1 to 4096 statements against the limit. The
+ * and generated definitions of 1 to 4096 statements against the limit. A
+ * definition with exception frames (TSC_TRY_FRAME: each setjmp gives every
+ * call in the function an abnormal edge, which tree-ccp walks superlinearly)
+ * is also marked once its frames times its calls reach the abnormal-edge
+ * limit, whatever its text size; frames or calls alone never mark it. The
  * stress compiles a marked 4096-statement definition with the runtime's
  * macro under gcc -O2. */
 
@@ -18,6 +22,19 @@ function definition(name:string,statements:number):string{
  const body=Array.from({length:statements},(_,k)=>`    if (x > ${k}) {\n        x -= ${k};\n    }`).join('\n');
  return `static int ${name}(int x) {\n#line 1 "source.ts"\n${body}\n    return x;\n}`;
 }
+
+function framed(name:string,frames:number,calls:number):string{
+ const body=Array.from({length:frames},(_,k)=>`    TSC_TRY_FRAME(frame${k});`).concat(Array.from({length:calls},(_,k)=>`    x = step(x, ${k});`)).join('\n');
+ return `static int ${name}(int x) {\n${body}\n    return x;\n}`;
+}
+
+test('functions with many exception-frame edges are tiered at any size',()=>{
+ for(const [frames,calls] of [[0,8192],[1,64],[1,4095],[1,4096],[4,1024],[4,1023],[16,512],[64,64],[2,3000]] as const){
+  const source=framed('framed',frames,calls);
+  expect({frames,calls,marked:tierLargeFunctions(source,1<<20,4096).startsWith('TSC_LARGE_FUNCTION ')})
+   .toEqual({frames,calls,marked:frames*calls>=4096});
+ }
+});
 
 test('only oversized function definitions are tiered',async()=>{
  const small=definition('small',2), large=definition('large',64);

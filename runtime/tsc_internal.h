@@ -397,6 +397,9 @@ struct tsc_object {
     tsc_value_t prototype;
     void* prototype_gc_root;
     tsc_object_prop_t* props;
+    /* Hash index of props by key, built once an object has many properties
+     * (object_find in tsc_object.c); NULL until then and after a delete. */
+    struct tsc_object_key_index* key_index;
 };
 
 tsc_value_t tsc_iterator_prototype_value(void);
