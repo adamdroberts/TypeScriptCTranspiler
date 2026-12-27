@@ -126,7 +126,7 @@ type EscapeReach={readonly callables:Set<Atom>;readonly iterators:Set<Cell>;read
  * reached the same way. */
 /** How an escape reaches a value. "handler" is a Proxy's handler: its
  * traps are called with it as this, the handler itself never is. */
-type EscapeReachKind="direct"|"argument"|"method"|"elements"|"handler";
+type EscapeReachKind="direct"|"argument"|"method"|"elements"|"species-elements"|"handler";
 const TRANSPARENT_CALL_OPERATIONS:ReadonlySet<string>=new Set(["call","apply","bind"]);
 /** Every Proxy handler trap and the operands it receives after the target
  * (sec-proxy-object-internal-methods-and-internal-slots). */
@@ -309,6 +309,13 @@ const NATIVE_ARRAY_RECEIVER_EFFECTS:ReadonlyMap<string,NativeArrayReceiverEffect
         length:["pop","push","shift","splice","unshift"].includes(name),
         receiverResult:["copyWithin","fill","reverse","sort"].includes(name),
     }]));
+/** Array.prototype natives whose ArraySpeciesCreate (ES2026 10.4.2.3) the
+ * analysis models (arraySpeciesCreate): the Get of "constructor", the Get of
+ * @@species and the Construct are that model's, so the receiver's escape
+ * (kind species-elements) does not reach the receiver's "constructor" value
+ * or accessor, along its prototype chain too; it would call that value's
+ * @@species with unknown arguments and an unknown this value. */
+const SPECIES_MODELLED_ARRAY_NATIVES:ReadonlySet<string>=new Set(["native-array:slice","native-array:concat"]);
 /** Opaque Array.prototype natives whose normal completion has a fixed
  * primitive kind whatever their receiver holds (ES2026 23.1.3): indexOf and
  * lastIndexOf return k or -1, unshift returns the new length, includes
@@ -3159,7 +3166,7 @@ class SourceValueFlow {
         const result=this.newEscapeReach();reach.atoms.set(atom,result);
         const nested:EscapeReachKind=kind==="direct"?"direct":"method";
         // Stored values; accessors and conversion targets are reached as nested.
-        const stored:EscapeReachKind=kind==="elements"?"argument":nested;
+        const stored:EscapeReachKind=kind==="elements"||kind==="species-elements"?"argument":nested;
         const visit=(input:Cell,as:EscapeReachKind=stored,withSetters=setters):void=>this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as,withSetters),result);
         // A native invokes a stored value only as a protocol method (a named
         // or Symbol key: toString, then, @@iterator, ...) or as a callback in
@@ -3176,7 +3183,7 @@ class SourceValueFlow {
         if(atom.tag==="promise"){visit(atom.value);visit(atom.rejection);}
         if(atom.tag==="generator"){visit(atom.yielded);visit(atom.returned);}
         const transparent=kind==="method"&&atom.tag==="operation"&&TRANSPARENT_CALL_OPERATIONS.has(atom.operation);
-        if(kind!=="argument"&&kind!=="elements"&&kind!=="handler"&&!transparent&&(atom.tag==="function"||atom.tag==="bound"||atom.tag==="promise-resolver"||owner?.proxy||!sourceCallbacksOnly&&(atom.tag==="intrinsic"||atom.tag==="operation"||atom.tag==="builtin"&&atom.normalResult!=="not-callable")))this.pushEscapeReach(result,atom);
+        if(kind!=="argument"&&kind!=="elements"&&kind!=="species-elements"&&kind!=="handler"&&!transparent&&(atom.tag==="function"||atom.tag==="bound"||atom.tag==="promise-resolver"||owner?.proxy||!sourceCallbacksOnly&&(atom.tag==="intrinsic"||atom.tag==="operation"||atom.tag==="builtin"&&atom.normalResult!=="not-callable")))this.pushEscapeReach(result,atom);
         // An unknown value a native reaches (not a native value) is recorded
         // for the escapes that treat it as code (see unknownCodeEscapes);
         // every other escape's sink ignores it.
@@ -3191,7 +3198,9 @@ class SourceValueFlow {
             atom.tag==="non-string"?atom.kinds??(KIND_PRIMITIVE&~KIND_STRING):atom.tag==="unknown-string"||atom.tag==="text-operation"?KIND_STRING:this.isNativeValue(atom)?KIND_PRIMITIVE:0;
         for(const prototype of this.kindPrototypes(primitiveKinds))visit(prototype,"argument");
         if(!owner)return result;
-        const skipped=(key:SourcePropertyKey):boolean=>kind!=="direct"&&kind!=="elements"&&(key==="constructor"||key==="prototype"&&atom.tag==="function");
+        // A native whose ArraySpeciesCreate is modelled (species-elements) reads
+        // its receiver's "constructor" (data or accessor) only in that model.
+        const skipped=(key:SourcePropertyKey|null):boolean=>kind==="species-elements"?key==="constructor":kind!=="direct"&&kind!=="elements"&&(key==="constructor"||key==="prototype"&&atom.tag==="function");
         let inspect!:Rule;
         let opaque=false;
         let handlerAliased=false;
@@ -3204,7 +3213,7 @@ class SourceValueFlow {
             // without its timing filter) may hold unknown members.
             if(!sourceCallbacksOnly&&!opaque&&[...owner.shape.values].some(value=>value.tag==="unknown"&&!value.native)){opaque=true;this.pushEscapeReach(result,this.opaqueReachMarker);}
             for(const [key,property] of owner.own?.entries()??[])if(!skipped(key))for(const write of property.writes.values())visit(write.values,storedAt(key));
-            for(const accessor of owner.accessors.values())if(this.accessorDefinitions.has(accessor.get)){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
+            for(const [key,accessor] of owner.accessors)if(this.accessorDefinitions.has(accessor.get)&&!(kind==="species-elements"&&skipped(key))){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
             // Values stored under a computed key: read only when every key
             // the location may hold is a canonical numeric one.
             const location=this.unknownPropertyLocations.get(owner);
@@ -3225,7 +3234,7 @@ class SourceValueFlow {
                 // native performs on the intrinsic, which its own model writes
                 // through the property graph, not on the reads an escape
                 // stands for (setters false).
-                if(owner.prototype)visit(owner.prototype,kind==="elements"?"elements":nested,false);
+                if(owner.prototype)visit(owner.prototype,kind==="elements"||kind==="species-elements"?kind:nested,false);
                 return;
             }
             const realm=sourceCallbacksOnly?undefined:this.ownerRealms.get(owner);
@@ -3242,8 +3251,8 @@ class SourceValueFlow {
                 for(const value of initial)this.linkEscapeReach(this.escapeAtomReach(value,field,sourceCallbacksOnly,"argument"),result);
                 visit(this.writtenGlobalField(field,initial));
             }
-            for(const accessor of owner.accessors.values()){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
-            if(owner.prototype)visit(owner.prototype,kind==="elements"?"elements":nested);
+            for(const [key,accessor] of owner.accessors)if(!(kind==="species-elements"&&skipped(key))){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
+            if(owner.prototype)visit(owner.prototype,kind==="elements"||kind==="species-elements"?kind:nested);
             // A native reaches a Proxy's handler only as the this value of a
             // trap it calls: a handler that cannot have a trap stays out of
             // the escape (natives never read [[ProxyHandler]]).
@@ -13069,8 +13078,9 @@ class SourceValueFlow {
                         // slice (ArraySpeciesCreate), toReversed and toSorted
                         // (ArrayCreate) return a fresh array of the receiver's
                         // element values, read at an unknown index (getters
-                        // run there; the conversions, callbacks and species
-                        // constructor are the escape's below).
+                        // run there; the conversions and callbacks are the
+                        // escape's below, the species constructor is
+                        // arraySpeciesCreate's).
                         else if(atom.tag==="operation"&&(atom.operation==="native-array:slice"||atom.operation==="native-array:toReversed"||atom.operation==="native-array:toSorted")){
                             const objects=this.toObject(invocation.receiver,node),elements=this.computedProperty(objects,this.anyNumberKey(),node),fresh=this.arrayOfValues(node,atom.operation,elements);
                             this.copy(atom.operation==="native-array:slice"?this.arraySpeciesCreate(objects,fresh,elements,node):fresh,result!);
@@ -13146,7 +13156,7 @@ class SourceValueFlow {
                             // Another Realm's original global binding (a global function,
                             // constructor or namespace object) never uses its this value
                             // when called (ES2026 19.2-19.4): its receiver does not reach it.
-                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,arrayEffect&&!callsCallback?"elements":"direct",conditioned);
+                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,arrayEffect&&!callsCallback?atom.tag==="operation"&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)?"species-elements":"elements":"direct",conditioned);
                             // No ECMA-262 constructor's [[Construct]] writes its
                             // arguments: it reads them, iterates them or calls what
                             // they hold (those calls are the escape below).
