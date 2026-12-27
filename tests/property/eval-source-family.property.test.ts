@@ -34,6 +34,7 @@ function rng(seed:number):()=>number{
 const shapes:readonly (readonly [string,string])[]=[
  ['"/"','"/"'],
  ['"var g = 0; /a"','"/g"'],
+ ['"/a"','"/g"'],
  ['"/\\\\"','"/"'],
  ['"/nn"','"x/i"'],
  ['"//var "','"y = -1"'],
