@@ -6698,6 +6698,7 @@ class SourceValueFlow {
         let writes=this.descriptorWrites.get(context);if(!writes){writes=new Set();this.descriptorWrites.set(context,writes);}
         const identity="define:"+base.id+":"+key.id+":"+descriptor.id;if(writes.has(identity))return;writes.add(identity);
         base=this.definitionBase(base);
+        let unknownBase=false;
         // Every normal DefineProperty completion creates an own location.
         // Register that edge before descriptor absence reads settle, so the
         // worklist cannot seal a later read as absent during intake.
@@ -6749,7 +6750,18 @@ class SourceValueFlow {
                         this.writeProperty(nativeBase,name,accessorValues,true,"define",context,nativeBase,unknownKeys);
                         this.copy(this.nativeOrigins(this.executionOrigins(context)),this.nativeAliasMutation);
                     }
-                    else if(atom.tag==="unknown"||atom.tag==="opaque-object") {this.publish(this.globalMutation,this.unknown);this.opaqueEffect(context);}
+                    // An object unknown code holds runs its own
+                    // [[DefineOwnProperty]] (a Proxy's defineProperty trap):
+                    // unknown code at this definition, with its execution
+                    // origins, which may throw anything. The object's holder
+                    // may call the getter and setter at any later time, so
+                    // they escape here; nothing runs before the definition.
+                    else if(atom.tag==="unknown"||atom.tag==="opaque-object") {
+                        if(unknownBase)continue;unknownBase=true;
+                        this.opaqueEffect(context);
+                        const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.unknown);
+                        this.onActive(context,()=>{this.escapeCallableArgument(getter,context);this.escapeCallableArgument(setter,context);});
+                    }
                     else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source"){const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context!));}
                 }}
                 if(data&&getter.values.nonempty&&setter.values.nonempty)this.writeProperty(base,name,value,true,"define",context,base,unknownKeys);
