@@ -1462,3 +1462,5 @@ Test262 language/statements (2026-12-27, at fa30a0b55, same flags; the filter al
 Test262 language/expressions (2026-12-27 to 2026-12-28, at 4f66fbcbd, same flags; the filter also selects annexB/language/expressions): 20573/20573 pass, in 6.7 hours at `--jobs 12`.
 
 Test262 annexB (2026-12-28, at a9624e1a1, same flags): 1325/1325 pass, in 31 minutes at `--jobs 12`.
+
+Test262 built-ins/RegExp (2026-12-28, at 7e09c47bd, same flags): 3836/3836 pass (the four eval-loop non-passes of 2026-12-22 are closed by source families), in 94 minutes. built-ins/AbstractModuleSource selects no scenarios (source-phase imports are outside the pinned ES2026 edition).
