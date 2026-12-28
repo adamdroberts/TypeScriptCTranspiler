@@ -1460,3 +1460,5 @@ Test262 sweep 4 (2026-12-27, at 24f00d7ea plus the sweep-3 note, same flags): ev
 Test262 language/statements (2026-12-27, at fa30a0b55, same flags; the filter also selects annexB/language/statements): 17667/17667 pass, in 5.9 hours at `--jobs 12`.
 
 Test262 language/expressions (2026-12-27 to 2026-12-28, at 4f66fbcbd, same flags; the filter also selects annexB/language/expressions): 20573/20573 pass, in 6.7 hours at `--jobs 12`.
+
+Test262 annexB (2026-12-28, at a9624e1a1, same flags): 1325/1325 pass, in 31 minutes at `--jobs 12`.
