@@ -1458,3 +1458,5 @@ Test262 sweep 3 (2026-12-27, at 24f00d7ea, same flags): every scenario passes in
 Test262 sweep 4 (2026-12-27, at 24f00d7ea plus the sweep-3 note, same flags): every scenario passes in language asi 204/204, block-scope 287/287, comments 94/94, computed-property-names 96/96, directive-prologue 62/62, export 3/3, future-reserved-words 85/85, identifier-resolution 22/22, import 16/16, keywords 50/50, line-terminators 82/82, punctuators 22/22, reserved-words 53/53, rest-parameters 22/22, source-text 2/2, statementList 160/160, types 211/211, white-space 134/134.
 
 Test262 language/statements (2026-12-27, at fa30a0b55, same flags; the filter also selects annexB/language/statements): 17667/17667 pass, in 5.9 hours at `--jobs 12`.
+
+Test262 language/expressions (2026-12-27 to 2026-12-28, at 4f66fbcbd, same flags; the filter also selects annexB/language/expressions): 20573/20573 pass, in 6.7 hours at `--jobs 12`.
