@@ -351,6 +351,13 @@ const NATIVE_ARRAY_RECEIVER_EFFECTS:ReadonlyMap<string,NativeArrayReceiverEffect
  * (kind species-elements) does not reach the receiver's "constructor" value
  * or accessor, along its prototype chain too; it would call that value's
  * @@species with unknown arguments and an unknown this value. */
+/** Argument positions a native only compares (IsStrictlyEqual,
+ * SameValueZero): indexOf, lastIndexOf and includes's search element
+ * (ES2026 23.1.3.16, 23.1.3.17, 23.1.3.20 and their %TypedArray%
+ * counterparts). No property of the value is read, nothing calls it, and
+ * the native keeps no reference to it, so it does not escape. */
+const COMPARED_ARGUMENT_NATIVES:ReadonlyMap<string,ReadonlySet<number>>=new Map(
+    ["native-array","native-typed-array"].flatMap(prefix=>["indexOf","lastIndexOf","includes"].map(name=>[`${prefix}:${name}`,new Set([0])] as const)));
 const SPECIES_MODELLED_ARRAY_NATIVES:ReadonlySet<string>=new Set(["native-array:slice","native-array:concat"]);
 /** Opaque Array.prototype natives whose normal completion has a fixed
  * primitive kind whatever their receiver holds (ES2026 23.1.3): indexOf and
@@ -13334,6 +13341,7 @@ class SourceValueFlow {
                             for (const [index,argument] of argumentsEscaping.entries()) {
                                 if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,mutation);
                                 if(typedCallback&&index===0)continue;
+                                if(atom.tag==="operation"&&!proxy&&COMPARED_ARGUMENT_NATIVES.get(atom.operation)?.has(index))continue;
                                 this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned);
                             }
                         });
