@@ -1396,7 +1396,7 @@ class SourceValueFlow {
      * unknown arguments reach unknown code through their own conversion and
      * write paths. */
     private readonly unknownCodeEscapes=new Set<ts.Node>();
-    private readonly escapedCallableCalls=new Map<ts.Node,Map<boolean,{visit:(input:Cell,as?:EscapeReachKind)=>void;origins?:Cell;sources:Set<Cell>;invocation:ts.Node}>>();
+    private readonly escapedCallableCalls=new Map<ts.Node,Map<boolean,{visit:(input:Cell,as?:EscapeReachKind,retains?:boolean)=>void;origins?:Cell;sources:Set<Cell>;invocation:ts.Node}>>();
     /** The origins of an escape graph's synthetic invocation when a
      * conditioned opaque call made the graph: the union of the origins of the
      * effects that escape through it. Any other graph's invocation keeps its
@@ -3173,8 +3173,8 @@ class SourceValueFlow {
      * value itself: a native that is not given a callback never invokes the
      * argument as a function. setters false omits accessor setters: a
      * reach a native only reads (Get) through. */
-    private escapeReach(mode:boolean,kind:EscapeReachKind="direct",setters=true):{cells:Map<Cell,EscapeReach>;atoms:Map<Atom,EscapeReach>} {
-        const key=`${mode}:${kind}:${setters}`;
+    private escapeReach(mode:boolean,kind:EscapeReachKind="direct",setters=true,retains=true):{cells:Map<Cell,EscapeReach>;atoms:Map<Atom,EscapeReach>} {
+        const key=`${mode}:${kind}:${setters}:${retains}`;
         let reach=this.escapeReaches.get(key);if(!reach){reach={cells:new Map(),atoms:new Map()};this.escapeReaches.set(key,reach);}return reach;
     }
     private newEscapeReach(sink?:EscapeReach["sink"]):EscapeReach {return {callables:new Set(),iterators:new Set(),owners:new Set(),parents:new Set(),...(sink?{sink}:{})};}
@@ -3194,36 +3194,43 @@ class SourceValueFlow {
         for(const iterator of [...from.iterators])this.pushEscapeReach(into,undefined,iterator);
         for(const owner of [...from.owners])this.pushEscapeReach(into,undefined,undefined,owner);
     }
-    private escapeCellReach(input:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true):EscapeReach {
-        const reach=this.escapeReach(sourceCallbacksOnly,kind,setters);
+    private escapeCellReach(input:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true,retains=true):EscapeReach {
+        const reach=this.escapeReach(sourceCallbacksOnly,kind,setters,retains);
         let record=reach.cells.get(input);if(record)return record;
         const current=this.newEscapeReach();reach.cells.set(input,current);
         this.rule([input],()=>{
-            for(const[facts,sourceKind]of input.values.sources)if(sourceKind==="value")this.linkEscapeReach(this.escapeCellReach(facts.cell,sourceCallbacksOnly,kind,setters),current);
-            for(const atom of input.values.ownValues())this.linkEscapeReach(this.escapeAtomReach(atom,input,sourceCallbacksOnly,kind,setters),current);
+            for(const[facts,sourceKind]of input.values.sources)if(sourceKind==="value")this.linkEscapeReach(this.escapeCellReach(facts.cell,sourceCallbacksOnly,kind,setters,retains),current);
+            for(const atom of input.values.ownValues())this.linkEscapeReach(this.escapeAtomReach(atom,input,sourceCallbacksOnly,kind,setters,retains),current);
         });
         return current;
     }
-    private escapeAtomReach(atom:Atom,current:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true):EscapeReach {
-        const reach=this.escapeReach(sourceCallbacksOnly,kind,setters);
+    /** `retains` false: the native keeps no reference to what it reaches and
+     * hands none of it back except through a result the analysis models (the
+     * array concat and slice return), so reached objects are read and called
+     * as usual but not aliased as native-visible program state. */
+    private escapeAtomReach(atom:Atom,current:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true,retains=true):EscapeReach {
+        const reach=this.escapeReach(sourceCallbacksOnly,kind,setters,retains);
         let record=reach.atoms.get(atom);if(record)return record;
         const result=this.newEscapeReach();reach.atoms.set(atom,result);
         const nested:EscapeReachKind=kind==="direct"?"direct":"method";
         // Stored values; accessors and conversion targets are reached as nested.
         const stored:EscapeReachKind=kind==="elements"||kind==="species-elements"?"argument":nested;
-        const visit=(input:Cell,as:EscapeReachKind=stored,withSetters=setters):void=>this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as,withSetters),result);
+        const visit=(input:Cell,as:EscapeReachKind=stored,withSetters=setters):void=>this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as,withSetters,retains),result);
         // A native invokes a stored value only as a protocol method (a named
         // or Symbol key: toString, then, @@iterator, ...) or as a callback in
         // a callable position, never through a canonical numeric key: a
         // value stored at an index of an object a native only reads (an
         // element concat copies) is itself read, its own methods and getters
         // reached as an argument's are.
-        const storedAt=(key:SourcePropertyKey):EscapeReachKind=>kind!=="direct"&&typeof key==="string"&&String(Number(key))===key?"argument":stored;
+        // A native that only copies what it reads (retains false: concat,
+        // slice) calls no stored value; its reads still run getters, which the
+        // accessors below reach as callables.
+        const storedAt=(key:SourcePropertyKey):EscapeReachKind=>!retains||kind!=="direct"&&typeof key==="string"&&String(Number(key))===key?"argument":stored;
         const owner=this.ordinaryOwner(atom);
         // Program state a native can hand back: objects the program created
         // (literals, constructions, functions, collections). Intrinsics stay
         // outside; their unmodelled members already read as native values.
-        if(owner&&!sourceCallbacksOnly&&kind!=="handler"&&(atom.tag==="function"||this.sourceObjectOwners.has(owner)||this.ownerCreations.has(owner)||owner.collections||owner.collectionIterator)){this.nativeAlias(owner);this.pushEscapeReach(result,undefined,undefined,owner);}
+        if(owner&&retains&&!sourceCallbacksOnly&&kind!=="handler"&&(atom.tag==="function"||this.sourceObjectOwners.has(owner)||this.ownerCreations.has(owner)||owner.collections||owner.collectionIterator)){this.nativeAlias(owner);this.pushEscapeReach(result,undefined,undefined,owner);}
         if(kind==="alias")return result;
         if(atom.tag==="promise"){visit(atom.value);visit(atom.rejection);}
         if(atom.tag==="generator"){visit(atom.yielded);visit(atom.returned);}
@@ -3269,7 +3276,7 @@ class SourceValueFlow {
             if(location){
                 this.watch(inspect,location.keys);
                 const domain=kind!=="direct"?this.computedKeyDomain(location.keys):null;
-                visit(location.value,domain&&domain.keys.every(key=>typeof key==="string"&&String(Number(key))===key)?"argument":stored);
+                visit(location.value,!retains||domain&&domain.keys.every(key=>typeof key==="string"&&String(Number(key))===key)?"argument":stored);
             }
             // An %WrapForValidIteratorPrototype% object calls its [[Iterated]]
             // record's next method on the iterator (and the iterator's return).
@@ -3297,7 +3304,7 @@ class SourceValueFlow {
                 // therefore reached for the callables stored on it, never
                 // invoked itself, as the members of every other intrinsic are;
                 // a value the program writes there stays a possible callee.
-                for(const value of initial)this.linkEscapeReach(this.escapeAtomReach(value,field,sourceCallbacksOnly,"argument"),result);
+                for(const value of initial)this.linkEscapeReach(this.escapeAtomReach(value,field,sourceCallbacksOnly,"argument",true,retains),result);
                 visit(this.writtenGlobalField(field,initial));
             }
             for(const [key,accessor] of owner.accessors)if(!(kind==="species-elements"&&skipped(key))){visit(this.programAccessors(accessor.get),nested);if(setters)visit(this.programAccessors(accessor.set),nested);}
@@ -3460,7 +3467,7 @@ class SourceValueFlow {
      * invocation with the values unknown code may pass (a call and a
      * construction). The invocation's activation, ordering and exception
      * context are the caller's. */
-    private escapeGraph(context:ts.Node,invocation:ts.Node,sourceCallbacksOnly:boolean):{visit:(input:Cell,as?:EscapeReachKind)=>void;thrown:Cell} {
+    private escapeGraph(context:ts.Node,invocation:ts.Node,sourceCallbacksOnly:boolean):{visit:(input:Cell,as?:EscapeReachKind,retains?:boolean)=>void;thrown:Cell} {
         const target=this.newCell(),returned=this.newCell(),seen=new Set<string>();let actuals=this.newCell();
         // A native calls an escaped callable with values reachable from its
         // own receiver and arguments (already escaping here) or created by
@@ -3488,7 +3495,7 @@ class SourceValueFlow {
             else{if(unknownCode)this.publish(unknownCode,this.unknown);if(this.unknownCodeEscapes.has(context))this.activateOpaqueEffect(context);}
         },iterator:cell=>visit(this.directIteratorElements(cell,context)),
             owner:owner=>this.recordEscapePoint(owner,context)});
-        const visit=(input:Cell,as:EscapeReachKind="direct"):void=>{const key=input.id+":"+as;if(seen.has(key))return;seen.add(key);this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as),sink);};
+        const visit=(input:Cell,as:EscapeReachKind="direct",retains=true):void=>{const key=input.id+":"+as+":"+retains;if(seen.has(key))return;seen.add(key);this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as,true,retains),sink);};
         this.escapedInvocationOrigins.set(invocation,context);
         if(!sourceCallbacksOnly)this.nativeEscapeInvocations.add(invocation);
         const thrown=this.exceptionCell(),constructed=this.newCell();
@@ -3575,7 +3582,7 @@ class SourceValueFlow {
         graph.visit(this.globalReceiver);
         for(const binding of this.globalLexicals.values())graph.visit(binding.value);
     }
-    private escapeCallableArgument(argument:Cell,context:ts.Node,sourceCallbacksOnly=false,kind:EscapeReachKind="direct",origins?:Cell):void {
+    private escapeCallableArgument(argument:Cell,context:ts.Node,sourceCallbacksOnly=false,kind:EscapeReachKind="direct",origins?:Cell,retains=true):void {
         context=this.escapeContext(context);
         let modes=this.escapedCallableCalls.get(context);if(!modes){modes=new Map();this.escapedCallableCalls.set(context,modes);}
         let graph=modes.get(sourceCallbacksOnly);
@@ -3589,7 +3596,7 @@ class SourceValueFlow {
         // invocation's execution origins, which include any conditioned ones.
         const from=origins??this.executionOrigins(graph.invocation);
         if(graph.origins&&!graph.sources.has(from)){graph.sources.add(from);this.copy(from,graph.origins);}
-        graph.visit(argument,kind);
+        graph.visit(argument,kind,retains);
     }
     /** Synthetic protocol calls retain their scheduling boundary independently
      * of the source position at which the protocol was requested. */
@@ -13220,6 +13227,10 @@ class SourceValueFlow {
                         // except TypedArraySpeciesCreate's "constructor" read and
                         // toLocaleString's element calls (TYPED_ARRAY_RECEIVER_CODE).
                         const receiverAliasOnly=atom.tag==="operation"&&atom.operation.startsWith("native-typed-array:")&&!TYPED_ARRAY_RECEIVER_CODE.has(atom.operation);
+                        // slice and concat copy what they read into the array
+                        // their modelled ArraySpeciesCreate returns and keep no
+                        // reference: what they reach is not aliased.
+                        const copiesOnly=atom.tag==="operation"&&!proxy&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation);
                         // A TypedArray native's own abrupt completion is one of
                         // its realm's errors; whatever a callback, getter or
                         // conversion it runs throws reaches the handler from
@@ -13328,7 +13339,7 @@ class SourceValueFlow {
                             // Another Realm's original global binding (a global function,
                             // constructor or namespace object) never uses its this value
                             // when called (ES2026 19.2-19.4): its receiver does not reach it.
-                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,receiverAliasOnly?"alias":arrayEffect&&!callsCallback?atom.tag==="operation"&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)?"species-elements":"elements":"direct",conditioned);
+                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,receiverAliasOnly?"alias":arrayEffect&&!callsCallback?atom.tag==="operation"&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)?"species-elements":"elements":"direct",conditioned,!copiesOnly);
                             // No ECMA-262 constructor's [[Construct]] writes its
                             // arguments: it reads them, iterates them or calls what
                             // they hold (those calls are the escape below).
@@ -13342,7 +13353,7 @@ class SourceValueFlow {
                                 if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,mutation);
                                 if(typedCallback&&index===0)continue;
                                 if(atom.tag==="operation"&&!proxy&&COMPARED_ARGUMENT_NATIVES.get(atom.operation)?.has(index))continue;
-                                this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned);
+                                this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned,!copiesOnly);
                             }
                         });
                         continue;

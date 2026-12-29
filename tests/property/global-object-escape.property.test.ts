@@ -52,8 +52,11 @@ test('natives handed the global object call only its protocol members',()=>{
   expect(results.filter(result=>result.closed&&!result.node.every(value=>result.sources.includes(value)))).toEqual([]);
   // Precise: handing the global object to a native leaves `eval` uncalled.
   expect(results.filter(result=>finite.includes(result.name)&&!result.closed).map(result=>result.name)).toEqual([]);
-  // A program-written eval on the global object stays a possible native callee.
-  for(const source of ['var alias=eval;Object.assign(globalThis,{});','globalThis.alias=eval;[].concat(globalThis);'])
+  // A program-written eval on the global object stays a possible native
+  // callee of a native that keeps or hands back the object (Object.assign
+  // returns its target; reverse returns its receiver array). concat and
+  // slice only copy what they read (copied-element-escape): not such natives.
+  for(const source of ['var alias=eval;Object.assign(globalThis,{});','globalThis.alias=eval;[globalThis].reverse();'])
    expect(invocations(directory,source).some(record=>!record.direct&&record.choices===null)).toBe(true);
  }finally{fs.rmSync(directory,{recursive:true,force:true});}
 },120_000);
