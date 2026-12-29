@@ -284,11 +284,16 @@ const TYPED_ARRAY_ITERATION_METHODS:readonly string[]=["keys","values","entries"
  * kValue, 𝔽(k), O » (reduce, reduceRight), or with two elements and an
  * undefined this value (sort, toSorted, whose comparator may be undefined).
  * kValue is an element of a TypedArray: a Number or a BigInt. */
-/** The %TypedArray%.prototype members that run code reachable from their
- * receiver: TypedArraySpeciesCreate (ES2026 23.2.4.1) reads its
- * "constructor" and @@species and constructs, and toLocaleString
- * (23.2.3.31) invokes each element's toLocaleString. */
-const TYPED_ARRAY_RECEIVER_CODE:ReadonlySet<string>=new Set(["map","filter","slice","subarray","toLocaleString"].map(name=>`native-typed-array:${name}`));
+/** The %TypedArray%.prototype member whose escape still reaches code
+ * from its receiver: toLocaleString (23.2.3.31) invokes each element's
+ * toLocaleString. The species members' "constructor" and @@species reads
+ * and construction are TYPED_ARRAY_SPECIES_NATIVES'. */
+const TYPED_ARRAY_RECEIVER_CODE:ReadonlySet<string>=new Set(["toLocaleString"].map(name=>`native-typed-array:${name}`));
+/** %TypedArray%.prototype members that call TypedArraySpeciesCreate (ES2026
+ * 23.2.4.1) and the arguments they construct the species with: « 𝔽(length) »
+ * (slice, map, filter) or « buffer, 𝔽(byteOffset) [, 𝔽(length)] » (subarray). */
+const TYPED_ARRAY_SPECIES_NATIVES:ReadonlyMap<string,"length"|"subarray">=new Map([
+    ...["slice","map","filter"].map(name=>[`native-typed-array:${name}`,"length"] as const),["native-typed-array:subarray","subarray"]]);
 const TYPED_ARRAY_CALLBACK_NATIVES:ReadonlyMap<string,"element"|"reduce"|"compare">=new Map([
     ...["forEach","map","filter","some","every","find","findIndex","findLast","findLastIndex"].map(name=>[`native-typed-array:${name}`,"element"] as const),
     ...["reduce","reduceRight"].map(name=>[`native-typed-array:${name}`,"reduce"] as const),
@@ -9647,6 +9652,50 @@ class SourceValueFlow {
         });
         return result;
     }
+    /** TypedArraySpeciesCreate (ES2026 23.2.4.1) after ValidateTypedArray:
+     * SpeciesConstructor (7.3.22) reads the receiver's "constructor" (a getter
+     * runs) and, when it is an Object, its @@species; undefined (either) or
+     * null (@@species) selects the default constructor, whose construction
+     * runs no program code; a primitive "constructor" or a species that is no
+     * constructor throws TypeError. A species is constructed
+     * (TypedArrayCreateFromConstructor, 23.2.4.4) with « 𝔽(length) », or for
+     * subarray with « buffer, 𝔽(byteOffset) » or « buffer, 𝔽(byteOffset),
+     * 𝔽(length) »: the receiver's [[ViewedArrayBuffer]] and Numbers. Its result
+     * must validate as a TypedArray (a TypeError otherwise) and is the
+     * member's result. */
+    private readonly typedArraySpeciesResults=new Map<ts.Node,Set<string>>();
+    private typedArraySpeciesCreate(receiver:Cell,mode:"length"|"subarray",context:ts.Node,result:Cell):void {
+        let calls=this.typedArraySpeciesResults.get(context);if(!calls){calls=new Set();this.typedArraySpeciesResults.set(context,calls);}
+        const key=receiver.id+":"+mode+":"+result.id;if(calls.has(key))return;calls.add(key);
+        const candidates=this.newCell(),species=this.newCell(),caught=this.exceptionHandlers.get(context);
+        const step=this.invocationContext(context);if(caught)this.exceptionHandlers.set(step,caught);
+        const throwType=():void=>{this.publish(result,this.abrupt);if(caught)this.publish(caught,this.nativeException(context,"TypeError"));};
+        const constructors=this.property(receiver,"constructor",context);
+        this.rule([constructors],()=>{for(const atom of constructors.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
+            if(atom===this.primitive(undefined))continue;
+            if(atom.tag==="primitive"||atom.tag==="text-operation"||atom.tag==="non-string"||atom.tag==="unknown-string")throwType();
+            else this.publish(candidates,atom);
+        }});
+        const read=this.property(candidates,this.wellKnownSymbols.get("species")!,context);
+        this.rule([read],()=>{for(const atom of read.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
+            if(atom===this.primitive(undefined)||atom===this.primitive(null))continue;
+            if(atom.tag==="primitive"||atom.tag==="text-operation"||atom.tag==="non-string"||atom.tag==="unknown-string")throwType();
+            else this.publish(species,atom);
+        }});
+        const self=this.newCell(),numbers=this.newCell(),constructed=this.newCell();
+        this.publish(self,{tag:"object",owner:this.owner(step)});this.publish(numbers,this.numberValue());
+        let started=false;
+        this.rule([species],()=>{
+            if(started||!species.values.nonempty)return;started=true;
+            // A constructed object that is no TypedArray of a valid length is a TypeError.
+            throwType();
+            const lists:Cell[][]=mode==="length"?[[numbers]]:[[this.viewedBuffers(receiver),numbers],[this.viewedBuffers(receiver),numbers,numbers]];
+            for(const list of lists)this.invoke(step,species,self,list.map(cell=>({cell,spread:false})),constructed,true);
+            this.copy(constructed,result);
+        });
+    }
     /** Array.from's mapping (ES2026 23.1.2.1): mapfn undefined keeps each
      * value; otherwise IsCallable(mapfn) is checked before any iteration (a
      * TypeError) and Call(mapfn, thisArg, « value, k ») gives each element.
@@ -13173,6 +13222,10 @@ class SourceValueFlow {
                         // value (one shared atom rather than an error object per
                         // site); a Proxy or unknown code may throw any value.
                         if (handler) this.publish(handler, typedArrayNative&&!proxy?this.nativeException(node):directCallees&&!proxy?this.nativeUnknown:this.unknown);
+                        // The species members construct through
+                        // TypedArraySpeciesCreate with the algorithm's operands.
+                        const typedSpecies=atom.tag==="operation"&&!proxy&&!invocation.construct?TYPED_ARRAY_SPECIES_NATIVES.get(atom.operation):undefined;
+                        if(typedSpecies)this.typedArraySpeciesCreate(invocation.receiver,typedSpecies,node,result!);
                         // A native constructor's object is a native value: its
                         // members run no program code beyond the escapes.
                         if(invocation.construct)this.publish(result!,directCallees&&!proxy?this.nativeUnknown:this.opaqueObject);
