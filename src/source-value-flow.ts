@@ -138,6 +138,9 @@ const TRANSPARENT_CALL_OPERATIONS:ReadonlySet<string>=new Set(["call","apply","b
  * (sec-proxy-object-internal-methods-and-internal-slots). */
 const PROXY_TRAP_OPERANDS:ReadonlyMap<string,number>=new Map([["getPrototypeOf",0],["setPrototypeOf",1],["isExtensible",0],["preventExtensions",0],["getOwnPropertyDescriptor",1],["defineProperty",2],["has",1],["get",2],["set",3],["deleteProperty",1],["ownKeys",0],["apply",2],["construct",2]]);
 const PROXY_TRAPS:readonly string[]=[...PROXY_TRAP_OPERANDS.keys()];
+/** A property store's operands for the Proxy traps it calls: the property
+ * key, the stored value (null when unknown) and the receiver. */
+type ProxyStoreOperands={readonly key:Cell;readonly value:Cell|null;readonly receiver:Cell};
 /** Natives that call or construct their target through the invocation
  * worklist, where a Proxy target's apply/construct trap is already kept, and
  * Reflect.get/Reflect.set, whose target is read or written through the
@@ -5398,11 +5401,26 @@ class SourceValueFlow {
         const unrepresented=new Set<Atom>();
         let rule!:Rule;
         const forwardedNatives=new Set<ObjectOwner>();
+        // A Proxy whose handler may have the trap calls it (ES2026 10.5.9
+        // [[Set]]; 10.5.5 and 10.5.6 for OrdinarySet's receiver steps): the
+        // trap is the program's function, invoked at this store
+        // (proxyTargetMethods) with the target and this store's operands: the
+        // property key (a String or Symbol, ToPropertyKey already applied),
+        // the stored value (in a fresh data descriptor for defineProperty)
+        // and the receiver. The target's checks or forwarding follow.
+        let trapKey:Cell|undefined;
         const proxyEffect=(owner:ObjectOwner,traps:readonly string[]):void=>{
             if(proxyEffects.has(owner))return;
             proxyEffects.add(owner);this.publish(weak,this.primitive(true));
-            for(const trap of traps)this.opaqueCallableCaptures(this.property(owner.proxy!.handler,trap,context),context!);
-            this.activateOpaqueEffect(context!);
+            // A handler the analysis cannot see may forward the store to
+            // its target as a native [[Set]] whose value is a native's.
+            if(value!==this.empty)this.escapeCallableArgument(value,context!,false,"direct",origins);
+            if(!trapKey){
+                trapKey=this.newCell();
+                if(key!==null)this.publish(trapKey,this.primitive(key));
+                else {this.publish(trapKey,this.unknownString);this.publish(trapKey,this.nonStringKinds(KIND_SYMBOL));}
+            }
+            this.proxyTargetMethods(owner,traps,context!,false,{key:trapKey,value:value===this.empty?null:value,receiver});
         };
         const storeInto=(owner:ObjectOwner):void=>{
                 if(owner.immutableOwn)return;
@@ -6859,17 +6877,23 @@ class SourceValueFlow {
         this.installProxyInternalMethod(objects,traps,context,chain);
     }
     /** Invoke `handler[trap]` (when it is neither undefined nor null) with
-     * the target and unknown operands; the result is the operation's own.
-     * Returns the trap read, which selects forwarding or the invariant checks. */
-    private proxyTrapCall(owner:ObjectOwner,trap:string,context:ts.Node):Cell {
+     * the target and unknown operands, or with a property store's own
+     * operands (`store`: the key, the value or null for an unknown one, and
+     * the receiver) for its set, getOwnPropertyDescriptor and defineProperty
+     * traps; the result is the operation's own. Returns the trap read, which
+     * selects forwarding or the invariant checks. */
+    private proxyTrapCall(owner:ObjectOwner,trap:string,context:ts.Node,store?:ProxyStoreOperands):Cell {
         const proxy=owner.proxy!;
         let calls=this.proxyTrapCalls.get(context);if(!calls){calls=new Map();this.proxyTrapCalls.set(context,calls);}
-        const key=owner.shape.id+":"+trap,prior=calls.get(key);if(prior)return prior;
+        const key=owner.shape.id+":"+trap+(store?":"+store.key.id+":"+(store.value?store.value.id:"-")+":"+store.receiver.id:""),prior=calls.get(key);if(prior)return prior;
         const method=this.property(proxy.handler,trap,context),callee=this.newCell(),operand=this.newCell();calls.set(key,method);
         this.rule([method],()=>{for(const atom of method.values)if(atom!==this.primitive(undefined)&&atom!==this.primitive(null))this.publish(callee,atom);});
         this.publish(operand,this.nativeUnknown);
         const operands:ListPart[]=[{cell:proxy.target,spread:false}];
-        for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:trap==="defineProperty"&&index===1?this.proxyTrapDescriptor(context):operand,spread:false});
+        if(store&&trap==="set")operands.push(...[store.key,store.value??operand,store.receiver].map(cell=>({cell,spread:false})));
+        else if(store&&trap==="defineProperty")operands.push({cell:store.key,spread:false},{cell:this.proxyTrapDescriptor(context,store.value??undefined),spread:false});
+        else if(store&&trap==="getOwnPropertyDescriptor")operands.push({cell:store.key,spread:false});
+        else for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:trap==="defineProperty"&&index===1?this.proxyTrapDescriptor(context):operand,spread:false});
         const returned=this.newCell();this.proxyTrapResults.set(method,returned);
         this.invoke(context,callee,proxy.handler,operands,returned);
         return method;
@@ -6878,11 +6902,14 @@ class SourceValueFlow {
      * FromPropertyDescriptor(Desc) (ES2026 10.5.6 step 8): a fresh ordinary
      * object inheriting %Object.prototype% with only data properties, each of
      * the six descriptor fields possibly absent. Its value, get and set are
-     * the caller's operands, which reached this native. */
-    private proxyTrapDescriptor(context:ts.Node):Cell {
+     * the caller's operands, which reached this native. A property store's
+     * descriptor (`stored`, OrdinarySet's CreateDataProperty or value-only
+     * redefinition, 10.1.9.2) is a data descriptor holding the stored value. */
+    private proxyTrapDescriptor(context:ts.Node,stored?:Cell):Cell {
         const owner=this.descriptorOwner(context),object=this.newCell(),value=this.newCell(),flag=this.newCell();
-        this.publish(value,this.nativeUnknown);this.publish(flag,this.primitive(false));this.publish(flag,this.primitive(true));
-        for(const name of ["value","get","set"])this.defineField(owner,name,value,true);
+        this.publish(flag,this.primitive(false));this.publish(flag,this.primitive(true));
+        if(stored)this.copy(stored,value);else this.publish(value,this.nativeUnknown);
+        for(const name of stored?["value"]:["value","get","set"])this.defineField(owner,name,value,true);
         for(const attribute of ["writable","enumerable","configurable"])this.defineField(owner,attribute,flag,true);
         for(const name of ["value","writable","get","set","enumerable","configurable"])this.publish(this.presence(owner,name),this.primitive(false));
         this.publish(object,{tag:"object",owner});return object;
@@ -6891,8 +6918,8 @@ class SourceValueFlow {
      * absent trap (undefined or null) forwards that internal method, a
      * present one has its result checked (PROXY_INVARIANT_TRAPS), and a trap
      * the analysis cannot see may do either. */
-    private proxyTargetMethods(owner:ObjectOwner,traps:readonly string[],context:ts.Node,chain:boolean):void {
-        const proxy=owner.proxy!,methods=traps.map(trap=>[trap,this.proxyTrapCall(owner,trap,context)] as const),selected=new Set<string>();
+    private proxyTargetMethods(owner:ObjectOwner,traps:readonly string[],context:ts.Node,chain:boolean,store?:ProxyStoreOperands):void {
+        const proxy=owner.proxy!,methods=traps.map(trap=>[trap,this.proxyTrapCall(owner,trap,context,store)] as const),selected=new Set<string>();
         this.rule(methods.map(([,method])=>method),()=>{
             const before=selected.size;
             for(const [trap,method] of methods)for(const atom of method.values){
@@ -7321,13 +7348,19 @@ class SourceValueFlow {
                     // builtin instance, a built-in prototype) runs no program
                     // code in [[GetOwnProperty]] and throws only its own native
                     // errors; an unrepresented one may be a Proxy.
-                    if(caught)this.publish(caught,owner&&!owner.proxy?this.nativeException(context):this.unknown);
-                    if(owner?.proxy)this.proxyReadEffects(owner,null,"getOwnPropertyDescriptor",context);
+                    // A represented Proxy's [[GetOwnProperty]] (10.5.5) is its
+                    // getOwnPropertyDescriptor trap with « target, P » and the
+                    // target's checks, or the target's own method: the native's
+                    // Proxy internal-method entry (NATIVE_PROXY_INTERNAL_METHODS,
+                    // object-has-own:*) runs them at this call with the key, so
+                    // the trap's exceptions reach the handler there and a failed
+                    // invariant is this realm's TypeError.
+                    if(caught)this.publish(caught,owner?this.nativeException(context):this.unknown);
                     // Only a Proxy runs code during [[GetOwnProperty]]; other
                     // represented objects with an unmodeled property algorithm
                     // (built-in prototypes, exotic objects) answer uncertainly
                     // and may throw, without an opaque effect or escape.
-                    if(owner&&!owner.proxy)continue;
+                    if(owner)continue;
                     this.publish(opaqueReceivers,atom);
                     this.onActive(context,()=>{this.opaqueEffect(context);this.escapeCallableArgument(opaqueReceivers,context);});continue;
                 }
