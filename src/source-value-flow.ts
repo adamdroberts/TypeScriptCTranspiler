@@ -9684,17 +9684,33 @@ class SourceValueFlow {
         const candidates=this.newCell(),species=this.newCell(),caught=this.exceptionHandlers.get(context);
         const step=this.invocationContext(context);if(caught)this.exceptionHandlers.set(step,caught);
         const throwType=():void=>{this.publish(result,this.abrupt);if(caught)this.publish(caught,this.nativeException(context,"TypeError"));};
+        // The default constructor (an undefined "constructor" or @@species, a null
+        // @@species) is the receiver's own intrinsic %TypedArray% constructor
+        // (its [[TypedArrayName]]), which runs no program code. A receiver
+        // whose TypedArray kind is not represented keeps a native value.
+        let defaulted=false;
+        const useDefault=():void=>{
+            if(defaulted)return;defaulted=true;
+            this.rule([receiver],()=>{for(const atom of receiver.values){
+                const owner=this.ordinaryOwner(atom);
+                const kinds=owner&&!owner.proxy?[...owner.builtinKinds??[]].filter(kind=>runtimeTypedArrayDescriptors.has(kind)):[];
+                // A primitive, Proxy or other represented object fails
+                // ValidateTypedArray before this step.
+                if(!kinds.length){if(atom.tag==="unknown"||atom.tag==="opaque-object")this.publish(result,this.nativeUnknown);continue;}
+                for(const kind of kinds){const original=[...this.globalBinding(kind).values].find(value=>value.tag==="builtin"&&value.name===kind);if(original)this.publish(species,original);else this.publish(result,this.nativeUnknown);}
+            }});
+        };
         const constructors=this.property(receiver,"constructor",context);
         this.rule([constructors],()=>{for(const atom of constructors.values){
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
-            if(atom===this.primitive(undefined))continue;
+            if(atom===this.primitive(undefined)){useDefault();continue;}
             if(atom.tag==="primitive"||atom.tag==="text-operation"||atom.tag==="non-string"||atom.tag==="unknown-string")throwType();
             else this.publish(candidates,atom);
         }});
         const read=this.property(candidates,this.wellKnownSymbols.get("species")!,context);
         this.rule([read],()=>{for(const atom of read.values){
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
-            if(atom===this.primitive(undefined)||atom===this.primitive(null))continue;
+            if(atom===this.primitive(undefined)||atom===this.primitive(null)){useDefault();continue;}
             if(atom.tag==="primitive"||atom.tag==="text-operation"||atom.tag==="non-string"||atom.tag==="unknown-string")throwType();
             else this.publish(species,atom);
         }});
@@ -13291,6 +13307,8 @@ class SourceValueFlow {
                         // get %TypedArray%.prototype.buffer is the receiver's
                         // [[ViewedArrayBuffer]] (typedArrayViewedBuffer).
                         else if(atom.tag==="operation"&&atom.operation==="native-typed-array:get buffer"&&!proxy)this.copy(this.viewedBuffers(invocation.receiver),result!);
+                        // A species member's result is TypedArraySpeciesCreate's.
+                        else if(typedSpecies){}
                         else if(directCallees)this.publish(result!,this.nativeUnknown);
                         // Unknown code runs only in the invocations whose own
                         // callee is unknown: an opaque call inside a function
