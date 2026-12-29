@@ -13,7 +13,8 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * a value the analysis does not represent, so it may be any Realm's global
  * object or any object that reached a native. Every write form (Set,
  * DefineOwnProperty, Delete; through Reflect or syntax) with a known key
- * changes only that key: `w` stays exact unless the key is "w".
+ * changes only that key: `w` stays exact unless the key is "w", where a Set
+ * or definition adds exactly the stored value.
  *
  * Native aliases stay sound: an object handed back by a native that is
  * deleted through that native value loses exactly the deleted key, so a
@@ -50,7 +51,12 @@ test('known-key writes through a foreign value change only that key',async()=>{
  for(const write of writes)for(const key of ["'w'","'other'","Symbol.iterator"]){
   const statement=write(key);
   const result=await choices(prelude+"var foreign = $262.createRealm().global.Array.prototype;\n"+statement+finish);
-  expect({statement,result}).toEqual({statement,result:key==="'w'"?null:["print('1')"]});
+  // A Set or data definition of "w" through a value that may be a global
+  // object stores the program's 2 into that binding (a native value's
+  // [[Set]] and [[DefineOwnProperty]] run no unknown code); a deletion of
+  // "w" fails closed.
+  const expected=key!=="'w'"?["print('1')"]:/delete/i.test(statement)?null:["print('1')","print('2')"];
+  expect({statement,result}).toEqual({statement,result:expected});
  }
 },600_000);
 

@@ -41,8 +41,11 @@ export function dynamicImportSpecifiersFromCall(
     if (!specifiers) {
         return { specifiers: null, error: "dynamic import needs a finite AOT specifier proof" };
     }
+    // The specifiers are a set of code records to link: one canonical,
+    // duplicate-free order (natural: digit runs compare by value), whatever
+    // order the value analysis found them in.
     return {
-        specifiers,
+        specifiers: [...new Set(specifiers)].sort(naturalCompare),
         error: null,
     };
 }
@@ -169,4 +172,22 @@ export function staticModuleRequestResolutionError(
         return `import attribute type ${JSON.stringify(type)} does not match an ECMAScript Module`;
     }
     return null;
+}
+
+/** A locale-independent natural order: maximal digit runs compare by numeric
+ * value (then by length, so "01" follows "1"), other code units by value. */
+function naturalCompare(left: string, right: string): number {
+    const pattern = /(\d+)|(\D+)/g;
+    const a = left.match(pattern) ?? [], b = right.match(pattern) ?? [];
+    for (let index = 0; index < Math.min(a.length, b.length); index++) {
+        const x = a[index]!, y = b[index]!;
+        const xd = /^\d/.test(x), yd = /^\d/.test(y);
+        if (xd && yd) {
+            const xs = x.replace(/^0+(?=\d)/, ""), ys = y.replace(/^0+(?=\d)/, "");
+            if (xs.length !== ys.length) return xs.length - ys.length;
+            if (xs !== ys) return xs < ys ? -1 : 1;
+            if (x.length !== y.length) return x.length - y.length;
+        } else if (x !== y) return x < y ? -1 : 1;
+    }
+    return a.length - b.length;
 }

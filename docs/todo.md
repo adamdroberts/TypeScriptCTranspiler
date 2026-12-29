@@ -1494,3 +1494,5 @@ Array.from length independence (2026-12-29): Array.from collects its iterable it
 - dynamic-import: the AOT target collection check. Already fails at f317f5b9b.
 - array-algorithm-owner: a whole-program compile that exceeds its 600 s test timeout at 127–136 GB, at HEAD and with this change.
 - buffer-ordinary.
+
+Canonical dynamic-import targets (2026-12-29): dynamicImportSpecifiersFromCall returns its specifiers duplicate-free and in natural order, independently of the value analysis's publication order. tests/property/dynamic-import passes again, and foreign-keyed-writes now expects the exact Set/define result. Of the older property failures recorded above, array-algorithm-owner (600 s test timeout, about 130 GB) and buffer-ordinary remain.
