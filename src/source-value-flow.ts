@@ -126,7 +126,13 @@ type EscapeReach={readonly callables:Set<Atom>;readonly iterators:Set<Cell>;read
  * reached the same way. */
 /** How an escape reaches a value. "handler" is a Proxy's handler: its
  * traps are called with it as this, the handler itself never is. */
-type EscapeReachKind="direct"|"argument"|"method"|"elements"|"species-elements"|"handler";
+/** How a native reaches an escaping value: "direct" may call it, "argument"
+ * and "method" read it (conversion methods and getters run), "elements"
+ * reads what an Array stores, "species-elements" also leaves its
+ * "constructor" to the modelled ArraySpeciesCreate, "handler" is a Proxy
+ * handler, and "alias" only aliases the object: the native may hand it back
+ * but reads no property of it (a %TypedArray%.prototype member's receiver). */
+type EscapeReachKind="direct"|"argument"|"method"|"elements"|"species-elements"|"handler"|"alias";
 const TRANSPARENT_CALL_OPERATIONS:ReadonlySet<string>=new Set(["call","apply","bind"]);
 /** Every Proxy handler trap and the operands it receives after the target
  * (sec-proxy-object-internal-methods-and-internal-slots). */
@@ -270,7 +276,29 @@ const SOURCE_OBJECT_PROTOTYPE_OPERATIONS:ReadonlyMap<string,Operation>=new Map([
  * methods, the accessor properties' getters (with @@toStringTag), the static
  * factories, and Uint8Array's base64 and hex members (ES2026 23.3.2, 23.3.3). */
 const TYPED_ARRAY_ITERATION_METHODS:readonly string[]=["keys","values","entries"];
+/** %TypedArray%.prototype's natives that call their callback (ES2026
+ * 23.2.3): with « kValue, 𝔽(k), O » and thisArg, with « accumulator,
+ * kValue, 𝔽(k), O » (reduce, reduceRight), or with two elements and an
+ * undefined this value (sort, toSorted, whose comparator may be undefined).
+ * kValue is an element of a TypedArray: a Number or a BigInt. */
+/** The %TypedArray%.prototype members that run code reachable from their
+ * receiver: TypedArraySpeciesCreate (ES2026 23.2.4.1) reads its
+ * "constructor" and @@species and constructs, and toLocaleString
+ * (23.2.3.31) invokes each element's toLocaleString. */
+const TYPED_ARRAY_RECEIVER_CODE:ReadonlySet<string>=new Set(["map","filter","slice","subarray","toLocaleString"].map(name=>`native-typed-array:${name}`));
+const TYPED_ARRAY_CALLBACK_NATIVES:ReadonlyMap<string,"element"|"reduce"|"compare">=new Map([
+    ...["forEach","map","filter","some","every","find","findIndex","findLast","findLastIndex"].map(name=>[`native-typed-array:${name}`,"element"] as const),
+    ...["reduce","reduceRight"].map(name=>[`native-typed-array:${name}`,"reduce"] as const),
+    ...["sort","toSorted"].map(name=>[`native-typed-array:${name}`,"compare"] as const)]);
 const TYPED_ARRAY_PROTOTYPE_GETTERS:readonly string[]=["buffer","byteLength","byteOffset","length","[Symbol.toStringTag]"];
+/** ValidateTypedArray (ES2026 23.2.4.4) rejects a Proxy receiver of a
+ * %TypedArray%.prototype member without asking it anything; only the
+ * members in TYPED_ARRAY_RECEIVER_CODE read its properties. The arguments
+ * (at most three) keep every internal method a native may perform. */
+const TYPED_ARRAY_PROXY_INTERNAL_METHODS:ReadonlyMap<string,readonly NativeProxyOperand[]>=new Map(
+    [...runtimeTypedArrayPrototypeMethods.keys(),...TYPED_ARRAY_ITERATION_METHODS,...TYPED_ARRAY_PROTOTYPE_GETTERS.map(name=>`get ${name}`)]
+        .map(name=>`native-typed-array:${name}`).filter(operation=>!TYPED_ARRAY_RECEIVER_CODE.has(operation))
+        .map(operation=>[operation,[0,1,2].map(operand=>({operand,traps:PROXY_TRAPS,chain:true}))] as const));
 const TYPED_ARRAY_STATIC_METHODS:readonly {name:string;length:number}[]=[{name:"from",length:1},{name:"of",length:0}];
 const UINT8_ARRAY_CODEC_MEMBERS:readonly {name:string;length:number;constructor:boolean}[]=[
     {name:"fromBase64",length:1,constructor:true},{name:"fromHex",length:1,constructor:true},
@@ -1315,6 +1343,7 @@ class SourceValueFlow {
     private readonly prototypeWrites = new Map<ts.Node,Map<string,Cell>>();
     private readonly writablePrototypes = new Map<ObjectOwner,Cell>();
     private readonly arrayIterations=new Map<ts.Node,Map<string,Cell>>();
+    private readonly typedArrayCallbacks=new Map<ts.Node,Set<string>>();
     private readonly arraySpeciesResults=new Map<ts.Node,Map<string,Cell>>();
     private readonly freshArrays=new Map<ts.Node,Map<string,{value:Cell;elements:Cell}>>();
     private readonly concatElements=new WeakMap<ts.Node,Cell>();
@@ -3180,6 +3209,7 @@ class SourceValueFlow {
         // (literals, constructions, functions, collections). Intrinsics stay
         // outside; their unmodelled members already read as native values.
         if(owner&&!sourceCallbacksOnly&&kind!=="handler"&&(atom.tag==="function"||this.sourceObjectOwners.has(owner)||this.ownerCreations.has(owner)||owner.collections||owner.collectionIterator)){this.nativeAlias(owner);this.pushEscapeReach(result,undefined,undefined,owner);}
+        if(kind==="alias")return result;
         if(atom.tag==="promise"){visit(atom.value);visit(atom.rejection);}
         if(atom.tag==="generator"){visit(atom.yielded);visit(atom.returned);}
         const transparent=kind==="method"&&atom.tag==="operation"&&TRANSPARENT_CALL_OPERATIONS.has(atom.operation);
@@ -3200,7 +3230,11 @@ class SourceValueFlow {
         if(!owner)return result;
         // A native whose ArraySpeciesCreate is modelled (species-elements) reads
         // its receiver's "constructor" (data or accessor) only in that model.
-        const skipped=(key:SourcePropertyKey|null):boolean=>kind==="species-elements"?key==="constructor":kind!=="direct"&&kind!=="elements"&&(key==="constructor"||key==="prototype"&&atom.tag==="function");
+        // A native that only reads a constructor never reads the object its
+        // "prototype" holds (GetPrototypeFromConstructor and OrdinaryHasInstance
+        // belong to calling it); a built-in constructor's "prototype" is a
+        // non-writable, non-configurable data property, so the read runs nothing.
+        const skipped=(key:SourcePropertyKey|null):boolean=>kind==="species-elements"?key==="constructor":kind!=="direct"&&kind!=="elements"&&(key==="constructor"||key==="prototype"&&(atom.tag==="function"||atom.tag==="builtin"));
         let inspect!:Rule;
         let opaque=false;
         let handlerAliased=false;
@@ -5520,9 +5554,14 @@ class SourceValueFlow {
                 // (a Symbol key none) and the global objects' shapes.
                 const from=origins??this.executionOrigins(context),domain=key===null&&keys?this.computedKeyDomain(keys):null;
                 const named=key!==null?[key]:domain&&!domain.numeric?domain.keys:null;
+                // A native value's [[Set]] or [[DefineOwnProperty]] runs no
+                // unknown code (its setters are intrinsic or escaped program
+                // accessors): when it is the global object, the binding
+                // receives the value the program stores, at this write.
+                const stored=this.isNativeValue(atom)&&mode!=="delete"&&value!==this.empty;
                 if(named&&context){
                     for(const name of named){
-                        if(typeof name==="string"&&!this.immutableGlobalBinding(name))this.copy(from,this.globalKeyMutation(name));
+                        if(typeof name==="string"&&!this.immutableGlobalBinding(name)){if(stored)this.copyWrite(value,this.globalKeyMutation(name),context);else this.copy(from,this.globalKeyMutation(name));}
                         this.globalKeyEvent(mode,context,name);
                     }
                 }
@@ -9603,6 +9642,38 @@ class SourceValueFlow {
         this.copy(elements,entry.input);
         return entry;
     }
+    /** A %TypedArray%.prototype callback native's calls of its callback
+     * (TYPED_ARRAY_CALLBACK_NATIVES): one repeated invocation with the
+     * values the algorithm passes. ValidateTypedArray and the element reads
+     * run no program code, so the callback receives a Number or BigInt
+     * element and an integer index, never a value unknown code chose. What
+     * it returns the native reads (ToBoolean, a comparator's ToNumber, the
+     * conversion map's result store performs) or returns (reduce), so it
+     * escapes as a native's own values do. */
+    private typedArrayCallback(mode:"element"|"reduce"|"compare",receiver:Cell,callback:Cell,extra:Cell|null,context:ts.Node,origins:Cell|undefined):void {
+        let calls=this.typedArrayCallbacks.get(context);if(!calls){calls=new Set();this.typedArrayCallbacks.set(context,calls);}
+        const key=mode+":"+receiver.id+":"+callback.id+":"+(extra?extra.id:"-");if(calls.has(key))return;calls.add(key);
+        const step=this.invocationContext(context,{repeated:true});
+        const caught=this.exceptionHandlers.get(context);if(caught)this.exceptionHandlers.set(step,caught);
+        const checked=this.newCell();
+        if(mode==="compare")this.rule([callback],()=>{for(const atom of callback.values)if(atom!==this.primitive(undefined))this.publish(checked,atom);});
+        else this.copy(callback,checked);
+        const target=this.callableTarget(checked,step);
+        const elements=this.newCell(),indices=this.newCell(),undefinedCell=this.newCell(),returned=this.newCell();
+        this.publish(elements,this.nonStringKinds(KIND_NUMERIC));this.publish(indices,this.numberValue());this.publish(undefinedCell,this.primitive(undefined));
+        let thisArg=undefinedCell,parts:Cell[];
+        if(mode==="reduce"){
+            // The accumulator is initialValue or the first element, then
+            // each normal return of the callback.
+            const accumulator=this.newCell();if(extra)this.copy(extra,accumulator);this.copy(elements,accumulator);
+            this.rule([returned],()=>{for(const atom of returned.values)if(atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.publish(accumulator,atom);});
+            parts=[accumulator,elements,indices,receiver];
+        }
+        else if(mode==="compare")parts=[elements,elements];
+        else {if(extra)thisArg=extra;parts=[elements,indices,receiver];}
+        this.invoke(step,target.callable,thisArg,parts.map(cell=>({cell,spread:false})),returned);
+        this.escapeCallableArgument(returned,context,false,"direct",origins);
+    }
     private arrayIteration(mode:ArrayIterationMode,receiver:Cell,callback:Cell,extra:Cell|null,context:ts.Node):Cell {
         let calls=this.arrayIterations.get(context);if(!calls){calls=new Map();this.arrayIterations.set(context,calls);}
         const key=mode+":"+receiver.id+":"+callback.id+":"+(extra?extra.id:"-"),previous=calls.get(key);if(previous)return previous;
@@ -12980,7 +13051,7 @@ class SourceValueFlow {
                     // arguments (and through their prototypes); ProxyCreate
                     // only checks that its operands are Objects.
                     if(atom.tag==="operation"&&!PROXY_FORWARDING_OPERATIONS.has(atom.operation)||atom.tag==="builtin"&&atom.name!=="Proxy"){
-                        const exact=NATIVE_PROXY_INTERNAL_METHODS.get(atom.tag==="operation"?atom.operation:"builtin:"+atom.name);
+                        const exact=NATIVE_PROXY_INTERNAL_METHODS.get(atom.tag==="operation"?atom.operation:"builtin:"+atom.name)??(atom.tag==="operation"?TYPED_ARRAY_PROXY_INTERNAL_METHODS.get(atom.operation):undefined);
                         if(exact)for(const {operand,traps,chain} of exact){
                             const input=operand==="receiver"?invocation.receiver:invocation.args?invocation.args[operand]:invocation.sequence?this.argumentPosition(invocation.sequence,operand):undefined;
                             if(input)this.proxyInternalMethod(input,traps,node,chain);
@@ -13052,6 +13123,14 @@ class SourceValueFlow {
                         // property algorithm is already opaque); it writes no
                         // ordinary property of its receiver or arguments.
                         const typedArrayNative=atom.tag==="operation"&&/^native-(typed-array|typed-array-static|uint8-codec):/.test(atom.operation);
+                        // A %TypedArray%.prototype member validates its receiver
+                        // (ValidateTypedArray, ES2026 23.2.4.4: no property read, a
+                        // Proxy or other object is rejected) and reaches its
+                        // elements through the exotic object's internal methods
+                        // (10.4.5): it runs nothing reachable from the receiver,
+                        // except TypedArraySpeciesCreate's "constructor" read and
+                        // toLocaleString's element calls (TYPED_ARRAY_RECEIVER_CODE).
+                        const receiverAliasOnly=atom.tag==="operation"&&atom.operation.startsWith("native-typed-array:")&&!TYPED_ARRAY_RECEIVER_CODE.has(atom.operation);
                         // A TypedArray native's own abrupt completion is one of
                         // its realm's errors; whatever a callback, getter or
                         // conversion it runs throws reaches the handler from
@@ -13156,13 +13235,19 @@ class SourceValueFlow {
                             // Another Realm's original global binding (a global function,
                             // constructor or namespace object) never uses its this value
                             // when called (ES2026 19.2-19.4): its receiver does not reach it.
-                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,arrayEffect&&!callsCallback?atom.tag==="operation"&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)?"species-elements":"elements":"direct",conditioned);
+                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,receiverAliasOnly?"alias":arrayEffect&&!callsCallback?atom.tag==="operation"&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)?"species-elements":"elements":"direct",conditioned);
                             // No ECMA-262 constructor's [[Construct]] writes its
                             // arguments: it reads them, iterates them or calls what
                             // they hold (those calls are the escape below).
                             const readsArguments=invocation.construct&&!!directCallees;
+                            // A TypedArray callback native calls its callback with
+                            // the values its algorithm passes (typedArrayCallback)
+                            // rather than the escape's unknown native values.
+                            const typedCallback=atom.tag==="operation"&&!proxy&&!invocation.construct&&invocation.args?TYPED_ARRAY_CALLBACK_NATIVES.get(atom.operation):undefined;
+                            if(typedCallback&&invocation.args![0])this.typedArrayCallback(typedCallback,nativeReceiver,invocation.args![0],invocation.args![1]??null,node,conditioned);
                             for (const [index,argument] of argumentsEscaping.entries()) {
                                 if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,mutation);
+                                if(typedCallback&&index===0)continue;
                                 this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned);
                             }
                         });
