@@ -1496,3 +1496,5 @@ Array.from length independence (2026-12-29): Array.from collects its iterable it
 - buffer-ordinary.
 
 Canonical dynamic-import targets (2026-12-29): dynamicImportSpecifiersFromCall returns its specifiers duplicate-free and in natural order, independently of the value analysis's publication order. tests/property/dynamic-import passes again, and foreign-keyed-writes now expects the exact Set/define result. Of the older property failures recorded above, array-algorithm-owner (600 s test timeout, about 130 GB) and buffer-ordinary remain.
+
+buffer-ordinary (2026-12-29): the test's expectation is now its subject's own checks, all true in the compiled program; the runner's and Node's Buffers each fail some of them and were never valid oracles. The compiled program passes every check. Of the older property failures, only array-algorithm-owner remains (a 600 s test timeout at about 130 GB).
