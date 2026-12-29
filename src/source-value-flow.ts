@@ -13428,16 +13428,12 @@ class SourceValueFlow {
                         this.watch(rule,invocation.receiver);
                         const plain=[...invocation.receiver.values].every(value=>value.tag==="builtin"&&value.name==="Array");
                         if(plain&&invocation.receiver.values.nonempty){
-                            // As a spread element: a represented List's values,
-                            // otherwise the values its iterator yields.
+                            // The values the items' iterator yields, merged into
+                            // the one element location of the site's fresh
+                            // Array: no per-index List is built, so the work
+                            // does not depend on the items' length.
                             const elements=this.newCell();
-                            let listed!:Rule;listed=this.rule([items],()=>{
-                                this.watchList(listed,items,node);
-                                for(const values of this.lists(items,node)){
-                                    if(values)for(const value of values)this.copy(value,elements);
-                                    else this.copy(this.iteratorElements(items,node),elements);
-                                }
-                            });
+                            this.copy(this.iteratorElements(items,node),elements);
                             // The array-like path (index properties) runs only
                             // when GetMethod(items, @@iterator) is undefined;
                             // it first takes LengthOfArrayLike(items): Get of
