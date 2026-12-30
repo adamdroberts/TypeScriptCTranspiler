@@ -110,7 +110,9 @@ type Operation = "object-value-of" | `promise-capability-executor:${number}` | `
 type Primitive = SourcePrimitive;
 /** Callables and collection-iterator cells reachable from one escaping value;
  * a sink forwards them into one escaping call. */
-type EscapeReach={readonly callables:Set<Atom>;readonly iterators:Set<Cell>;readonly owners:Set<ObjectOwner>;readonly parents:Set<EscapeReach>;readonly sink?:{callable(atom:Atom):void;iterator(cell:Cell):void;owner?(owner:ObjectOwner):void}};
+/** `proxies`: the Proxies the escaping native performs internal methods
+ * on (an aliased Proxy, `owners`, is only handed back). */
+type EscapeReach={readonly callables:Set<Atom>;readonly iterators:Set<Cell>;readonly owners:Set<ObjectOwner>;readonly proxies:Set<ObjectOwner>;readonly parents:Set<EscapeReach>;readonly sink?:{callable(atom:Atom):void;iterator(cell:Cell):void;owner?(owner:ObjectOwner):void;proxy?(owner:ObjectOwner):void}};
 /** direct: the value and everything reachable from it may be invoked.
  * argument: a native's non-callback argument, never invoked itself; what it
  * stores or inherits is reached as method. method: conversion methods,
@@ -138,6 +140,8 @@ const TRANSPARENT_CALL_OPERATIONS:ReadonlySet<string>=new Set(["call","apply","b
  * (sec-proxy-object-internal-methods-and-internal-slots). */
 const PROXY_TRAP_OPERANDS:ReadonlyMap<string,number>=new Map([["getPrototypeOf",0],["setPrototypeOf",1],["isExtensible",0],["preventExtensions",0],["getOwnPropertyDescriptor",1],["defineProperty",2],["has",1],["get",2],["set",3],["deleteProperty",1],["ownKeys",0],["apply",2],["construct",2]]);
 const PROXY_TRAPS:readonly string[]=[...PROXY_TRAP_OPERANDS.keys()];
+/** The traps whose first operand after the target is a property key. */
+const PROXY_KEY_TRAPS:ReadonlySet<string>=new Set(["getOwnPropertyDescriptor","defineProperty","has","get","set","deleteProperty"]);
 /** A property store's operands for the Proxy traps it calls: the property
  * key, the stored value (null when unknown) and the receiver. */
 type ProxyStoreOperands={readonly key:Cell;readonly value:Cell|null;readonly receiver:Cell};
@@ -3186,14 +3190,15 @@ class SourceValueFlow {
         const key=`${mode}:${kind}:${setters}:${retains}`;
         let reach=this.escapeReaches.get(key);if(!reach){reach={cells:new Map(),atoms:new Map()};this.escapeReaches.set(key,reach);}return reach;
     }
-    private newEscapeReach(sink?:EscapeReach["sink"]):EscapeReach {return {callables:new Set(),iterators:new Set(),owners:new Set(),parents:new Set(),...(sink?{sink}:{})};}
-    private pushEscapeReach(record:EscapeReach,callable?:Atom,iterator?:Cell,owner?:ObjectOwner):void {
+    private newEscapeReach(sink?:EscapeReach["sink"]):EscapeReach {return {callables:new Set(),iterators:new Set(),owners:new Set(),proxies:new Set(),parents:new Set(),...(sink?{sink}:{})};}
+    private pushEscapeReach(record:EscapeReach,callable?:Atom,iterator?:Cell,owner?:ObjectOwner,proxy?:ObjectOwner):void {
         const pending=[record];
         while(pending.length){
             const current=pending.pop()!;
             if(callable){if(current.callables.has(callable))continue;current.callables.add(callable);current.sink?.callable(callable);}
             else if(iterator){if(current.iterators.has(iterator))continue;current.iterators.add(iterator);current.sink?.iterator(iterator);}
             else if(owner){if(current.owners.has(owner))continue;current.owners.add(owner);current.sink?.owner?.(owner);}
+            else if(proxy){if(current.proxies.has(proxy))continue;current.proxies.add(proxy);current.sink?.proxy?.(proxy);}
             for(const parent of current.parents)pending.push(parent);
         }
     }
@@ -3202,6 +3207,7 @@ class SourceValueFlow {
         for(const callable of [...from.callables])this.pushEscapeReach(into,callable);
         for(const iterator of [...from.iterators])this.pushEscapeReach(into,undefined,iterator);
         for(const owner of [...from.owners])this.pushEscapeReach(into,undefined,undefined,owner);
+        for(const proxy of [...from.proxies])this.pushEscapeReach(into,undefined,undefined,undefined,proxy);
     }
     private escapeCellReach(input:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true,retains=true):EscapeReach {
         const reach=this.escapeReach(sourceCallbacksOnly,kind,setters,retains);
@@ -3257,7 +3263,10 @@ class SourceValueFlow {
         // they all stay callees. Unknown code (the direct kind) may call any.
         const numericKey=(key:SourcePropertyKey):boolean=>typeof key==="string"&&String(Number(key))===key;
         const readOnlyKey=(key:SourcePropertyKey):boolean=>numericKey(key)||!retains&&!this.nativeProtocolKey(key);
-        const storedAt=(key:SourcePropertyKey):EscapeReachKind=>kind!=="direct"&&readOnlyKey(key)?"argument":stored;
+        // A handler reaches a native only as the this value of the traps it
+        // calls (proxyInternalMethod at the escape), whose operands are the
+        // native's own.
+        const storedAt=(key:SourcePropertyKey):EscapeReachKind=>kind==="handler"||kind!=="direct"&&readOnlyKey(key)?"argument":stored;
         const owner=this.ordinaryOwner(atom);
         // Program state a native can hand back: objects the program created
         // (literals, constructions, functions, collections). Intrinsics stay
@@ -3344,7 +3353,7 @@ class SourceValueFlow {
             // A native reaches a Proxy's handler only as the this value of a
             // trap it calls: a handler that cannot have a trap stays out of
             // the escape (natives never read [[ProxyHandler]]).
-            if(owner.proxy){visit(owner.proxy.target);if(this.handlerMayHaveTrap(owner.proxy.handler,inspect))visit(owner.proxy.handler,"handler");}
+            if(owner.proxy){visit(owner.proxy.target);if(!sourceCallbacksOnly)this.pushEscapeReach(result,undefined,undefined,undefined,owner);if(this.handlerMayHaveTrap(owner.proxy.handler,inspect))visit(owner.proxy.handler,"handler");}
             for(const record of owner.collections?.values()??[]){
                 this.watch(inspect,record.changes);this.watch(inspect,record.shape);
                 for(const entry of record.entries.values()){visit(entry.key);visit(entry.value);}
@@ -3485,7 +3494,10 @@ class SourceValueFlow {
             if(algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque")))this.publish(ordinary,atom);
             else this.publish(other,atom);
         }});
-        this.writeProperty(other,null,this.empty,false,"set",context);
+        // The native's own mutation: its execution origins as native values
+        // (nativeOrigins), since the keys it writes hold what it read or was
+        // handed, never unknown code's values.
+        this.writeProperty(other,null,this.empty,false,"set",context,other,undefined,this.nativeOrigins(this.executionOrigins(context)));
         const indices=this.newCell();this.publish(indices,this.numberValue());
         if(effect.set){
             const values=this.newCell();this.copy(this.computedProperty(ordinary,indices,context),values);
@@ -3526,7 +3538,15 @@ class SourceValueFlow {
             if(atom.tag!=="unknown"||atom.native)this.publish(target,atom);
             else{if(unknownCode)this.publish(unknownCode,this.unknown);if(this.unknownCodeEscapes.has(context))this.activateOpaqueEffect(context);}
         },iterator:cell=>visit(this.directIteratorElements(cell,context)),
-            owner:owner=>this.recordEscapePoint(owner,context)});
+            owner:owner=>this.recordEscapePoint(owner,context),
+            // A native performs internal methods on the Proxies it reaches,
+            // each calling its trap with the Proxy's target, at any later
+            // native call: the traps run in this escape's invocation, whose
+            // throws reach nativeThrown.
+            proxy:owner=>{
+                const proxyAtom=this.ownerAtoms.get(owner)?.get("object");
+                if(proxyAtom)this.proxyInternalMethod(this.atomCell(proxyAtom),PROXY_TRAPS,invocation,true);
+            }});
         const visit=(input:Cell,as:EscapeReachKind="direct",retains=true):void=>{const key=input.id+":"+as+":"+retains;if(seen.has(key))return;seen.add(key);this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as,true,retains),sink);};
         this.escapedInvocationOrigins.set(invocation,context);
         if(!sourceCallbacksOnly)this.nativeEscapeInvocations.add(invocation);
@@ -5155,6 +5175,22 @@ class SourceValueFlow {
                     if(targets.natives&&context&&!forwarded.has(event)){forwarded.add(event);this.writeProperty(targets.natives,null,current.value,false,event.mode,context,targets.natives,event.keys);}
                     if(!targets.natives||context)continue;
                 }
+                // A Proxy whose handler may have one of the traps runs them
+                // (proxyTargetMethods) with the target, a property key, the
+                // stored value and the Proxy as the receiver (ES2026 10.5.6,
+                // 10.5.9, 10.5.10; a [[Set]] reaching it as OrdinarySet's
+                // receiver calls getOwnPropertyDescriptor and defineProperty).
+                // An absent trap forwards to the target, which may then hold
+                // the value.
+                if(owner.proxy&&context&&!forwarded.has(event)){
+                    forwarded.add(event);
+                    const traps=event.mode==="set"?["set","getOwnPropertyDescriptor","defineProperty"]:event.mode==="define"?["defineProperty"]:["deleteProperty"];
+                    this.proxyTargetMethods(owner,traps,context,false,{key:this.proxyTrapKey(),value:event.mode==="delete"?null:current.value,receiver:current.receiver});
+                    const targetsOf=owner.proxy.target,reached=new Set<Atom>();
+                    this.rule([targetsOf],()=>{for(const atom of targetsOf.values){if(reached.has(atom))continue;reached.add(atom);const target=this.ordinaryOwner(atom);if(target)this.copy(current.value,this.recordUnknownProperty(target,event.mode,event.context,event.keys).value);else if(this.isNativeValue(atom))this.writeProperty(this.atomCell(atom),null,current.value,false,event.mode,context,this.atomCell(atom),event.keys);}});
+                    continue;
+                }
+                if(owner.proxy&&context&&forwarded.has(event))continue;
                 if(context){
                     this.copy(this.executionOrigins(context),owner.shape);
                     this.activateOpaqueEffect(context);
@@ -5627,14 +5663,18 @@ class SourceValueFlow {
                 // unknown code (its setters are intrinsic or escaped program
                 // accessors): when it is the global object, the binding
                 // receives the value the program stores, at this write.
-                const stored=this.isNativeValue(atom)&&mode!=="delete"&&value!==this.empty;
+                // Any other change it makes (a deletion, a native's own
+                // mutation, a store under an unknown key) leaves the bindings
+                // native values, not unknown code's: the stored value escaped
+                // to natives above, so a native value covers it.
+                const native=this.isNativeValue(atom),stored=native&&mode!=="delete"&&value!==this.empty,changed=native&&context?this.nativeOrigins(from):from;
                 if(named&&context){
                     for(const name of named){
-                        if(typeof name==="string"&&!this.immutableGlobalBinding(name)){if(stored)this.copyWrite(value,this.globalKeyMutation(name),context);else this.copy(from,this.globalKeyMutation(name));}
+                        if(typeof name==="string"&&!this.immutableGlobalBinding(name)){if(stored)this.copyWrite(value,this.globalKeyMutation(name),context);else this.copy(changed,this.globalKeyMutation(name));}
                         this.globalKeyEvent(mode,context,name);
                     }
                 }
-                else this.copy(from,this.globalMutation);
+                else this.copy(changed,this.globalMutation);
                 // A native value's setters are intrinsic (they throw that
                 // Realm's errors) or program accessors of an object that
                 // reached a native, which run through an escape and throw into
@@ -6692,13 +6732,15 @@ class SourceValueFlow {
         const prior=this.proxyReads.get(signature);if(prior)return prior;
         const result=this.newCell();this.proxyReads.set(signature,result);
         const method=this.property(proxy.handler,trap,context),callee=this.newCell(),property=this.newCell(),receiver=receiverInput??this.newCell();
-        this.publish(property,key===null?this.unknown:this.primitive(key));if(!receiverInput)this.publish(receiver,{tag:"object",owner});
+        if(key===null)this.copy(this.proxyTrapKey(),property);else this.publish(property,this.primitive(key));if(!receiverInput)this.publish(receiver,{tag:"object",owner});
         this.rule([method],()=>{for(const atom of method.values){
             if(atom!==this.primitive(undefined)&&atom!==this.primitive(null))this.publish(callee,atom);
             else if(trap==="ownKeys"||trap==="getOwnPropertyDescriptor")this.publish(result,this.unknown);
             else if(trap==="has") {
                 if(key!==null)this.copy(this.hasProperty(proxy.target,key,context!),result);
-                else{this.publish(result,this.unknown);this.activateOpaqueEffect(context!);}
+                // The target's [[HasProperty]] at an unknown key runs only the
+                // has traps of the Proxies on its prototype chain (10.1.7.1).
+                else{this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));this.proxyInternalMethod(proxy.target,["has"],context!,true);}
             }
             else if(trap==="get") {
                 if(key!==null)this.copy(this.property(proxy.target,key,context,false,receiver),result);
@@ -6711,11 +6753,12 @@ class SourceValueFlow {
             this.copy(returned,result);const truth=this.booleanPrimitive(returned);let opened=false;
             this.rule([truth],()=>{if(!opened&&truth.values.has(this.primitive(false))){
                 opened=true;
-                // False trap results additionally inspect target descriptor
-                // and extensibility invariants. Their exotic effects are
-                // unrepresented, so retain the opaque target worklist.
-                const caught=this.exceptionHandlers.get(context!);if(caught)this.publish(caught,this.unknown);
-                this.onActive(context!,()=>{this.opaqueEffect(context!);this.escapeCallableArgument(proxy.target,context!);});
+                // A false trap result is checked against the target (ES2026
+                // 10.5.7 step 9): its [[GetOwnProperty]] and [[IsExtensible]],
+                // which run only the traps of a Proxy target, and a TypeError
+                // when the check fails.
+                const caught=this.exceptionHandlers.get(context!);if(caught)this.publish(caught,this.nativeException(context!,"TypeError"));
+                this.proxyInternalMethod(proxy.target,["getOwnPropertyDescriptor","isExtensible"],context!,false);
             }});
         }
         return result;
@@ -6933,6 +6976,12 @@ class SourceValueFlow {
      * the receiver) for its set, getOwnPropertyDescriptor and defineProperty
      * traps; the result is the operation's own. Returns the trap read, which
      * selects forwarding or the invariant checks. */
+    /** An unknown property key: a String or a Symbol. */
+    private proxyTrapKey():Cell {
+        if(!this.proxyTrapKeyCell){const key=this.newCell();this.publish(key,this.unknownString);this.publish(key,this.nonStringKinds(KIND_SYMBOL));this.proxyTrapKeyCell=key;}
+        return this.proxyTrapKeyCell;
+    }
+    private proxyTrapKeyCell:Cell|undefined;
     private proxyTrapCall(owner:ObjectOwner,trap:string,context:ts.Node,store?:ProxyStoreOperands):Cell {
         const proxy=owner.proxy!;
         let calls=this.proxyTrapCalls.get(context);if(!calls){calls=new Map();this.proxyTrapCalls.set(context,calls);}
@@ -6944,7 +6993,9 @@ class SourceValueFlow {
         if(store&&trap==="set")operands.push(...[store.key,store.value??operand,store.receiver].map(cell=>({cell,spread:false})));
         else if(store&&trap==="defineProperty")operands.push({cell:store.key,spread:false},{cell:this.proxyTrapDescriptor(context,store.value??undefined),spread:false});
         else if(store&&trap==="getOwnPropertyDescriptor")operands.push({cell:store.key,spread:false});
-        else for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:trap==="defineProperty"&&index===1?this.proxyTrapDescriptor(context):operand,spread:false});
+        // Every trap taking a property key receives one (ES2026 10.5.5-10.5.10:
+        // P is a String or a Symbol), never an object to convert.
+        else for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:trap==="defineProperty"&&index===1?this.proxyTrapDescriptor(context):index===0&&PROXY_KEY_TRAPS.has(trap)?this.proxyTrapKey():operand,spread:false});
         const returned=this.newCell();this.proxyTrapResults.set(method,returned);
         this.invoke(context,callee,proxy.handler,operands,returned);
         return method;
@@ -8340,6 +8391,24 @@ class SourceValueFlow {
         let values=calls.get(key);if(!values){values=this.newCell();calls.set(key,values);}
         this.copy(elements,values);return values;
     }
+    /** CreateArrayFromList(argumentsList) at a call site (ES2026 7.3.18):
+     * a fresh Array whose index keys and length are the arguments' when
+     * they are known, else one location for every argument value. */
+    private argumentArray(context:ts.Node,key:string,args:readonly Cell[]|null,sequence:ArgumentSequence|null):Cell {
+        if(!args){
+            const elements=this.newCell();
+            if(sequence)this.copy(this.allArgumentValues(sequence),elements);else this.publish(elements,this.nativeUnknown);
+            return this.arrayOfValues(context,key+"-arguments",elements);
+        }
+        let calls=this.argumentArrays.get(context);if(!calls){calls=new Map();this.argumentArrays.set(context,calls);}
+        const signature=key+":"+args.map(cell=>cell.id).join(","),prior=calls.get(signature);if(prior)return prior;
+        const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell()};calls.set(signature,value);
+        const length=this.newCell();this.publish(length,this.primitive(args.length));this.defineField(owner,"length",length,false);
+        this.arrayOwner(context,owner);
+        for(const [index,cell] of args.entries())this.defineField(owner,String(index),cell,true);
+        this.publish(value,{tag:"object",owner});return value;
+    }
+    private readonly argumentArrays=new Map<ts.Node,Map<string,Cell>>();
     /** The one fresh Array a site allocates under `key`; every elements
      * cell a later request passes is collected into it too, so a site
      * whose inputs differ between requests still holds all of them. */
@@ -10125,7 +10194,16 @@ class SourceValueFlow {
             for(const key of names??[...owner.fields.keys(),...owner.accessors.keys()])add(key);
             const location=this.unknownPropertyLocations.get(owner);if(location)locations.add(location.value);
             const accessor=owner.accessors.get(null);if(accessor){getters.add(accessor.get);unknownKeys=true;}
-            if(owner.proxy){locations.add(this.proxyReadEffects(owner,null,"get",context));opaque=true;generic=true;}
+            // A Proxy's [[Get]] and [[HasProperty]] at an index or numeric key
+            // run its get and has traps with that key (ES2026 10.5.8, 10.5.7;
+            // proxyReadEffects), or forward to its target: its keys are
+            // unknown, not its code. Enumerating every own key also runs
+            // ownKeys and getOwnPropertyDescriptor, which stay opaque here.
+            if(owner.proxy){
+                locations.add(this.proxyReadEffects(owner,null,"get",context));
+                if(domain==="all"){opaque=true;generic=true;}
+                else{unknownKeys=true;this.proxyReadEffects(owner,null,"has",context);}
+            }
             if(atom.tag==="global")for(const key of runtimeGlobalBindings.keys())add(key);
             if(owner.prototype){
                 this.watch(rule,owner.prototype);
@@ -13185,6 +13263,11 @@ class SourceValueFlow {
                     const proxy=this.ordinaryOwner(atom)?.proxy;
                     if(proxy){
                         this.watch(rule,proxy.target);this.watch(rule,proxy.handler);
+                        // ProxyCreate gives the Proxy [[Call]] and [[Construct]]
+                        // only when its target has them (ES2026 10.5.15 steps
+                        // 6-7): calling one over a non-callable target throws a
+                        // TypeError before any trap is read.
+                        if(!proxy.callable){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
                         const trap=this.property(proxy.handler,invocation.construct?"construct":"apply",node);this.watch(rule,trap);
                         // The target receives the call: Call(target, thisArgument,
                         // argumentsList) or Construct(target, argumentsList,
@@ -13192,17 +13275,44 @@ class SourceValueFlow {
                         // Proxy is never %eval%, so the call is never a direct eval.
                         if(!invocation.boundPath.has(atom)){
                             worklist.push({...invocation,target:proxy.target,direct:false,boundPath:new Set([...invocation.boundPath,atom]),...(invocation.construct?{newTarget:invocation.newTarget??invocation.target}:{})});
-                            if(!handled(atom,signature+":proxy"))this.opaqueCallableCaptures(trap,node);
                         }
+                        // A trap the analysis cannot call (an unrepresented
+                        // handler's) writes its captures at this call.
+                        const ordinaryHandler=[...proxy.handler.values].every(value=>{const owner=this.ordinaryOwner(value);return !!owner&&!owner.proxy;});
+                        if(!ordinaryHandler&&!handled(atom,signature+":opaque-trap"))this.opaqueCallableCaptures(trap,node);
                         // [[Call]]/[[Construct]] step: GetMethod(handler, trap) is
                         // undefined, so the operation is exactly the target's. Only
-                        // an ordinary handler's read is that GetMethod; a present
-                        // trap keeps the opaque result (trap invariants are not
-                        // projected yet). An unread trap waits for its value.
-                        if([...proxy.handler.values].every(value=>{const owner=this.ordinaryOwner(value);return !!owner&&!owner.proxy;})){
+                        // an ordinary handler's read is that GetMethod. An unread
+                        // trap waits for its value.
+                        if(ordinaryHandler){
                             if(!trap.values.nonempty)continue;
-                            // A throwing trap read (an accessor) throws from the call itself.
-                            if([...trap.values].every(value=>value===this.primitive(undefined)||value===this.primitive(null)||value===this.abrupt))continue;
+                            // A present trap is called as the program's function
+                            // (ES2026 10.5.12 [[Call]] steps 7-8, 10.5.13 [[Construct]]
+                            // steps 7-11): Call(trap, handler, « target, thisArgument,
+                            // argArray ») or « target, argArray, newTarget », where
+                            // argArray is a fresh Array of the arguments. A
+                            // non-callable trap throws a TypeError (GetMethod), and so
+                            // does a construct trap returning a non-Object. A throwing
+                            // trap read (an accessor) throws from the call itself.
+                            if(!handled(atom,signature+":trap")){
+                                const present=this.newCell();
+                                this.rule([trap],()=>{for(const value of trap.values)if(value!==this.primitive(undefined)&&value!==this.primitive(null)&&value!==this.abrupt)this.publish(present,value);});
+                                const method=this.callableTarget(present,node);
+                                this.copy(method.completion,result);
+                                const list=this.argumentArray(node,invocation.construct?"construct":"apply",invocation.args,invocation.sequence),returned=this.newCell();
+                                const operands:ListPart[]=invocation.construct?
+                                    [{cell:proxy.target,spread:false},{cell:list,spread:false},{cell:invocation.newTarget??invocation.target,spread:false}]:
+                                    [{cell:proxy.target,spread:false},{cell:invocation.receiver,spread:false},{cell:list,spread:false}];
+                                this.invoke(node,method.callable,proxy.handler,operands,returned);
+                                if(!invocation.construct)this.copy(returned,result);
+                                else this.rule([returned],()=>{
+                                    for(const value of returned.values)if(value.tag==="abrupt"||value.tag==="pending-source")this.publish(result,value);
+                                    const kinds=this.primitiveKinds(returned);
+                                    if(kinds&(KIND_OBJECT|KIND_FUNCTION))for(const value of returned.values)if(value.tag!=="abrupt"&&value.tag!=="pending-source"&&value.tag!=="primitive")this.publish(result,value);
+                                    if(kinds&KIND_PRIMITIVE){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
+                                });
+                            }
+                            continue;
                         }
                     }
                     // A native performs internal methods on its receiver and

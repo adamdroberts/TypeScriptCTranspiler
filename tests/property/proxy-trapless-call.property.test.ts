@@ -14,8 +14,9 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
 // %eval%, so a call through one is an indirect eval.
 // Partitions: handler (no trap, trap undefined, trap null, prototype without
 // the trap) x target (%eval%, function, class, receiver-returning function)
-// x operation (call, construct). A present trap stays opaque and fails closed
-// when it could reach %eval%. The stress is a 64-deep Proxy chain over %eval%.
+// x operation (call, construct). A present trap is called as the program's
+// function with « target, thisArgument, argArray » (ES2026 10.5.12), so what it
+// forwards to %eval% is proposed. The stress is a 64-deep Proxy chain over %eval%.
 const depth=64;
 const program=`
 globalThis.x = 'global';
@@ -61,19 +62,20 @@ test('a trapless Proxy call or construct is its target operation, matching Node'
  }finally{await rm(directory,{recursive:true,force:true});}
 },600_000);
 
-test('a Proxy whose trap may run code reaching %eval% fails closed',async()=>{
+test('a Proxy whose trap may reach %eval% proposes what the trap forwards',async()=>{
  const directory=await mkdtemp(join(tmpdir(),'tsc2c-proxy-trap-'));
  try{
   // An unknown choice list (null) is the fail-closed unknown eval site.
-  const unknownSite=async(trap:string)=>{
+  const sites=async(trap:string)=>{
    const entry=join(directory,'main.js');
    await writeFile(entry,`var p = new Proxy(eval, ${trap}); p(); p("1");\n`);
    const program=ts.createProgram([entry],{allowJs:true,noLib:true});
-   return sourceEvaluationInvocations(program,{roots:[entry]}).some(invocation=>invocation.choices===null);
+   return sourceEvaluationInvocations(program,{roots:[entry]}).map(invocation=>invocation.choices);
   };
-  for(const trap of ['({})','({ apply: undefined })','({ apply: null })','Object.create({})','({ get apply() { return undefined; } })'])
-   expect({trap,unknown:await unknownSite(trap)}).toEqual({trap,unknown:false});
-  for(const trap of ['({ apply(t, r, a) { return 1; } })','Object.create({ apply: (t, r, a) => 1 })'])
-   expect({trap,unknown:await unknownSite(trap)}).toEqual({trap,unknown:true});
+  for(const trap of ['({})','({ apply: undefined })','({ apply: null })','Object.create({})','({ get apply() { return undefined; } })',
+   '({ apply(t, r, a) { return 1; } })','Object.create({ apply: (t, r, a) => 1 })','({ apply(t, r, a) { return Reflect.apply(t, r, a); } })','({ apply: (t, r, a) => t(...a) })']){
+   const choices=await sites(trap);
+   expect({trap,unknown:choices.some(choice=>choice===null),covered:choices.some(choice=>choice?.includes('1'))}).toEqual({trap,unknown:false,covered:true});
+  }
  }finally{await rm(directory,{recursive:true,force:true});}
 });
