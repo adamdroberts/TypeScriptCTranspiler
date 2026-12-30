@@ -4,8 +4,11 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
 
 /* Array.prototype.concat and slice (ES2026 23.1.3.2, 23.1.3.28) read their
  * receiver's and arguments' elements and copy them into the array
- * ArraySpeciesCreate returns; the analysis models that array (its elements
- * and its species construction). The native keeps no reference to any
+ * ArraySpeciesCreate returns; toReversed, toSorted, toSpliced and with
+ * (23.1.3.33, 23.1.3.34, 23.1.3.35, 23.1.3.39) copy them, and the items or
+ * value they are given, into a new Array (ArrayCreate). The analysis models
+ * those arrays (their elements, and concat's and slice's species
+ * construction). The native keeps no reference to any
  * element: an element reaches the program again only through the returned
  * array, never as a value some native hands back. So an object copied this
  * way is not program state a native can return, and a function the program
@@ -31,7 +34,8 @@ function evaluated(source:string):unknown[] {
  return seen;
 }
 
-const COPIES=[['[1].concat([X])',1],['[X].concat([])',0],['[1].concat(X)',1],['[X].slice(0)',0],['[1,X].slice(1)',0],['[[X]].concat([X]).concat([1])',1]] as const;
+const COPIES=[['[1].concat([X])',1],['[X].concat([])',0],['[1].concat(X)',1],['[X].slice(0)',0],['[1,X].slice(1)',0],['[[X]].concat([X]).concat([1])',1],
+ ['[X,1].toReversed()',1],['[X].toSorted()',0],['[1,X].toSpliced(0,1)',0],['[1].toSpliced(0,0,X)',0],['[1].with(0,X)',0],['[X,1].with(1,2)',0]] as const;
 const OBJECTS=['BigInt64Array','{}','function(){}'] as const;
 
 test('an element concat or slice copies is not one a native can hand back',()=>{
@@ -54,3 +58,17 @@ test('a copied element\'s accessors still run',()=>{
  const actual=evaluated(source),choices=proposed(source);
  expect({actual,covered:choices[0]===null||(actual as string[]).every(value=>choices[0]!.includes(value))}).toEqual({actual:['g;'],covered:true});
 },120_000);
+
+/* The copying natives convert their index and count arguments
+ * (ToIntegerOrInfinity: start, end, skipCount, index), so a valueOf or
+ * @@toPrimitive member there runs; a non-protocol member of an argument
+ * does not. Each form is compared with the program's own run. */
+test('converted arguments of the copying natives still run their conversions',()=>{
+ const CONVERTED=['[1,2].slice(@)','[1,2].slice(0,@)','[1,2].toSpliced(@)','[1,2].toSpliced(0,@)','[1,2].with(@,3)','[1].concat([1].slice(@))'] as const;
+ const MEMBERS=['{valueOf:function(){ s="v;"; return 0; }}','{[Symbol.toPrimitive]:function(){ s="v;"; return 0; }}','{toString:function(){ s="v;"; return "0"; }, valueOf:null}'] as const;
+ for(const form of CONVERTED)for(const member of MEMBERS){
+  const source=['var s="a;";',`try{ var r=${form.replace('@',member)}; }catch(e){}`,'eval(s);'].join('\n');
+  const actual=evaluated(source),choices=proposed(source);
+  expect({source,actual,covered:choices[0]===null||(actual as string[]).every(value=>choices[0]!.includes(value))}).toEqual({source,actual:['v;'],covered:true});
+ }
+},300_000);

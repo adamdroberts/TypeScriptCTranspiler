@@ -358,6 +358,15 @@ const NATIVE_ARRAY_RECEIVER_EFFECTS:ReadonlyMap<string,NativeArrayReceiverEffect
  * the native keeps no reference to it, so it does not escape. */
 const COMPARED_ARGUMENT_NATIVES:ReadonlyMap<string,ReadonlySet<number>>=new Map(
     ["native-array","native-typed-array"].flatMap(prefix=>["indexOf","lastIndexOf","includes"].map(name=>[`${prefix}:${name}`,new Set([0])] as const)));
+/** Named keys under which a native may call a stored member of an object
+ * it is handed (nativeProtocolKey). */
+const NATIVE_PROTOCOL_STRING_KEYS:ReadonlySet<string>=new Set(["toString","valueOf","toLocaleString","toJSON","toISOString","then","resolve","next","return","throw","exec","has","keys","add","set","get","join","constructor"]);
+const NATIVE_PROTOCOL_SYMBOL_NAMES:readonly string[]=["toPrimitive","iterator","asyncIterator","match","matchAll","replace","search","split","species","hasInstance","dispose","asyncDispose"];
+/** Array.prototype natives whose result is a fresh array of the receiver's
+ * elements (slice: ArraySpeciesCreate; toReversed, toSorted, toSpliced,
+ * with: ArrayCreate), with the argument position from which the inserted
+ * values start (toSpliced's items, with's value), or null. */
+const COPYING_ARRAY_RESULTS:ReadonlyMap<string,number|null>=new Map([["native-array:slice",null],["native-array:toReversed",null],["native-array:toSorted",null],["native-array:toSpliced",2],["native-array:with",1]]);
 const SPECIES_MODELLED_ARRAY_NATIVES:ReadonlySet<string>=new Set(["native-array:slice","native-array:concat"]);
 /** Opaque Array.prototype natives whose normal completion has a fixed
  * primitive kind whatever their receiver holds (ES2026 23.1.3): indexOf and
@@ -3204,10 +3213,25 @@ class SourceValueFlow {
         });
         return current;
     }
+    /** Whether a native may call the value stored under `key` on an object
+     * it is handed (ES2026: OrdinaryToPrimitive and Symbol.toPrimitive,
+     * toLocaleString, toJSON and toISOString; GetIterator and the iterator
+     * record's next/return/throw; PromiseResolve's then and the constructor's
+     * resolve; RegExp exec and the String-method Symbol hooks; GetSetRecord's
+     * has and keys; the Map/Set/WeakMap/WeakSet constructors' set and add;
+     * a property descriptor's get and set; Array.prototype.toString's join;
+     * SpeciesConstructor's constructor and @@species; instanceof's
+     * @@hasInstance; DisposeResources' @@dispose and @@asyncDispose). */
+    private nativeProtocolKey(key:SourcePropertyKey):boolean {
+        if(typeof key==="string")return NATIVE_PROTOCOL_STRING_KEYS.has(key);
+        for(const name of NATIVE_PROTOCOL_SYMBOL_NAMES)if(this.wellKnownSymbols.get(name)===key)return true;
+        return false;
+    }
     /** `retains` false: the native keeps no reference to what it reaches and
      * hands none of it back except through a result the analysis models (the
      * array concat and slice return), so reached objects are read and called
-     * as usual but not aliased as native-visible program state. */
+     * as usual (their protocol members, getters and conversions) but not
+     * aliased as native-visible program state. */
     private escapeAtomReach(atom:Atom,current:Cell,sourceCallbacksOnly:boolean,kind:EscapeReachKind="direct",setters=true,retains=true):EscapeReach {
         const reach=this.escapeReach(sourceCallbacksOnly,kind,setters,retains);
         let record=reach.atoms.get(atom);if(record)return record;
@@ -3222,10 +3246,18 @@ class SourceValueFlow {
         // value stored at an index of an object a native only reads (an
         // element concat copies) is itself read, its own methods and getters
         // reached as an argument's are.
-        // A native that only copies what it reads (retains false: concat,
-        // slice) calls no stored value; its reads still run getters, which the
-        // accessors below reach as callables.
-        const storedAt=(key:SourcePropertyKey):EscapeReachKind=>!retains||kind!=="direct"&&typeof key==="string"&&String(Number(key))===key?"argument":stored;
+        // A native invokes a stored value only as a protocol member or a
+        // callback, never through a canonical numeric key: a value at an index
+        // of an object a native only reads is itself read. When the native
+        // also keeps no reference (retains false), it calls a stored member
+        // only under a protocol key (nativeProtocolKey); any other key's value
+        // is read, its own protocol members and getters reached as an
+        // argument's are. A retained object may be handed back as a native
+        // value, through which the program may call any of its members, so
+        // they all stay callees. Unknown code (the direct kind) may call any.
+        const numericKey=(key:SourcePropertyKey):boolean=>typeof key==="string"&&String(Number(key))===key;
+        const readOnlyKey=(key:SourcePropertyKey):boolean=>numericKey(key)||!retains&&!this.nativeProtocolKey(key);
+        const storedAt=(key:SourcePropertyKey):EscapeReachKind=>kind!=="direct"&&readOnlyKey(key)?"argument":stored;
         const owner=this.ordinaryOwner(atom);
         // Program state a native can hand back: objects the program created
         // (literals, constructions, functions, collections). Intrinsics stay
@@ -3276,7 +3308,7 @@ class SourceValueFlow {
             if(location){
                 this.watch(inspect,location.keys);
                 const domain=kind!=="direct"?this.computedKeyDomain(location.keys):null;
-                visit(location.value,!retains||domain&&domain.keys.every(key=>typeof key==="string"&&String(Number(key))===key)?"argument":stored);
+                visit(location.value,domain&&domain.keys.every(readOnlyKey)?"argument":stored);
             }
             // An %WrapForValidIteratorPrototype% object calls its [[Iterated]]
             // record's next method on the iterator (and the iterator's return).
@@ -8300,6 +8332,14 @@ class SourceValueFlow {
         this.templateObjects.set(node,strings.cell);
         return strings.cell;
     }
+    /** The one values cell a copying native's site collects its receiver's
+     * elements and inserted values into (copied once per site and native). */
+    private readonly copiedArrayValueCells=new Map<ts.Node,Map<string,Cell>>();
+    private copiedArrayValues(context:ts.Node,key:string,elements:Cell):Cell {
+        let calls=this.copiedArrayValueCells.get(context);if(!calls){calls=new Map();this.copiedArrayValueCells.set(context,calls);}
+        let values=calls.get(key);if(!values){values=this.newCell();calls.set(key,values);}
+        this.copy(elements,values);return values;
+    }
     /** The one fresh Array a site allocates under `key`; every elements
      * cell a later request passes is collected into it too, so a site
      * whose inputs differ between requests still holds all of them. */
@@ -13244,9 +13284,12 @@ class SourceValueFlow {
                         // toLocaleString's element calls (TYPED_ARRAY_RECEIVER_CODE).
                         const receiverAliasOnly=atom.tag==="operation"&&atom.operation.startsWith("native-typed-array:")&&!TYPED_ARRAY_RECEIVER_CODE.has(atom.operation);
                         // slice and concat copy what they read into the array
-                        // their modelled ArraySpeciesCreate returns and keep no
-                        // reference: what they reach is not aliased.
-                        const copiesOnly=atom.tag==="operation"&&!proxy&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation);
+                        // their modelled ArraySpeciesCreate returns, and
+                        // toReversed, toSpliced, with and toSorted (without a
+                        // comparator) into a modelled new Array; they keep no
+                        // reference, so what they reach is not aliased.
+                        const copiesOnly=atom.tag==="operation"&&!proxy&&(SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)||COPYING_ARRAY_RESULTS.has(atom.operation)&&
+                            (atom.operation!=="native-array:toSorted"||!!invocation.args&&(invocation.args.length===0||invocation.args.every(argument=>[...argument.values].every(value=>value===this.primitive(undefined))))));
                         // A TypedArray native's own abrupt completion is one of
                         // its realm's errors; whatever a callback, getter or
                         // conversion it runs throws reaches the handler from
@@ -13274,14 +13317,23 @@ class SourceValueFlow {
                             else if(kind==="boolean"){this.publish(result!,this.primitive(true));this.publish(result!,this.primitive(false));}
                             else this.publish(result!,this.numberValue());
                         }
-                        // slice (ArraySpeciesCreate), toReversed and toSorted
-                        // (ArrayCreate) return a fresh array of the receiver's
-                        // element values, read at an unknown index (getters
-                        // run there; the conversions and callbacks are the
-                        // escape's below, the species constructor is
-                        // arraySpeciesCreate's).
-                        else if(atom.tag==="operation"&&(atom.operation==="native-array:slice"||atom.operation==="native-array:toReversed"||atom.operation==="native-array:toSorted")){
-                            const objects=this.toObject(invocation.receiver,node),elements=this.computedProperty(objects,this.anyNumberKey(),node),fresh=this.arrayOfValues(node,atom.operation,elements);
+                        // slice (ArraySpeciesCreate), toReversed, toSorted,
+                        // toSpliced and with (ArrayCreate) return a fresh array
+                        // of the receiver's element values, read at an unknown
+                        // index (getters run there; the conversions and
+                        // callbacks are the escape's below, the species
+                        // constructor is arraySpeciesCreate's), and of the
+                        // items toSpliced inserts or the value with sets.
+                        else if(atom.tag==="operation"&&COPYING_ARRAY_RESULTS.has(atom.operation)){
+                            const objects=this.toObject(invocation.receiver,node),elements=this.computedProperty(objects,this.anyNumberKey(),node);
+                            const inserted=COPYING_ARRAY_RESULTS.get(atom.operation)!;
+                            let values=elements;
+                            if(inserted!==null){
+                                values=this.copiedArrayValues(node,atom.operation,elements);
+                                if(invocation.args)for(const argument of invocation.args.slice(inserted))this.copy(argument,values);
+                                else if(invocation.sequence)this.copy(this.allArgumentValues(invocation.sequence),values);
+                            }
+                            const fresh=this.arrayOfValues(node,atom.operation,values);
                             this.copy(atom.operation==="native-array:slice"?this.arraySpeciesCreate(objects,fresh,elements,node):fresh,result!);
                         }
                         // concat (ES2026 23.1.3.2) collects into ArraySpeciesCreate(O, 0)
@@ -13353,7 +13405,9 @@ class SourceValueFlow {
                             // elements, which the callback may call: an escaped callback
                             // receives unknown native values, so the elements it may be
                             // handed stay direct callees of the escape.
-                            const callsCallback=directCallees==="all"||!!directCallees&&directCallees.size>0;
+                            // toSorted without a comparator (copiesOnly) calls none:
+                            // SortCompare converts the elements (ES2026 23.1.3.30.2).
+                            const callsCallback=!(copiesOnly&&atom.tag==="operation"&&atom.operation==="native-array:toSorted")&&(directCallees==="all"||!!directCallees&&directCallees.size>0);
                             // Another Realm's original global binding (a global function,
                             // constructor or namespace object) never uses its this value
                             // when called (ES2026 19.2-19.4): its receiver does not reach it.
