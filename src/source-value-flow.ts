@@ -8409,6 +8409,11 @@ class SourceValueFlow {
         this.publish(value,{tag:"object",owner});return value;
     }
     private readonly argumentArrays=new Map<ts.Node,Map<string,Cell>>();
+    private unknownArgumentCell:Cell|undefined;
+    private unknownArgument():Cell {
+        if(!this.unknownArgumentCell){this.unknownArgumentCell=this.newCell();this.publish(this.unknownArgumentCell,this.unknown);}
+        return this.unknownArgumentCell;
+    }
     /** The one fresh Array a site allocates under `key`; every elements
      * cell a later request passes is collected into it too, so a site
      * whose inputs differ between requests still holds all of them. */
@@ -9457,6 +9462,45 @@ class SourceValueFlow {
         return result;
     }
     /** ToObject differs from the Object constructor at null and undefined. */
+    /** __lookupGetter__ / __lookupSetter__ (ES2026 B.2.2.4, B.2.2.5): the
+     * [[Get]] or [[Set]] of the first accessor property with the key on the
+     * receiver's prototype chain, else undefined. Whatever the key, the
+     * result is one of the chain's accessor functions: the program's
+     * accessors, a builtin's native ones, or what a Proxy's
+     * getOwnPropertyDescriptor trap returns in its descriptor; the chain
+     * walk itself runs only those traps (NATIVE_PROXY_INTERNAL_METHODS). */
+    private legacyAccessorLookup(receiver:Cell,kind:"get"|"set",context:ts.Node):Cell {
+        let calls=this.legacyAccessorLookups.get(context);if(!calls){calls=new Map();this.legacyAccessorLookups.set(context,calls);}
+        const signature=kind+":"+receiver.id,prior=calls.get(signature);if(prior)return prior;
+        const result=this.newCell(),objects=this.toObject(receiver,context),visited=new Set<ObjectOwner>(),inputs=new Set<Cell>([objects]);calls.set(signature,result);
+        this.publish(result,this.primitive(undefined));
+        let rule!:Rule;rule=this.rule([objects],()=>{
+            const pending=[...inputs];
+            while(pending.length){
+                const input=pending.pop()!;
+                for(const atom of input.values){
+                    if(atom.tag==="abrupt"||atom.tag==="pending-source"||atom===this.primitive(null))continue;
+                    const owner=this.ordinaryOwner(atom);
+                    if(!owner){this.publish(result,this.isNativeValue(atom)?this.nativeUnknown:this.unknown);continue;}
+                    if(visited.has(owner))continue;visited.add(owner);
+                    if(atom.tag!=="object"&&atom.tag!=="function")this.publish(result,this.nativeUnknown);
+                    this.watch(rule,owner.shape);
+                    if(this.opaqueShape(owner,context))this.publish(result,this.opaqueShape(owner,context,false,true)?this.unknown:this.nativeUnknown);
+                    for(const accessor of owner.accessors.values())this.copy(kind==="get"?accessor.get:accessor.set,result);
+                    const next:Cell[]=[];
+                    if(owner.proxy){
+                        const method=this.proxyTrapCall(owner,"getOwnPropertyDescriptor",context),returned=this.proxyTrapResults.get(method);
+                        if(returned)this.copy(this.property(returned,kind,context),result);
+                        next.push(owner.proxy.target);
+                    }
+                    else if(owner.prototype)next.push(owner.prototype);
+                    for(const cell of next)if(!inputs.has(cell)){inputs.add(cell);this.watch(rule,cell);pending.push(cell);}
+                }
+            }
+        });
+        return result;
+    }
+    private readonly legacyAccessorLookups=new Map<ts.Node,Map<string,Cell>>();
     private toObject(input:Cell,context:ts.Node):Cell {
         let calls=this.objectCoercions.get(context);if(!calls){calls=new Map();this.objectCoercions.set(context,calls);}
         const prior=calls.get(input);if(prior)return prior;
@@ -10117,6 +10161,18 @@ class SourceValueFlow {
             return values;
         })];
     }
+    /** The values CreateListFromArrayLike reads from `list`: each object's
+     * index properties (getters and Proxy traps run as they do for a
+     * computed index read), undefined for an absent index. */
+    private arrayLikeElementValues(list:Cell,context:ts.Node):Cell {
+        let calls=this.arrayLikeElements.get(context);if(!calls){calls=new Map();this.arrayLikeElements.set(context,calls);}
+        const prior=calls.get(list);if(prior)return prior;
+        const result=this.newCell(),key=this.newCell();calls.set(list,result);
+        this.publish(key,this.indexKeyText());this.publish(result,this.primitive(undefined));
+        this.copy(this.computedProperty(list,key,context),result);
+        return result;
+    }
+    private readonly arrayLikeElements=new Map<ts.Node,Map<Cell,Cell>>();
     private indexedPropertyPositions(receiver:Cell,context:ts.Node,rule:Rule):readonly number[]|null|undefined {
         const keys=this.propertyDomainKeys(receiver,context,rule,"index");
         return keys===null||keys===undefined?keys:keys.map(Number).sort((left,right)=>left-right);
@@ -13547,7 +13603,9 @@ class SourceValueFlow {
                         continue;
                     }
                     const argv = invocation.args;
-                    const argument = (index: number): Cell | undefined => argv ? argv[index] : invocation.sequence ? this.argumentPosition(invocation.sequence, index) : undefined;
+                    // A List known by neither its values nor a sequence may hold
+                    // anything at any position.
+                    const argument = (index: number): Cell | undefined => argv ? argv[index] : invocation.sequence ? this.argumentPosition(invocation.sequence, index) : this.unknownArgument();
                     if(invocation.construct){const valid=this.constructorValidity(invocation.newTarget??invocation.target,node);this.watch(rule,valid);if(valid.values.has(this.primitive(false))){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));}if(!valid.values.has(this.primitive(true)))continue;}
                     if (atom.tag === "operation" && invocation.construct) {
                         this.publish(result,this.abrupt);
@@ -13995,7 +14053,7 @@ class SourceValueFlow {
                         for(const target of invocation.receiver.values){
                             if(target.tag==="pending-source"||target.tag==="abrupt")continue;
                             const legacy=target.tag==="function"?legacyCallerReceiver(target.owner):target.tag==="unknown"||target.tag==="opaque-object"?null:false;
-                            if(legacy!==false){if(mode!=="get")this.publish(result,this.primitive(undefined));else{this.publish(result,this.primitive(null));if(!caller){if(target.tag==="function")this.copy(this.argumentsBinding(target.owner,true),result);else this.publish(result,this.unknown);}else this.copy(target.tag==="function"?this.legacyCallersOf(target.owner):this.stackCallers(node),result);}}
+                            if(legacy!==false){if(mode!=="get")this.publish(result,this.primitive(undefined));else{this.publish(result,this.primitive(null));if(!caller){if(target.tag==="function")this.copy(this.argumentsBinding(target.owner,true),result);else this.publish(result,target.tag==="unknown"&&target.native?this.nativeUnknown:this.unknown);}else this.copy(target.tag==="function"?this.legacyCallersOf(target.owner):this.stackCallers(node),result);}}
                             if(legacy!==true){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node,"TypeError",atom.realm));}
                         }
                         continue;
@@ -14119,11 +14177,16 @@ class SourceValueFlow {
                         const listIndex = atom.operation === "reflect-apply" ? 2 : 1;
                         const list = argument(listIndex);
                         const actual = atom.operation === "call" ? [argv?.slice(1) ?? null] : list ? this.arrayLikeLists(list,node,rule,result,atom.operation==="apply") : atom.operation==="apply"&&argv ? [[]] : [null];
+                        // CreateListFromArrayLike (ES2026 7.3.19) Gets each index
+                        // below the length: an array-like whose extent or indices
+                        // are not represented yields a List of its index values
+                        // (an abstract List), not unknown code's values.
+                        const listValues=list&&atom.operation!=="call"?this.arrayLikeElementValues(list,node):undefined;
                         if (target) for (const args of actual) worklist.push({ ...invocation, target, direct: false,
                             construct: atom.operation === "construct",
                             newTarget:atom.operation==="construct"?argument(2)??target:invocation.newTarget,
                             receiver: atom.operation === "call" || atom.operation === "apply" ? argument(0) ?? this.empty : atom.operation === "reflect-apply" ? argument(1) ?? this.empty : constructedReceiver,
-                            sequence: atom.operation === "call" && invocation.sequence ? this.transformArguments(invocation.sequence, {offset: 1}) : null, args });
+                            sequence: atom.operation === "call" && invocation.sequence ? this.transformArguments(invocation.sequence, {offset: 1}) : args===null&&listValues ? this.argumentSequence(node,[{cell:listValues,spread:true,abstractList:true}]) : null, args });
                         continue;
                     }
                     const constructorArguments = atom.tag === "intrinsic" && atom.domain === "constructor" ? convertArguments(argv) : undefined;
@@ -14316,7 +14379,8 @@ class SourceValueFlow {
                             } else if (atom.normalResult === "boolean") {
                                 this.publish(result!, this.primitive(false));
                                 this.publish(result!, this.primitive(true));
-                            } else this.publish(result!, atom.normalResult === "non-string" ? this.nonString :
+                            } else if (atom.name === "__lookupGetter__" || atom.name === "__lookupSetter__") this.copy(this.legacyAccessorLookup(invocation.receiver, atom.name === "__lookupGetter__" ? "get" : "set", node), result!);
+                            else this.publish(result!, atom.normalResult === "non-string" ? this.nonString :
                                 atom.normalResult === "object" ? this.opaqueObject : this.nativeOnlyInputs(invocation.receiver, argv ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : null)) ? this.nativeUnknown : this.unknown);
                         }
                         const handler = this.exceptionHandlers.get(node);
@@ -14332,7 +14396,13 @@ class SourceValueFlow {
                             const escapes = !!argumentKind && atom.normalResult !== "primitive-string" && (argv !== null || !!invocation.sequence);
                             const nativeInputs = this.nativeOnlyInputs(invocation.receiver, argv ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : null));
                             if (nativeInputs) {this.publish(handler, this.nativeException(node)); this.copy(this.nativeThrown, handler);}
-                            else if (atom.normalResult === "unknown" || !escapes && (argv === null || atom.normalResult !== "primitive-string" && argv.some(argument =>
+                            // A builtin that only inspects its arguments (isPrototypeOf:
+                            // no conversion, only V's [[GetPrototypeOf]] chain) throws a
+                            // native error, or what a Proxy's trap it reaches throws: at
+                            // this call (NATIVE_PROXY_INTERNAL_METHODS) or, for a Proxy
+                            // that reached a native, through that escape (nativeThrown).
+                            else if (argumentKind === null) {this.publish(handler, this.nativeException(node)); this.copy(this.nativeThrown, handler);}
+                            else if (atom.normalResult === "unknown" && atom.name !== "__lookupGetter__" && atom.name !== "__lookupSetter__" || !escapes && (argv === null || atom.normalResult !== "primitive-string" && argv.some(argument =>
                                 [...argument.values].some(value => value.tag !== "primitive" && value.tag !== "non-string"))))
                                 this.publish(handler, this.unknown);
                             else if (escapes) this.copy(this.escapeUnknownCode(node), handler);
@@ -14673,7 +14743,12 @@ class SourceValueFlow {
                                         if (spelling.tag === "primitive" || spelling.tag === "text-operation" || spelling.tag === "unknown-string") {
                                             this.publish(primitiveName, spelling);
                                             this.publish(boundName, derivedName);
-                                        } else if (spelling.tag === "unknown" || spelling.tag === "non-string") this.publish(boundName, this.unknown);
+                                        // SetFunctionName(F, targetName, "bound"): a String
+                                        // name, or the empty String for any other value
+                                        // (ES2026 20.2.3.2 steps 6-8), so the name is always
+                                        // a String.
+                                        } else if (spelling.tag === "unknown") this.publish(boundName, this.unknownString);
+                                        else if (spelling.tag === "non-string") this.publish(boundName, this.primitive("bound "));
                                         else if (spelling.tag !== "pending-source" && spelling.tag !== "abrupt") this.publish(boundName, this.primitive("bound "));
                                     }
                                 });
@@ -14739,7 +14814,10 @@ class SourceValueFlow {
                                     const name=descriptor?.name??this.singleStringField(this.ordinaryOwner(receiver),"name",rule);
                                     this.publish(result!,name!==undefined?this.text(`function ${name}() { [native code] }`):this.unknownString);
                                 }
-                                else this.publish(result!, this.unknown);
+                                // Function.prototype.toString returns a String for
+                                // every callable (ES2026 20.2.3.5); the text of one the
+                                // analysis does not represent is unknown.
+                                else this.publish(result!, this.unknownString);
                             }
                         }
                         if (atom.operation === "realm") {let realm=this.realmAllocations.get(node);if(!realm){realm=this.newRealm();this.realmAllocations.set(node,realm);}this.publish(result!,realm.record);}
