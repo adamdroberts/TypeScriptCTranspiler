@@ -2217,6 +2217,17 @@ class SourceValueFlow {
                     // passes in a callback position of a named higher-order
                     // function (a wrapper forwarding a callback).
                     const called=parameter(target);if(called!==undefined)callable.add(called);
+                    // A parameter the callee expression reads (`proto[method](...)`,
+                    // `table[key].call(...)`) or a reflective call's function
+                    // operand reads (Reflect.apply, Reflect.construct) selects
+                    // the function called, so the call depends on the
+                    // invocation as a called parameter does.
+                    const selectors=[target];
+                    if(ts.isPropertyAccessExpression(target)&&ts.isIdentifier(target.expression)&&target.expression.text==="Reflect"&&(target.name.text==="apply"||target.name.text==="construct")&&node.arguments[0])selectors.push(node.arguments[0]);
+                    for(const selector of selectors)if(selector!==target||called===undefined){
+                        const read=(child:ts.Node):void=>{if(functionNode(child)||ts.isClassLike(child))return;if(ts.isIdentifier(child)){const symbol=this.bindingSymbol(child),index=symbol?parameters.get(symbol):undefined;if(index!==undefined)callable.add(index);}ts.forEachChild(child,read);};
+                        read(selector);
+                    }
                     const named=this.namedDefinition(target);
                     if(named){
                         const passed:(readonly [number,number])[]=[];
