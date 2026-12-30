@@ -9226,6 +9226,12 @@ class SourceValueFlow {
         let payload=owner.boxed.get(kind);if(!payload){payload=this.newCell();owner.boxed.set(kind,payload);this.publish(owner.shape,{tag:"descriptor",identity:payload});}this.copy(input,payload);
         owner.prototype??=this.newCell();
         const name=[...runtimePrimitiveDescriptors].find(([,descriptor])=>descriptor.kind===kind)![0],fallback=this.primitivePrototype(name);
+        // ToObject's wrapper is a builtin instance (ES2026 7.1.18): a Number,
+        // Boolean, BigInt or Symbol object is ordinary and a String object is
+        // String exotic (10.4.3); neither's [[DefineOwnProperty]], [[Set]] or
+        // [[Delete]] runs user code, so a native's write through it reaches
+        // program code only by an accessor on its prototype chain.
+        this.markPropertyAlgorithm(owner,"opaque",name);
         if(newTarget){const prototype=this.property(newTarget,"prototype",context);this.rule([prototype],()=>{for(const atom of prototype.values){if(this.ordinaryOwner(atom)||atom.tag==="unknown"||atom.tag==="opaque-object")this.publish(owner.prototype!,atom);else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.copy(fallback,owner.prototype!);}});}else this.copy(fallback,owner.prototype);
         this.rule([input],()=>{for(const atom of input.values){if(atom.tag==="abrupt"||atom.tag==="pending-source")this.publish(result,atom);else this.publish(result,{tag:"object",owner});}});
         if(kind==="string") {

@@ -18,7 +18,7 @@ try{other.eval('"use strict";delete Number.prototype.probe;Object.setPrototypeOf
 console.log('restored',Object.getPrototypeOf(Object(1))===Number.prototype);`;
 const vmOracle=String.raw`const fs=require('node:fs'),vm=require('node:vm');const context=vm.createContext({console});const global=vm.runInContext('globalThis',context);context.$262={createRealm(){const other=vm.createContext({console});return {global:vm.runInContext('globalThis',other)}}};vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);`;
 
-test('primitive source writes retain inherited setter and opaque Proxy effects',async()=>{
+test('primitive source writes reach an inherited setter and a Proxy set trap through the ToObject wrapper',async()=>{
  const root=await mkdtemp(join(tmpdir(),'tsc2c-primitive-write-facts-'));
  try{for(const [index,source]of [
   'let query="17;";Object.defineProperty(Number.prototype,"probe",{set(value){query="53;"},configurable:true});(1).probe=19;',
@@ -26,7 +26,7 @@ test('primitive source writes retain inherited setter and opaque Proxy effects',
  ].entries()){
   const entry=join(root,index+'.mjs');await writeFile(entry,'export {};'+source+'console.log(query);');const built=buildProgram({entry,packageRoot:resolvePackageRoot()}),pending:ts.Node[]=[built.entrySourceFile];let query:ts.Expression|undefined;
   while(pending.length){const node=pending.pop()!;if(ts.isCallExpression(node)&&node.getText().startsWith('console.log'))query=node.arguments[0];node.forEachChild(child=>{pending.push(child)});}
-  const proof=sourceExpressionTexts(built.program,[query!],{roots:[entry]}).get(query!),node=nodeReferenceSync(['node','-e',source+'require("node:fs").writeSync(1,String(query));'],{stdout:'pipe',stderr:'pipe'});expect({code:node.exitCode,stderr:node.stderr.toString()}).toEqual({code:0,stderr:''});if(index===1)expect(proof).toBeNull();else {expect(proof).not.toBeNull();expect(proof!).toContain(node.stdout.toString());}
+  const proof=sourceExpressionTexts(built.program,[query!],{roots:[entry]}).get(query!),node=nodeReferenceSync(['node','-e',source+'require("node:fs").writeSync(1,String(query));'],{stdout:'pipe',stderr:'pipe'});expect({code:node.exitCode,stderr:node.stderr.toString()}).toEqual({code:0,stderr:''});expect(proof).not.toBeNull();expect(proof!).toContain(node.stdout.toString());
  }}finally{await rm(root,{recursive:true,force:true})}
 });
 
