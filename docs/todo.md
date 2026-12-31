@@ -1530,3 +1530,17 @@ Open after this commit:
   Fixing those makes the descriptor round-trip loop analyse in 0.2 s (over 300 s before). The whole subject still exceeds 300 s and needs more work.
 - event-target-actuals fails at 4c8b8a53e too. EventTarget is a host API outside ES2026.
 - number-call-boundary and symbol-owner time out at cd2bc607d too.
+
+Closed builtin owners (2026-12-31): five spec-grounded precision fixes:
+- closed `Object`/`Reflect` key tables;
+- ordinary property algorithm for closed builtins;
+- spec-shaped descriptors, including accessor descriptors for unknown-key accessors;
+- statics ignore their receiver;
+- statics write only their spec targets.
+
+The descriptor round-trip loops of object-static-owner now analyse in 0.2 s, exact. That test still exceeds the cell bound. In its subject, `Object.defineProperty(Object, 'assign', {get() {...}})` follows a loop that rewrites every Object and Reflect static under an unknown key, so the flow-insensitive heap lets every static stand for every other: `define` may be Reflect.set or Object.assign, `getDescriptor` may be Reflect.get, and a spread may call a native as a getter. Steps then run at about 45k/s, with 550k cells after 2M steps. Two remaining leaks:
+- A property-mutation native called with an argument sequence (no argv) publishes unknown code to `globalMutation` (`if(!target)`), instead of mutating the sequence's first element.
+- `hasProperty` on a native unknown value activates the opaque effect.
+Precision beyond that needs strong updates of builtin statics (the restoring `define(owner, key, descriptor)`).
+
+- tests/property/number-call-boundary exhausts the 200M-step source-analysis budget, with this change (238,045 cells, 3,964 s) and at 0020306b1 (238,050 cells). Its subject's analysis cost is open. symbol-owner passes when run with no time limit (2,246 s).

@@ -540,6 +540,22 @@ const SOURCE_NATIVE_METHODS:ReadonlyMap<Operation,{name:string;length:number;own
         methods.set(`legacy-function-accessor:${name}:${mode}`,{name:`${mode} ${name}`,length:mode==="get"?0:1,owner:null,opaque:false});
     return methods;
 })();
+/** The Object, Reflect and String constructor members (ES2026 20.1.2, 28.1,
+ * 22.1.2): static functions that never use their this value, so a call's
+ * receiver is neither written nor reached by them. */
+const STATIC_NATIVE_OPERATIONS:ReadonlySet<Operation>=new Set([...SOURCE_NATIVE_METHODS].filter(([,method])=>method.owner==="Object"||method.owner==="Reflect"||method.owner==="String").map(([operation])=>operation));
+/** The argument positions those statics write: the object a definition,
+ * assignment, deletion, integrity or prototype change targets, and
+ * Reflect.set's receiver (OrdinarySet may define on it). Every other
+ * static only reads its arguments; Reflect.apply and Reflect.construct
+ * hand theirs to the function they call, so they stay unrestricted. */
+const STATIC_WRITTEN_ARGUMENTS:ReadonlyMap<string,readonly number[]>=new Map([
+    ["Object.assign",[0]],["Object.defineProperty",[0]],["Object.defineProperties",[0]],["Object.freeze",[0]],["Object.seal",[0]],["Object.preventExtensions",[0]],["Object.setPrototypeOf",[0]],
+    ["Reflect.defineProperty",[0]],["Reflect.deleteProperty",[0]],["Reflect.set",[0,3]],["Reflect.setPrototypeOf",[0]],["Reflect.preventExtensions",[0]],
+]);
+const STATIC_NATIVE_WRITES:ReadonlyMap<Operation,ReadonlySet<number>>=new Map([...SOURCE_NATIVE_METHODS]
+    .filter(([operation,method])=>STATIC_NATIVE_OPERATIONS.has(operation)&&!(method.owner==="Reflect"&&(method.name==="apply"||method.name==="construct")))
+    .map(([operation,method])=>[operation,new Set(STATIC_WRITTEN_ARGUMENTS.get(method.owner+"."+method.name)??[])]));
 type PrimitiveOutcome={kind:"normal";value:Primitive}|{kind:"unknown"}|{kind:"abrupt"};
 interface PrimitiveChoiceProof {
     readonly values: readonly Primitive[];
@@ -3560,9 +3576,8 @@ class SourceValueFlow {
             owner:owner=>this.recordEscapePoint(owner,context),
             // A native performs internal methods on the Proxies it reaches,
             // each calling its trap with the Proxy's target, at any later
-            // native call: the traps run once per Proxy, in the invocation
-            // every escape of it shares (proxyEscapeInvocation), whose throws
-            // reach nativeThrown.
+            // native call: the traps run in this escape's invocation, whose
+            // throws reach nativeThrown.
             proxy:owner=>{
                 const proxyAtom=this.ownerAtoms.get(owner)?.get("object");
                 if(proxyAtom)this.proxyInternalMethod(this.atomCell(proxyAtom),PROXY_TRAPS,this.proxyEscapeInvocation(owner),true);
@@ -7568,7 +7583,7 @@ class SourceValueFlow {
             if(!escaping){escaping=true;this.onActive(context,()=>this.escapeCallableArgument(opaqueBases,context));}
         };
         const escapeOpaqueBases=()=>{for(const atom of base.values){const owner=this.ordinaryOwner(atom);if(atom.tag==="unknown"||atom.tag==="opaque-object"||owner?.proxy)incomplete(atom);}};
-        let rule!:Rule,extra:{value:Cell;accessor:Cell}|undefined,native:Cell|undefined,wrapper=false;
+        let rule!:Rule,extra:{value:Cell;accessor?:Cell}|undefined,native:Cell|undefined,wrapper=false;const unknownAccessors=new Set<{get:Cell;set:Cell}>();
         // A String wrapper's own `length` and index keys are frozen data
         // properties holding a Number and one-code-unit Strings.
         const stringWrapperMembers=()=>{
@@ -7610,20 +7625,42 @@ class SourceValueFlow {
                 if(!represented){escapeOpaqueBases();incomplete();return;}
                 const projection=this.propertyKeyDomain(base,context,rule,"all");
                 if(projection.pending)return;
-                if(projection.getters.length||projection.opaque&&!projection.nativeOnly){incomplete();return;}
+                if(projection.opaque&&!projection.nativeOnly){incomplete();return;}
                 this.publish(result,this.primitive(undefined));
+                // An accessor defined under an unknown key: [[GetOwnProperty]]
+                // of an ordinary object runs no code (OrdinaryGetOwnProperty,
+                // ES2026 10.1.5.1), so the key may name it and the result is
+                // an accessor descriptor holding its functions.
+                for(const slots of projection.accessors){
+                    if(unknownAccessors.has(slots))continue;unknownAccessors.add(slots);
+                    const descriptor=this.descriptorOwner(context),object=this.newCell();this.publish(object,{tag:"object",owner:descriptor});
+                    for(const kind of ["get","set"] as const)this.defineField(descriptor,kind,this.captureRead(slots[kind],context));
+                    for(const attribute of ["enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
+                    this.copy(object,result);
+                }
                 if(projection.opaque||projection.locations.length){
-                    // Native members and values stored under unknown keys
-                    // share one descriptor: a native value may be a data or
-                    // an accessor property.
+                    // FromPropertyDescriptor (ES2026 6.2.6.4) gives a data
+                    // property `value` and `writable`, an accessor `get` and
+                    // `set`, never both. Native members and values stored
+                    // under unknown keys share one data descriptor; a native
+                    // member may instead be an accessor, whose descriptor is
+                    // a second object holding native accessor functions.
                     if(!extra){
-                        const descriptor=this.descriptorOwner(context),object=this.newCell(),value=this.newCell(),accessor=this.newCell();
-                        this.publish(object,{tag:"object",owner:descriptor});this.publish(accessor,this.primitive(undefined));
-                        this.defineField(descriptor,"value",value);this.defineField(descriptor,"get",accessor);this.defineField(descriptor,"set",accessor);
+                        const descriptor=this.descriptorOwner(context),object=this.newCell(),value=this.newCell();
+                        this.publish(object,{tag:"object",owner:descriptor});this.defineField(descriptor,"value",value);
                         for(const attribute of ["writable","enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
-                        extra={value,accessor};this.copy(object,result);
+                        extra={value};this.copy(object,result);
                     }
-                    if(projection.opaque){this.publish(extra.value,this.nativeUnknown);this.publish(extra.accessor,this.nativeUnknown);}
+                    if(projection.opaque){
+                        this.publish(extra.value,this.nativeUnknown);
+                        if(!extra.accessor){
+                            const descriptor=this.descriptorOwner(context),object=this.newCell(),accessor=this.newCell();
+                            this.publish(object,{tag:"object",owner:descriptor});this.publish(accessor,this.primitive(undefined));this.publish(accessor,this.nativeUnknown);
+                            this.defineField(descriptor,"get",accessor);this.defineField(descriptor,"set",accessor);
+                            for(const attribute of ["enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
+                            extra.accessor=accessor;this.copy(object,result);
+                        }
+                    }
                     for(const location of projection.locations)this.copyRead(location,extra.value,context);
                 }
                 keys=projection.keys;
@@ -7656,7 +7693,7 @@ class SourceValueFlow {
                 const owner=this.ordinaryOwner(atom);
                 // A native object's [[GetOwnProperty]] runs no code and its
                 // unrepresented members are native values.
-                if(this.isNativeValue(atom)){nativeMembers();continue;}
+                if(this.isNativeValue(atom)&&!(atom.tag==="builtin"&&atom.fields.closedOwn)){nativeMembers();continue;}
                 if(!owner){incomplete(atom);if(atom.tag==="unknown"||atom.tag==="opaque-object")this.activateOpaqueEffect(context);continue;}
                 this.watch(rule,owner.shape);
                 if(!this.definitionsReady(owner,rule))continue;
@@ -8042,6 +8079,23 @@ class SourceValueFlow {
                         const value = this.newCell(); this.publish(value, this.operation(operation)); this.defineField(fields, name, value);
                     }
                 }
+                // %Object% (20.1.2) and %Reflect% (28.1) own exactly the
+                // members their clauses list, all of them data properties:
+                // once each is represented, an unknown key names one of them
+                // or none, never an unrepresented native member or accessor.
+                if(key==="Object"){
+                    const name=this.newCell(),length=this.newCell();this.publish(name,this.primitive("Object"));this.publish(length,this.primitive(1));
+                    this.defineField(fields,"length",length,false);this.defineField(fields,"name",name,false);
+                }
+                if(key==="Object"||key==="Reflect"){
+                    const listed=new Set<SourcePropertyKey>(key==="Object"?runtimeObjectConstructorOwnKeys:[...runtimeReflectMethods.keys(),this.wellKnownSymbols.get("toStringTag")!]);
+                    if(fields.fields.size===listed.size&&fields.accessors.size===0&&[...fields.fields.keys()].every(name=>listed.has(name)))fields.closedOwn=true;
+                }
+                // A builtin whose own members are those its clause lists is a
+                // built-in function object or a namespace object: an ordinary
+                // object (ES2026 10.3, 28.1), whose [[DefineOwnProperty]],
+                // [[Set]] and [[Delete]] run no code for any key.
+                if(fields.closedOwn)this.markPropertyAlgorithm(fields,"ordinary");
                 this.publish(cell, {tag:"builtin", name:key, normalResult:descriptor.normalResult,fields});
             }
             this.initialGlobalValues.set(cell,new Set(cell.values.ownValues()));
@@ -10241,9 +10295,9 @@ class SourceValueFlow {
      * says each such key belongs to a native value or to a builtin's own
      * unmodelled members, whose values are native like a known-key read of
      * the same member. */
-    private propertyKeyDomain(receiver:Cell,context:ts.Node,rule:Rule,domain:"all"|"index"|"numeric"):{keys:readonly SourcePropertyKey[];locations:readonly Cell[];getters:readonly Cell[];pending:boolean;opaque:boolean;nativeOnly:boolean;unknownKeys:boolean} {
+    private propertyKeyDomain(receiver:Cell,context:ts.Node,rule:Rule,domain:"all"|"index"|"numeric"):{keys:readonly SourcePropertyKey[];locations:readonly Cell[];getters:readonly Cell[];accessors:readonly {get:Cell;set:Cell}[];pending:boolean;opaque:boolean;nativeOnly:boolean;unknownKeys:boolean} {
         const activation=this.enclosingActivation(context);if(activation){this.watch(rule,activation.active);this.watch(rule,this.activationTiming(activation));}
-        const keys=new Set<SourcePropertyKey>(),locations=new Set<Cell>(),getters=new Set<Cell>(),pending=[...receiver.values],visited=new Set<ObjectOwner>();
+        const keys=new Set<SourcePropertyKey>(),locations=new Set<Cell>(),getters=new Set<Cell>(),accessors=new Set<{get:Cell;set:Cell}>(),pending=[...receiver.values],visited=new Set<ObjectOwner>();
         let unresolved=false,opaque=false,generic=false,unknownKeys=false;
         const add=(key:SourcePropertyKey|null)=>{
             if(key===null){unknownKeys=true;return;}
@@ -10306,7 +10360,7 @@ class SourceValueFlow {
             else if(names===undefined)unresolved=true;
             for(const key of names??[...owner.fields.keys(),...owner.accessors.keys()])add(key);
             const location=this.unknownPropertyLocations.get(owner);if(location)locations.add(location.value);
-            const accessor=owner.accessors.get(null);if(accessor){getters.add(accessor.get);unknownKeys=true;}
+            const accessor=owner.accessors.get(null);if(accessor){getters.add(accessor.get);accessors.add(accessor);unknownKeys=true;}
             // A Proxy's [[Get]] and [[HasProperty]] at an index or numeric key
             // run its get and has traps with that key (ES2026 10.5.8, 10.5.7;
             // proxyReadEffects), or forward to its target: its keys are
@@ -10324,7 +10378,7 @@ class SourceValueFlow {
                 for(const prototype of owner.prototype.values)if(prototype!==this.primitive(null))pending.push(prototype);
             }
         }
-        return {keys:[...keys],locations:[...locations],getters:[...getters],pending:unresolved,opaque,nativeOnly:opaque&&!generic,unknownKeys};
+        return {keys:[...keys],locations:[...locations],getters:[...getters],accessors:[...accessors],pending:unresolved,opaque,nativeOnly:opaque&&!generic,unknownKeys};
     }
     /** The value at an index key of a String of unknown text. */
     private stringIndexCell?:Cell;
@@ -13635,6 +13689,10 @@ class SourceValueFlow {
                             }
                             const argumentsEscaping = invocation.args ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : []);
                             const intrinsicCall=atom.tag==="unknown"&&!!atom.intrinsic;
+                            // An Object, Reflect or String static ignores its this
+                            // value: the receiver is not one of its operands.
+                            const staticNative=atom.tag==="operation"&&!proxy&&STATIC_NATIVE_OPERATIONS.has(atom.operation);
+                            const writtenArguments=staticNative&&invocation.args?STATIC_NATIVE_WRITES.get((atom as {operation:Operation}).operation):undefined;
                             // A native's mutation of its receiver and arguments
                             // carries native origins: it stores native values or
                             // the program values that reached it, never unknown code.
@@ -13643,7 +13701,7 @@ class SourceValueFlow {
                             // [[Construct]] passes no receiver: the callee creates its own
                             // object (the result above), so the caller's placeholder is
                             // not mutated.
-                            else if(!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!invocation.construct)this.writeProperty(nativeReceiver,null,this.empty,false,"set",node,nativeReceiver,undefined,mutation);
+                            else if(!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!staticNative&&!invocation.construct)this.writeProperty(nativeReceiver,null,this.empty,false,"set",node,nativeReceiver,undefined,mutation);
                             // An Array.prototype native never calls its receiver or the
                             // values it stores; their accessors and methods may run. A
                             // native that calls a callback (sort's comparator) hands it
@@ -13656,7 +13714,7 @@ class SourceValueFlow {
                             // Another Realm's original global binding (a global function,
                             // constructor or namespace object) never uses its this value
                             // when called (ES2026 19.2-19.4): its receiver does not reach it.
-                            if(!intrinsicCall)this.escapeCallableArgument(nativeReceiver,node,false,receiverAliasOnly?"alias":arrayEffect&&!callsCallback?atom.tag==="operation"&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)?"species-elements":"elements":"direct",conditioned,!copiesOnly);
+                            if(!intrinsicCall&&!staticNative)this.escapeCallableArgument(nativeReceiver,node,false,receiverAliasOnly?"alias":arrayEffect&&!callsCallback?atom.tag==="operation"&&SPECIES_MODELLED_ARRAY_NATIVES.has(atom.operation)?"species-elements":"elements":"direct",conditioned,!copiesOnly);
                             // No ECMA-262 constructor's [[Construct]] writes its
                             // arguments: it reads them, iterates them or calls what
                             // they hold (those calls are the escape below).
@@ -13667,7 +13725,7 @@ class SourceValueFlow {
                             const typedCallback=atom.tag==="operation"&&!proxy&&!invocation.construct&&invocation.args?TYPED_ARRAY_CALLBACK_NATIVES.get(atom.operation):undefined;
                             if(typedCallback&&invocation.args![0])this.typedArrayCallback(typedCallback,nativeReceiver,invocation.args![0],invocation.args![1]??null,node,conditioned);
                             for (const [index,argument] of argumentsEscaping.entries()) {
-                                if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments)this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,mutation);
+                                if(!arrayEffect&&!iteratorHelper&&!typedArrayNative&&!intrinsicCall&&!readsArguments&&(!writtenArguments||writtenArguments.has(index)))this.writeProperty(argument,null,this.empty,false,"set",node,argument,undefined,mutation);
                                 if(typedCallback&&index===0)continue;
                                 if(atom.tag==="operation"&&!proxy&&COMPARED_ARGUMENT_NATIVES.get(atom.operation)?.has(index))continue;
                                 this.escapeCallableArgument(argument,node,false,!directCallees||directCallees==="all"||directCallees.has(index)?"direct":"argument",conditioned,!copiesOnly);
