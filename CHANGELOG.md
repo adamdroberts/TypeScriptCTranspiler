@@ -1,3 +1,15 @@
+- Source-value analysis (ES2026 10.1.9.2 OrdinarySet, OrdinarySetWithOwnDescriptor): **precision and termination.** An assignment `x.k = v` now defines the property only on the base objects whose own prototype walk reaches a store (`storingBases`).
+  - Before, if any object in the base cell stored, the assignment defined the property on every receiver owner in that cell. An object whose walk ends at a getter-only accessor or another rejection received the value anyway.
+  - The receiver of an assignment is its base (Receiver = O). A distinct receiver (Reflect.set, a primitive base's wrapper) still receives every store.
+  - In the Test262 TypedArray harness, `sample.constructor[Symbol.species] = f` may read either `{}` or the inherited TypedArray constructor. It stored `f` as an own data property of Int8Array, and `f` then escaped through every array holding that constructor. TypedArray/prototype/slice/detached-buffer-custom-ctor-same-targettype.js (#strict and #sloppy) passed 80 GB before; its analysis now takes 0.7 s and both variants pass. The all-sloppy harness concatenation that grew to 40 GB converges in 0.73 s.
+
+  New test: tests/property/set-receiver-correlation. It covers five protected targets (an inherited getter, an inherited read-only property, and Int8Array, Array and Map @@species) × three ways of merging an ordinary object into the base. Merging must add no answer to the assignment alone; the inherited getter and Int8Array are exact. A distinct Reflect.set receiver still receives the store. On the previous code the merged cases admit the stored value.
+
+  Verification:
+  - A sweep of 66 property test files on stores, receivers, accessors, setters, Reflect, Proxy, species, read-only values, assignment and the global object passes (135 tests).
+  - A sweep of 28 TypedArray, ArrayBuffer and species property test files passes (42 tests). It excludes buffer-module-owner and shared-array-buffer-storage, which fail before this change (host APIs).
+  - Test262 slice/detached-buffer-custom-ctor-same-targettype.js passes in both variants.
+
 - Source-value analysis (ES2026 23.2.5.1 TypedArray constructor, AllocateTypedArrayBuffer): **termination.** A TypedArray construction that is not given an ArrayBuffer or SharedArrayBuffer now has one fresh buffer per construction site (`typedArrayFreshBuffers`, keyed by the TypedArray owner), as the TypedArray itself does.
   - Before, each handling of the construction allocated another buffer owner. A replayed call or a return projection handles it again with new argument cells. The new buffer flowed back as an actual, the call was replayed for it, and the analysis never converged.
   - `function mk(TA, v) { return new TA(v).buffer; }` folded over even one constructor ran past 1M steps; it now converges in under 0.1 s.

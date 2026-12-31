@@ -5667,6 +5667,11 @@ class SourceValueFlow {
             // A [[Set]] stores into the receiver's owners, the same ones for
             // every base value that reaches a store: they are stored into once.
             let receiverStore=false;
+            // An assignment's receiver is its base (OrdinarySet with
+            // Receiver = O, ES2026 10.1.9.2): only the base objects whose own
+            // walk reaches a store define the property. A distinct receiver
+            // (Reflect.set) receives every store.
+            const storingBases=new Set<ObjectOwner>();
             for(const atom of base.values){
             const owner=this.ordinaryOwner(atom);
             if(owner){
@@ -5725,7 +5730,7 @@ class SourceValueFlow {
                     }
                 }
                 if(!store)continue;
-                if(mode==="set")receiverStore=true;else storeInto(owner);
+                if(mode==="set"){receiverStore=true;storingBases.add(owner);}else storeInto(owner);
             }
             if(atom.tag==="global"){
                 if(key===null){
@@ -5796,7 +5801,8 @@ class SourceValueFlow {
             // target; one that may have either trap calls it.
             if(receiverStore){
                 const stores:ObjectOwner[]=[],seen=new Set<ObjectOwner>();
-                for(const value of receiver.values){const owner=this.ordinaryOwner(value);if(owner)stores.push(owner);}
+                if(receiver===base)stores.push(...storingBases);
+                else for(const value of receiver.values){const owner=this.ordinaryOwner(value);if(owner)stores.push(owner);}
                 while(stores.length){
                     const owner=stores.pop()!;if(seen.has(owner))continue;seen.add(owner);
                     if(owner.proxy&&context){
