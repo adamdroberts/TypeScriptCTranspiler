@@ -1410,6 +1410,10 @@ class SourceValueFlow {
     private readonly descriptorReads=new Map<ts.Node,Map<string,Cell>>();
     private readonly objectCreations = new Map<ts.Node,Map<string,Cell>>();
     private readonly proxyReads = new Map<string,Cell>();
+    /** A getOwnPropertyDescriptor read's forwarded result: the target's
+     * descriptor when the trap is absent (ES2026 10.5.5 step 7), kept apart
+     * from the trap's result, which the invariants check. */
+    private readonly proxyForwards = new Map<Cell,Cell>();
     private readonly proxyOwnDescriptors = new Map<string,Cell>();
     /** The owner and key each getOwnPropertyDescriptor result object was
      * made for, when its call received its own operands. */
@@ -6837,10 +6841,13 @@ class SourceValueFlow {
         const signature=owner.shape.id+":"+(key===null?"":this.keyIdentity(key))+":"+trap+":"+this.cell(context).id+":"+receiverInput?.id;
         const prior=this.proxyReads.get(signature);if(prior)return prior;
         const result=this.newCell();this.proxyReads.set(signature,result);
+        const forwarded=trap==="getOwnPropertyDescriptor"&&key!==null?this.newCell():undefined;if(forwarded)this.proxyForwards.set(result,forwarded);
+        let forwarding=false;
         const method=this.property(proxy.handler,trap,context),callee=this.newCell(),property=this.newCell(),receiver=receiverInput??this.newCell();
         if(key===null)this.copy(this.proxyTrapKey(),property);else this.publish(property,this.primitive(key));if(!receiverInput)this.publish(receiver,{tag:"object",owner});
         this.rule([method],()=>{for(const atom of method.values){
             if(atom!==this.primitive(undefined)&&atom!==this.primitive(null))this.publish(callee,atom);
+            else if(forwarded){if(!forwarding){forwarding=true;this.ownDescriptors(proxy.target,this.atomCell(this.primitive(key!)),context!,forwarded);}}
             else if(trap==="ownKeys"||trap==="getOwnPropertyDescriptor")this.publish(result,this.unknown);
             else if(trap==="has") {
                 if(key!==null)this.copy(this.hasProperty(proxy.target,key,context!),result);
@@ -7232,12 +7239,13 @@ class SourceValueFlow {
      * returned as FromPropertyDescriptor's fresh object (6.2.6.4) holding
      * those fields, each possibly absent. Any other result, or one the
      * target's invariants reject (steps 9-17), throws a TypeError. Without a
-     * trap the target's [[GetOwnProperty]] answers (proxyReadEffects gives
-     * it as unknown). */
+     * trap the target's [[GetOwnProperty]] answers (step 7): its result is
+     * returned as it is, with no invariant check. */
     private proxyOwnDescriptor(owner:ObjectOwner,name:SourcePropertyKey,context:ts.Node):Cell {
         const signature=owner.shape.id+":"+this.keyIdentity(name)+":"+this.cell(context).id,prior=this.proxyOwnDescriptors.get(signature);if(prior)return prior;
         const result=this.newCell();this.proxyOwnDescriptors.set(signature,result);
         const trapped=this.proxyReadEffects(owner,name,"getOwnPropertyDescriptor",context),objects=this.newCell(),handler=this.exceptionHandlers.get(context);
+        this.copy(this.proxyForwards.get(trapped)!,result);
         let checked=false;
         this.rule([trapped],()=>{for(const atom of trapped.values){
             if(atom.tag==="abrupt"||atom.tag==="pending-source"||atom.tag==="unknown"){this.publish(result,atom);continue;}
@@ -13477,7 +13485,8 @@ class SourceValueFlow {
                                 for(const cell of list){const state=this.primitiveState(cell,traps,true);for(const name of state.proof.values){
                                     if(typeof name!=="string"||selected.has(name))continue;selected.add(name);
                                     const descriptor=this.proxyReadEffects(owner,name,"getOwnPropertyDescriptor",context),input=this.newCell();
-                                    this.rule([descriptor],()=>{for(const atom of descriptor.values)if(atom!==this.primitive(undefined))this.publish(input,atom)});
+                                    const forwarded=this.proxyForwards.get(descriptor)!;
+                                    this.rule([descriptor,forwarded],()=>{for(const cell of [descriptor,forwarded])for(const atom of cell.values)if(atom!==this.primitive(undefined))this.publish(input,atom)});
                                     const converted=this.propertyDescriptor(input,context),enumerable=converted.fields.get("enumerable")!.value;let attribute!:Rule;
                                     attribute=this.rule([converted.normal,enumerable],()=>{if(!normal(converted.normal))return;const proof=this.primitiveState(enumerable,attribute,true);if(proof.proof.values.some(Boolean)||proof.unresolved)this.proxyReadEffects(owner,name,"get",context)});
                                 }}

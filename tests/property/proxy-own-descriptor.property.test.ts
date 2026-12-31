@@ -46,3 +46,29 @@ test('a chain of forwarding Proxies reads the innermost target',async()=>{
  expect(choices===null||!!choices?.includes('fa;')).toBe(true);
  expect(performance.now()-started).toBeLessThan(20_000);
 });
+
+// Without a getOwnPropertyDescriptor trap (absent, undefined or null), a
+// Proxy's [[GetOwnProperty]] returns its target's (ES2026 10.5.5 step 7),
+// so the analysis gives exactly the target's descriptor, not unknown. A
+// trapless Proxy over a trapping one still runs the inner trap.
+test('without a trap the target answers exactly',async()=>{
+ const chain=(depth:number)=>`let proxy = target;\nfor (let i = 0; i < ${depth}; i++) proxy = new Proxy(proxy, {});\n`;
+ const cases:readonly {name:string;body:string;exact:boolean}[]=[
+  {name:'an empty handler',body:'const proxy = new Proxy(target, {});\nvar s = Object.getOwnPropertyDescriptor(proxy, "a").value;',exact:true},
+  {name:'an undefined trap',body:'const proxy = new Proxy(target, {getOwnPropertyDescriptor: undefined});\nvar s = Reflect.getOwnPropertyDescriptor(proxy, "b").value;',exact:true},
+  {name:'a null trap',body:'const proxy = new Proxy(target, {getOwnPropertyDescriptor: null});\nvar s = Object.getOwnPropertyDescriptor(proxy, "a").value;',exact:true},
+  {name:'an absent key',body:'const proxy = new Proxy(target, {});\nvar s = Object.getOwnPropertyDescriptor(proxy, "zz") === undefined ? "u;" : "d;";',exact:true},
+  {name:'a non-configurable key',body:'const proxy = new Proxy(target, {});\nvar s = Object.getOwnPropertyDescriptor(proxy, "fixed").configurable ? "c;" : "n;";',exact:false},
+  {name:'a trapless chain',body:chain(300)+'var s = Object.getOwnPropertyDescriptor(proxy, "a").value;',exact:true},
+  {name:'over a trapping Proxy',body:'const inner = new Proxy(target, {getOwnPropertyDescriptor(t, key) { return Reflect.getOwnPropertyDescriptor(t, "b"); }});\nconst proxy = new Proxy(inner, {});\nvar s = Object.getOwnPropertyDescriptor(proxy, "a").value;',exact:false},
+ ];
+ const sources=cases.map(entry=>`${prelude}${entry.body}\neval(s);`);
+ const actual=evaluatedByNode(sources);
+ expect(actual).toEqual([['fa;'],['fb;'],['fa;'],['u;'],['n;'],['fa;'],['fb;']]);
+ const results=[];
+ for(const [index,source] of sources.entries()){
+  const entry=cases[index]!,choices=await proposedAfterRounds(source);
+  results.push({name:entry.name,proposed:entry.exact?[...choices??['unknown']].sort():actual[index]!.every(value=>choices===null||!!choices?.includes(value))});
+ }
+ expect(results).toEqual(cases.map((entry,index)=>({name:entry.name,proposed:entry.exact?actual[index]!:true})));
+});

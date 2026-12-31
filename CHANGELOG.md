@@ -1,3 +1,14 @@
+- Source-value analysis (ES2026 10.5.5 Proxy [[GetOwnProperty]] step 7): **precision.** A Proxy whose getOwnPropertyDescriptor trap is absent, undefined or null now returns its target's own descriptor. Before, the result was unknown. This covers `Object.getOwnPropertyDescriptor(proxy, "a")` and Reflect.getOwnPropertyDescriptor.
+  - proxyReadEffects forwards the read to `ownDescriptors` on the target and keeps that result in its own cell (`proxyForwards`). `proxyOwnDescriptor` returns it with no invariant check, which only applies to a trap's result.
+  - A chain of trapless Proxies reaches the innermost target. A trapless Proxy over a trapping one runs the inner trap.
+  - Proxies in import attributes read the forwarded descriptor as well.
+  - getOwnPropertyDescriptors of a Proxy is still unknown.
+
+  New test in tests/property/proxy-own-descriptor: "without a trap the target answers exactly". Its exact cases are an empty handler, an undefined trap, a null trap, an absent key and a 300-deep trapless chain; it also checks two covering cases. On the previous code, four of the exact cases propose unknown and the absent key proposes both answers.
+
+  Verification:
+  - A sweep of 27 related property tests passes (54 tests): the Proxy, descriptor, Reflect, reflection and object-static-owner tests.
+  - Test262 built-ins/TypedArray at ca273b5bb, 6 jobs: 4,303 of 4,304 scenarios pass. The other one, slice/detached-buffer-custom-ctor-same-targettype.js#strict, crashed with exit 133 during host preparation. Run alone, its compile reached 81.8 GB and then stalled for over 10 minutes in Bun's allocator (`madvise`, flat RSS), with only about 100 GB of the machine in use. Its sloppy variant and both BigInt variants pass. The failure is analysis cost, not wrong output.
 - Source-value analysis (ES2026 20.1.2.4 Object.defineProperty, 28.1.3 Reflect.defineProperty, 20.1.2.8 getOwnPropertyDescriptor, 13.2.5.4 object literal evaluation): **precision and termination.**
   - **Descriptor correlation.** Take `define(o, k, d)` where o, k and d are const bindings and d's initializer is `get(o, k)` with the same o and k. The analysis now defines each descriptor that call made only under its own owner and key (`correlatedDescriptorCall`, `correlatedDefineProperty`). This is sound for three reasons:
     - A const binding has one value per scope instance, so both calls see the same owner and key.
