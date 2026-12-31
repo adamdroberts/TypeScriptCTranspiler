@@ -1410,6 +1410,7 @@ class SourceValueFlow {
     private readonly descriptorReads=new Map<ts.Node,Map<string,Cell>>();
     private readonly objectCreations = new Map<ts.Node,Map<string,Cell>>();
     private readonly proxyReads = new Map<string,Cell>();
+    private readonly proxyOwnDescriptors = new Map<string,Cell>();
     private readonly promiseOwners = new WeakMap<Atom,ObjectOwner>();
     private promisePrototypeValue?:Cell;
     private readonly promiseResolveOwners=new Map<ts.Node,ObjectOwner>();
@@ -7121,6 +7122,36 @@ class SourceValueFlow {
         for(const name of ["value","writable","get","set","enumerable","configurable"])this.publish(this.presence(owner,name),this.primitive(false));
         this.publish(object,{tag:"object",owner});return object;
     }
+    /** Object.getOwnPropertyDescriptor of a Proxy for one key: its
+     * [[GetOwnProperty]] (ES2026 10.5.5) calls the getOwnPropertyDescriptor
+     * trap. An undefined result is undefined. An Object is read by
+     * ToPropertyDescriptor (6.2.6.5, running its getters), completed, and
+     * returned as FromPropertyDescriptor's fresh object (6.2.6.4) holding
+     * those fields, each possibly absent. Any other result, or one the
+     * target's invariants reject (steps 9-17), throws a TypeError. Without a
+     * trap the target's [[GetOwnProperty]] answers (proxyReadEffects gives
+     * it as unknown). */
+    private proxyOwnDescriptor(owner:ObjectOwner,name:SourcePropertyKey,context:ts.Node):Cell {
+        const signature=owner.shape.id+":"+this.keyIdentity(name)+":"+this.cell(context).id,prior=this.proxyOwnDescriptors.get(signature);if(prior)return prior;
+        const result=this.newCell();this.proxyOwnDescriptors.set(signature,result);
+        const trapped=this.proxyReadEffects(owner,name,"getOwnPropertyDescriptor",context),objects=this.newCell(),handler=this.exceptionHandlers.get(context);
+        let checked=false;
+        this.rule([trapped],()=>{for(const atom of trapped.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source"||atom.tag==="unknown"){this.publish(result,atom);continue;}
+            if(!checked){checked=true;this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));
+                this.proxyInternalMethod(owner.proxy!.target,["getOwnPropertyDescriptor","isExtensible"],context,false);}
+            if(atom===this.primitive(undefined))this.publish(result,atom);
+            else if(this.ordinaryOwner(atom)||atom.tag==="opaque-object")this.publish(objects,atom);
+            else this.publish(result,this.abrupt);
+        }});
+        const converted=this.propertyDescriptor(objects,context),descriptor=this.descriptorOwner(context),object=this.newCell(),flag=this.newCell();
+        this.publish(object,{tag:"object",owner:descriptor});this.publish(flag,this.primitive(false));this.publish(flag,this.primitive(true));
+        for(const field of ["value","get","set"])this.defineField(descriptor,field,converted.fields.get(field)!.value,true);
+        for(const attribute of ["writable","enumerable","configurable"])this.defineField(descriptor,attribute,flag,true);
+        for(const field of ["value","writable","get","set","enumerable","configurable"])this.publish(this.presence(descriptor,field),this.primitive(false));
+        this.rule([converted.normal],()=>{for(const atom of converted.normal.values){if(atom.tag==="abrupt"||atom.tag==="pending-source")this.publish(result,atom);else this.copy(object,result);}});
+        return result;
+    }
     /** Run a Proxy's traps and hand its target what the handler selects: an
      * absent trap (undefined or null) forwards that internal method, a
      * present one has its result checked (PROXY_INVARIANT_TRAPS), and a trap
@@ -7724,6 +7755,14 @@ class SourceValueFlow {
                     continue;
                 }
                 const owner=this.ordinaryOwner(atom);
+                // A Proxy's [[GetOwnProperty]] (ES2026 10.5.5) runs its
+                // getOwnPropertyDescriptor trap; every key of one
+                // (getOwnPropertyDescriptors) is its ownKeys trap's.
+                if(owner?.proxy){
+                    if(!key){incomplete(atom);continue;}
+                    for(const name of keys!){if(name===null)incomplete(atom);else this.copy(this.proxyOwnDescriptor(owner,name,context),result);}
+                    continue;
+                }
                 // A native object's [[GetOwnProperty]] runs no code and its
                 // unrepresented members are native values.
                 if(this.isNativeValue(atom)&&!(atom.tag==="builtin"&&atom.fields.closedOwn)){nativeMembers();continue;}

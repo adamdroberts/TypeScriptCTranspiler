@@ -1559,3 +1559,5 @@ Eval var shadowing (2026-12-31): **soundness.** While writing soundness cases fo
 - An undeclared name in a closure skipped the var an eval in its enclosing function declared.
 
 The single-round test harnesses (`sourceEvaluationInvocations` called once) never analyse evaluated code, so they cannot see such cases. tests/property/eval-rounds.ts runs the rounds as compile does. Open: the eval's value is copied into the shadowed outer binding itself, which is sound but imprecise for reads of that binding outside the eval's function.
+
+Proxy own descriptor (2026-12-31): **soundness.** getOwnPropertyDescriptor of a Proxy read the Proxy's own fields as if it were ordinary, so its trap's descriptor never reached the result; it now runs the trap (`proxyOwnDescriptor`). Open: a Proxy with no getOwnPropertyDescriptor trap gives unknown instead of the target's descriptor, and getOwnPropertyDescriptors of a Proxy is unknown. Both are sound and could be made more precise.
