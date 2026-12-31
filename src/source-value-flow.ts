@@ -1491,6 +1491,7 @@ class SourceValueFlow {
      * that function may declare; without such a declaration it is this
      * global binding. */
     private readonly activationGlobalFallbacks=new Map<Cell,Cell>();
+    private readonly activationEnclosingFallbacks=new Map<Cell,Cell>();
     private readonly utilModules = new Map<boolean,{value:Cell;owner:ObjectOwner}>();
     private readonly utilExportValues = new Map<string,Cell>();
     private readonly fsModules = new Map<string,{value:Cell;owner:ObjectOwner}>();
@@ -4548,14 +4549,7 @@ class SourceValueFlow {
             const annexB = this.annexBVarBinding(node);
             if (annexB) return annexB;
             const owner=this.enclosingActivation(node);
-            if(owner){
-                let names=this.evaluationVarBindings.get(owner);if(!names){names=new Map();this.evaluationVarBindings.set(owner,names);}
-                let binding=names.get(node.text);if(!binding){
-                    binding=this.newCell();names.set(node.text,binding);const fallback=this.globalLexicals.get(node.text)?.value??this.globalBinding(node.text);
-                    this.evaluationDeclarationBindings.set(binding,{origins:new Set(),fallback});this.activationGlobalFallbacks.set(binding,fallback);
-                }
-                return binding;
-            }
+            if(owner)return this.activationVarBinding(owner,node.text);
             return this.globalLexicals.get(node.text)?.value ?? this.globalBinding(node.text);
         }
         const sourceGlobal = declaration && this.scriptDeclarationBinding(declaration, node.text);
@@ -4678,13 +4672,26 @@ class SourceValueFlow {
                 for(const update of declaration.updates??[])this.copy(this.cell(update),binding);
                 if(direct){
                     const target=ts.setTextRange(ts.factory.createIdentifier(name),caller);(target as ts.Identifier&{parent:ts.Node}).parent=caller;
-                    const symbol=this.bindingSymbol(target),lexical=(symbol?.declarations??[]).some(node=>
-                        ts.isClassDeclaration(node)||ts.isVariableDeclaration(node)&&ts.isVariableDeclarationList(node.parent)&&!!(node.parent.flags&ts.NodeFlags.BlockScoped));
-                    if(lexical){const handler=this.exceptionHandlers.get(caller);if(handler)this.publish(handler,this.nativeException(caller));continue;}
-                    const owner=this.enclosingActivation(caller);
+                    // EvalDeclarationInstantiation (ES2026 19.2.1.3 step 3)
+                    // rejects a var name that a lexical declaration binds in
+                    // an environment between the eval's lexical and variable
+                    // environments: one of the caller's own var scope (its
+                    // function, or global code). A lexical declaration
+                    // outside that scope is shadowed by the new var instead.
+                    // One in another source file (another Script, or the
+                    // code around evaluated code) may be either, so both
+                    // outcomes are kept.
+                    const symbol=this.bindingSymbol(target),owner=this.enclosingActivation(caller),file=this.sourceFile(caller);
+                    let conflict:"none"|"possible"|"certain"="none";
+                    for(const node of symbol?.declarations??[]){
+                        if(!(ts.isClassDeclaration(node)||ts.isVariableDeclaration(node)&&ts.isVariableDeclarationList(node.parent)&&!!(node.parent.flags&ts.NodeFlags.BlockScoped)))continue;
+                        if(this.sourceFile(node)!==file){if(conflict==="none")conflict="possible";}
+                        else if(this.enclosingActivation(node)===owner)conflict="certain";
+                    }
+                    if(conflict!=="none"){const handler=this.exceptionHandlers.get(caller);if(handler)this.publish(handler,this.nativeException(caller));if(conflict==="certain")continue;}
                     let destination:Cell;
                     if(symbol&&(symbol.declarations??[]).some(sourceDeclarationIntroducesBinding))destination=this.binding(target);
-                    else if(owner){let names=this.evaluationVarBindings.get(owner);if(!names){names=new Map();this.evaluationVarBindings.set(owner,names);}destination=names.get(name)??this.newCell();names.set(name,destination);}
+                    else if(owner)destination=this.activationVarBinding(owner,name);
                     else destination=this.realmBinding(realm,name);
                     this.copy(binding,destination);this.registerEvaluationDeclaration(destination,caller);
                 }else{
@@ -4694,6 +4701,24 @@ class SourceValueFlow {
                 if(declaration.function&&!declaration.annexB)this.copy(this.cell(declaration.function),binding);
             }
         }
+    }
+    /** The binding an undeclared name resolves to in a function: the var a
+     * sloppy direct eval in that function declares (EvalDeclarationInstantiation,
+     * ES2026 19.2.1.3, creates it in the function's variable environment),
+     * else what the enclosing function's environment resolves: its own eval
+     * var, and so on out to the global binding. A function nested in one
+     * whose eval declares the name therefore reads that var. */
+    private activationVarBinding(owner:FunctionOwner,name:string):Cell {
+        let names=this.evaluationVarBindings.get(owner);if(!names){names=new Map();this.evaluationVarBindings.set(owner,names);}
+        let binding=names.get(name);
+        if(!binding){
+            binding=this.newCell();names.set(name,binding);
+            const enclosing=owner.node?this.enclosingActivation(owner.node):null;
+            const fallback=enclosing?this.activationVarBinding(enclosing,name):this.globalLexicals.get(name)?.value??this.globalBinding(name);
+            this.evaluationDeclarationBindings.set(binding,{origins:new Set(),fallback});
+            (enclosing?this.activationEnclosingFallbacks:this.activationGlobalFallbacks).set(binding,fallback);
+        }
+        return binding;
     }
     private registerEvaluationDeclaration(binding:Cell,caller:ts.Node):void {
         let record=this.evaluationDeclarationBindings.get(binding);if(!record){record={origins:new Set()};this.evaluationDeclarationBindings.set(binding,record);}record.origins.add(caller);
@@ -15448,8 +15473,9 @@ class SourceValueFlow {
         if(origins&&!origins.values.nonempty)return null;
         let binding=this.binding(node);
         // Inside a function the name reads the global binding unless
-        // a direct eval there declares it: that global binding is
-        // the external input.
+        // a direct eval there, or in an enclosing function, declares it:
+        // that global binding is the external input.
+        for(let enclosing=this.activationEnclosingFallbacks.get(binding);enclosing&&!this.evaluationDeclarationBindings.get(binding)?.origins.size;enclosing=this.activationEnclosingFallbacks.get(binding))binding=enclosing;
         const global=this.activationGlobalFallbacks.get(binding);
         if(global&&!this.evaluationDeclarationBindings.get(binding)?.origins.size)binding=global;
         if(binding.values.nonempty||this.writtenAmbientBindings.has(binding)||this.scriptDeclaredBindings.has(binding))return null;
