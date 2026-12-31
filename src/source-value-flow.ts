@@ -2217,17 +2217,25 @@ class SourceValueFlow {
                     // passes in a callback position of a named higher-order
                     // function (a wrapper forwarding a callback).
                     const called=parameter(target);if(called!==undefined)callable.add(called);
-                    // A parameter the callee expression reads (`proto[method](...)`,
-                    // `table[key].call(...)`) or a reflective call's function
-                    // operand reads (Reflect.apply, Reflect.construct) selects
-                    // the function called, so the call depends on the
-                    // invocation as a called parameter does.
-                    const selectors=[target];
-                    if(ts.isPropertyAccessExpression(target)&&ts.isIdentifier(target.expression)&&target.expression.text==="Reflect"&&(target.name.text==="apply"||target.name.text==="construct")&&node.arguments[0])selectors.push(node.arguments[0]);
-                    for(const selector of selectors)if(selector!==target||called===undefined){
-                        const read=(child:ts.Node):void=>{if(functionNode(child)||ts.isClassLike(child))return;if(ts.isIdentifier(child)){const symbol=this.bindingSymbol(child),index=symbol?parameters.get(symbol):undefined;if(index!==undefined)callable.add(index);}ts.forEachChild(child,read);};
-                        read(selector);
-                    }
+                    // A parameter that selects the function called makes the
+                    // call depend on the invocation as a called parameter does:
+                    // one read by an element-access callee's key
+                    // (`table[key](...)`), by the function a call, apply or bind
+                    // member is taken from (`fn.call(...)`,
+                    // `table[key].apply(...)`), or by Reflect.apply's or
+                    // Reflect.construct's function operand. A method called on
+                    // a parameter (`object.method(...)`) does not select by
+                    // itself: its receiver's prototype chain decides.
+                    const select=(expression:ts.Expression):void=>{
+                        const value=unwrap(expression);
+                        const index=parameter(value);if(index!==undefined){callable.add(index);return;}
+                        if(ts.isElementAccessExpression(value)){
+                            const read=(child:ts.Node):void=>{if(functionNode(child)||ts.isClassLike(child))return;if(ts.isIdentifier(child)){const symbol=this.bindingSymbol(child),position=symbol?parameters.get(symbol):undefined;if(position!==undefined)callable.add(position);}ts.forEachChild(child,read);};
+                            read(value.argumentExpression);select(value.expression);
+                        }else if(ts.isPropertyAccessExpression(value)&&(value.name.text==="call"||value.name.text==="apply"||value.name.text==="bind"))select(value.expression);
+                    };
+                    select(target);
+                    if(ts.isPropertyAccessExpression(target)&&ts.isIdentifier(target.expression)&&target.expression.text==="Reflect"&&(target.name.text==="apply"||target.name.text==="construct")&&node.arguments[0]&&!ts.isSpreadElement(node.arguments[0]))select(node.arguments[0]);
                     const named=this.namedDefinition(target);
                     if(named){
                         const passed:(readonly [number,number])[]=[];
@@ -3552,11 +3560,12 @@ class SourceValueFlow {
             owner:owner=>this.recordEscapePoint(owner,context),
             // A native performs internal methods on the Proxies it reaches,
             // each calling its trap with the Proxy's target, at any later
-            // native call: the traps run in this escape's invocation, whose
-            // throws reach nativeThrown.
+            // native call: the traps run once per Proxy, in the invocation
+            // every escape of it shares (proxyEscapeInvocation), whose throws
+            // reach nativeThrown.
             proxy:owner=>{
                 const proxyAtom=this.ownerAtoms.get(owner)?.get("object");
-                if(proxyAtom)this.proxyInternalMethod(this.atomCell(proxyAtom),PROXY_TRAPS,invocation,true);
+                if(proxyAtom)this.proxyInternalMethod(this.atomCell(proxyAtom),PROXY_TRAPS,this.proxyEscapeInvocation(owner),true);
             }});
         const visit=(input:Cell,as:EscapeReachKind="direct",retains=true):void=>{const key=input.id+":"+as+":"+retains;if(seen.has(key))return;seen.add(key);this.linkEscapeReach(this.escapeCellReach(input,sourceCallbacksOnly,as,true,retains),sink);};
         this.escapedInvocationOrigins.set(invocation,context);
@@ -3661,6 +3670,43 @@ class SourceValueFlow {
         if(graph.origins&&!graph.sources.has(from)){graph.sources.add(from);this.copy(from,graph.origins);}
         graph.visit(argument,kind,retains);
     }
+    /** The one invocation in which natives use an escaped Proxy: after its
+     * creation, possibly repeatedly, at any later native call; what its traps
+     * throw is a native call's abrupt completion (nativeThrown). */
+    private proxyEscapeInvocation(owner:ObjectOwner):ts.Node {
+        let invocation=this.proxyEscapeInvocations.get(owner);
+        if(!invocation){
+            invocation=this.invocationContext(owner.proxy!.context,{repeated:true,deferred:true});this.proxyEscapeInvocations.set(owner,invocation);
+            const thrown=this.exceptionCell();this.exceptionHandlers.set(invocation,thrown);this.copy(thrown,this.nativeThrown);
+        }
+        return invocation;
+    }
+    private readonly proxyEscapeInvocations=new Map<ObjectOwner,ts.Node>();
+    /** A Proxy's apply or construct trap as escapes call it (ES2026 10.5.12,
+     * 10.5.13): one invocation whose argArray, thisArgument and newTarget
+     * collect every escape's operands. */
+    private proxyEscapeCall(owner:ObjectOwner,construct:boolean):{elements:Cell;receiver:Cell;newTarget:Cell;result:Cell} {
+        const name=construct?"construct":"apply";
+        let calls=this.proxyEscapeCalls.get(owner);if(!calls){calls=new Map();this.proxyEscapeCalls.set(owner,calls);}
+        const prior=calls.get(name);if(prior)return prior;
+        const proxy=owner.proxy!,node=this.proxyEscapeInvocation(owner);
+        const call={elements:this.newCell(),receiver:this.newCell(),newTarget:this.newCell(),result:this.newCell()};calls.set(name,call);
+        const trap=this.property(proxy.handler,name,node),present=this.newCell();
+        this.rule([trap],()=>{for(const value of trap.values)if(value!==this.primitive(undefined)&&value!==this.primitive(null)&&value!==this.abrupt)this.publish(present,value);});
+        const method=this.callableTarget(present,node);this.copy(method.completion,call.result);
+        const list=this.arrayOfValues(node,name+"-arguments",call.elements),returned=this.newCell();
+        const operands:ListPart[]=construct?[{cell:proxy.target,spread:false},{cell:list,spread:false},{cell:call.newTarget,spread:false}]:[{cell:proxy.target,spread:false},{cell:call.receiver,spread:false},{cell:list,spread:false}];
+        this.invoke(node,method.callable,proxy.handler,operands,returned);
+        if(!construct)this.copy(returned,call.result);
+        else this.rule([returned],()=>{
+            for(const value of returned.values)if(value.tag==="abrupt"||value.tag==="pending-source")this.publish(call.result,value);
+            const kinds=this.primitiveKinds(returned);
+            if(kinds&(KIND_OBJECT|KIND_FUNCTION))for(const value of returned.values)if(value.tag!=="abrupt"&&value.tag!=="pending-source"&&value.tag!=="primitive")this.publish(call.result,value);
+            if(kinds&KIND_PRIMITIVE){this.publish(call.result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
+        });
+        return call;
+    }
+    private readonly proxyEscapeCalls=new Map<ObjectOwner,Map<string,{elements:Cell;receiver:Cell;newTarget:Cell;result:Cell}>>();
     /** Synthetic protocol calls retain their scheduling boundary independently
      * of the source position at which the protocol was requested. */
     private invocationContext(origin:ts.Node,timing:{repeated?:boolean;deferred?:boolean}={}):ts.Node {
@@ -13351,6 +13397,22 @@ class SourceValueFlow {
                         // undefined, so the operation is exactly the target's. Only
                         // an ordinary handler's read is that GetMethod. An unread
                         // trap waits for its value.
+                        // An escape calls the Proxy as a native may at any later
+                        // native call: every escape's call is the same Call or
+                        // Construct with that native's values, so they share one
+                        // trap invocation per Proxy (proxyEscapeCall), whose
+                        // argArray collects each escape's arguments.
+                        if(ordinaryHandler&&this.escapedInvocationOrigins.has(node)){
+                            if(!handled(atom,signature+":escape-trap")){
+                                const shared=this.proxyEscapeCall(this.ordinaryOwner(atom)!,invocation.construct);
+                                if(invocation.args)for(const cell of invocation.args)this.copy(cell,shared.elements);
+                                else if(invocation.sequence)this.copy(this.allArgumentValues(invocation.sequence),shared.elements);
+                                else this.publish(shared.elements,this.nativeUnknown);
+                                this.copy(invocation.receiver,shared.receiver);this.copy(invocation.newTarget??invocation.target,shared.newTarget);
+                                this.copy(shared.result,result);
+                            }
+                            continue;
+                        }
                         if(ordinaryHandler){
                             if(!trap.values.nonempty)continue;
                             // A present trap is called as the program's function
