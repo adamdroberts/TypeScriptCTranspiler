@@ -1544,3 +1544,8 @@ The descriptor round-trip loops of object-static-owner now analyse in 0.2 s, exa
 Precision beyond that needs strong updates of builtin statics (the restoring `define(owner, key, descriptor)`).
 
 - tests/property/number-call-boundary exhausts the 200M-step source-analysis budget, with this change (238,045 cells, 3,964 s) and at 0020306b1 (238,050 cells). Its subject's analysis cost is open. symbol-owner passes when run with no time limit (2,246 s).
+
+Native spread arguments (2026-12-31): natives called with a spread of unknown length read their operands by position. This covers the five property mutations, Math, Atomics, BigInt, Symbol and Symbol.for. Object.defineProperties now handles a Properties key the analysis does not name, and Reflect.deleteProperty stores undefined instead of unknown code. This closes the first object-static-owner leak listed under "Closed builtin owners". Open:
+- host-print, util-format and the callback timers still treat a sequence as unknown. They are host APIs outside ES2026.
+- ToString of the global object is unknown (its [[Prototype]] is implementation-defined, ES2026 19).
+- `delete o.k` followed by `o.k ?? x` still proposes the old value, because the write is weak.

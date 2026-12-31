@@ -7017,7 +7017,13 @@ class SourceValueFlow {
             if(this.opaqueShape(owner,context))this.writeProperty(base,null,this.empty,true,"define",context);
             const names=this.ownerKeys(owner,rule);if(names===undefined)continue;if(names===null){this.writeProperty(base,null,this.empty,true,"define",context);continue;}
             for(const name of names){
-                if(name===null){this.writeProperty(base,null,this.empty,true,"define",context);continue;}
+                // A key the analysis does not name is a String or a Symbol;
+                // its descriptor is Get(Props, key) (step 4.c.i).
+                if(name===null){
+                    const key=owner.shape.id+":unknown";if(selected.has(key))continue;selected.add(key);
+                    const unknownKey=this.proxyTrapKey();
+                    this.defineProperty(base,unknownKey,this.computedProperty(this.atomCell(atom),unknownKey,context),context);continue;
+                }
                 const key=owner.shape.id+":"+this.keyIdentity(name);if(selected.has(key))continue;selected.add(key);
                 const propertyKey=this.newCell();this.publish(propertyKey,this.primitive(name));
                 this.defineProperty(base,propertyKey,this.property(descriptors,name,context),context);
@@ -12080,6 +12086,15 @@ class SourceValueFlow {
         }
         return result;
     }
+    private readonly sequenceReceivers=new Map<Cell,Map<Cell,Cell>>();
+    /** Reflect.set's receiver for a List known only as a sequence: the target
+     * or the fourth position's values (ES2026 28.1.13 step 3). */
+    private sequenceReceiver(target:Cell,position:Cell):Cell {
+        let byPosition=this.sequenceReceivers.get(target);if(!byPosition)this.sequenceReceivers.set(target,byPosition=new Map());
+        let receiver=byPosition.get(position);
+        if(!receiver){receiver=this.newCell();byPosition.set(position,receiver);this.copy(target,receiver);this.copy(position,receiver);}
+        return receiver;
+    }
     private argumentPosition(sequence: ArgumentSequence, index: number): Cell {
         const prior = sequence.positions.get(index); if (prior) return prior;
         const result = this.newCell(); sequence.positions.set(index, result);
@@ -13891,7 +13906,7 @@ class SourceValueFlow {
                         const normalKinds=operation==="IS_LOCK_FREE"?KIND_BOOLEAN:operation==="NOTIFY"?KIND_NUMBER:KIND_NUMERIC;
                         const normal=this.nonStringKinds(normalKinds);
                         this.normalResults.set(result,operation==="WAIT"?this.unknownString:operation==="WAIT_ASYNC"?this.abrupt:normal);
-                        if(!argv){this.publish(result,this.unknown);this.activateOpaqueEffect(node);continue;}
+                        if(!argv&&!invocation.sequence){this.publish(result,this.unknown);this.activateOpaqueEffect(node);continue;}
                         // Brand validation does not call user code. Scalar conversion
                         // follows native argument order; an unknown brand remains an
                         // overapproximation of both Number and BigInt normal paths.
@@ -14132,15 +14147,18 @@ class SourceValueFlow {
                     if(atom.tag==="operation"&&atom.operation.startsWith("math-member:")) {
                         const descriptor=runtimeMathMethods.get(atom.operation.slice("math-member:".length))!;
                         if(invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));continue;}
-                        if(!argv){this.publish(result,this.nonString);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.unknown);continue;}
+                        if(!argv&&!invocation.sequence){this.publish(result,this.nonString);this.activateOpaqueEffect(node);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.unknown);continue;}
                         if(descriptor.kind==="SUM_PRECISE"){
                             const elements=this.iteratorElements(argument(0)??omittedArgument,node);this.watch(rule,elements);
                             const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));
                             if(this.primitiveState(elements,rule,true).unresolved){this.activateOpaqueEffect(node);if(handler)this.publish(handler,this.unknown);}
                             const value=this.nonStringKinds(KIND_NUMBER);this.publish(result,value);continue;
                         }
-                        const count=descriptor.kind==="RANDOM"?0:descriptor.kind==="UNARY"||descriptor.kind==="BINARY"?descriptor.length:argv.length;
-                        const converted=this.convertList(Array.from({length:count},(_,index)=>argument(index)??omittedArgument),node,"number");
+                        // A variadic member (max, min, hypot) converts every
+                        // value of the List; a sequence's are allArgumentValues.
+                        const variadic=descriptor.kind!=="RANDOM"&&descriptor.kind!=="UNARY"&&descriptor.kind!=="BINARY";
+                        const count=descriptor.kind==="RANDOM"?0:variadic?argv?.length??0:descriptor.length;
+                        const converted=this.convertList(variadic&&!argv?[this.allArgumentValues(invocation.sequence!)]:Array.from({length:count},(_,index)=>argument(index)??omittedArgument),node,"number");
                         for(const input of converted)this.watchText(rule,input);
                         // The result is a Number whatever the operands' values,
                         // so it does not wait for them: an operand fed back
@@ -14448,9 +14466,10 @@ class SourceValueFlow {
                         if (NUMERIC_CONVERSIONS.has(atom.name)) {
                             const handler = this.exceptionHandlers.get(node);
                             if(invocation.construct){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node));continue;}
-                            if (!argv) {this.publish(result, invocation.construct ? this.opaqueObject : this.nonString); this.abstractConversionEffect(node, handler); continue;}
-                            if (atom.name === "Number" && argv.length === 0) {if (!invocation.construct) this.publish(result, this.primitive(0)); continue;}
-                            const converted = this.coerceCell(argv[0] ?? omittedArgument, node, atom.name); this.watchText(rule, converted);
+                            if (!argv&&!invocation.sequence) {this.publish(result, invocation.construct ? this.opaqueObject : this.nonString); this.abstractConversionEffect(node, handler); continue;}
+                            // Number() is +0; a sequence may be empty.
+                            if (atom.name === "Number" && (!argv || argv.length === 0)) {if (!invocation.construct) this.publish(result, this.primitive(0)); if (argv) continue;}
+                            const converted = this.coerceCell(argument(0) ?? omittedArgument, node, atom.name); this.watchText(rule, converted);
                             if (!invocation.construct) this.copy(converted, result);
                             continue;
                         }
@@ -14458,16 +14477,18 @@ class SourceValueFlow {
                             const handler = this.exceptionHandlers.get(node);
                             if (invocation.construct) {this.publish(result, this.abrupt); if (handler) this.publish(handler, this.nativeException(node)); continue;}
                             this.normalResults.set(result, this.nonString);
-                            if (!argv) {this.publish(result, this.nonString); this.abstractConversionEffect(node, handler); continue;}
+                            if (!argv&&!invocation.sequence) {this.publish(result, this.nonString); this.abstractConversionEffect(node, handler); continue;}
+                            // An absent description is undefined (ES2026 20.4.1.1).
+                            const description0 = argument(0);
                             let allocations = this.symbolAllocations.get(node);
                             if (!allocations) {allocations = new Map(); this.symbolAllocations.set(node, allocations);}
                             const descriptions: (string | undefined)[] = [];
-                            if (!argv[0] || argv[0].values.has(this.primitive(undefined))) descriptions.push(undefined);
-                            if (argv[0]) {
-                                let input = this.symbolDescriptionInputs.get(argv[0]);
+                            if (!description0 || description0.values.has(this.primitive(undefined))) descriptions.push(undefined);
+                            if (description0) {
+                                let input = this.symbolDescriptionInputs.get(description0);
                                 if (!input) {
-                                    input = this.newCell(); this.symbolDescriptionInputs.set(argv[0], input);
-                                    const description = input, argument = argv[0];
+                                    input = this.newCell(); this.symbolDescriptionInputs.set(description0, input);
+                                    const description = input, argument = description0;
                                     this.rule([argument], () => {for (const value of argument.values) if (value !== this.primitive(undefined)) this.publish(description, value);});
                                 }
                                 const converted = this.stringHintCell(input, node); this.watchText(rule, converted);
@@ -14778,8 +14799,8 @@ class SourceValueFlow {
                         }
                         if (atom.operation === "symbol-for") {
                             this.normalResults.set(result, this.nonString);
-                            if (!argv) {this.publish(result, this.nonString); const handler = this.exceptionHandlers.get(node); if (handler) this.publish(handler, this.unknown); this.activateOpaqueEffect(node); continue;}
-                            const key = this.stringHintCell(argv[0] ?? omittedArgument, node); this.watchText(rule, key);
+                            if (!argv&&!invocation.sequence) {this.publish(result, this.nonString); const handler = this.exceptionHandlers.get(node); if (handler) this.publish(handler, this.unknown); this.activateOpaqueEffect(node); continue;}
+                            const key = this.stringHintCell(argument(0) ?? omittedArgument, node); this.watchText(rule, key);
                             const proof = this.primitiveChoiceProof(key);
                             if (!proof.primitiveComplete) {for (const value of key.values) if (value.tag === "unknown" || value.tag === "pending-source") this.publish(result, value.tag === "unknown" ? this.nonString : value);}
                             else if (!proof.values.length) this.publish(result, this.abrupt);
@@ -14841,14 +14862,25 @@ class SourceValueFlow {
                         if(PROPERTY_MUTATIONS.has(atom.operation)){
                             const handler=this.exceptionHandlers.get(node);
                             if(handler)this.publish(handler,this.nativeException(node));
-                            const target=argv?.[0],key=argv?.[1];
-                            if(!target){this.publish(this.globalMutation,this.unknown);continue;}
-                            if(atom.operation==="define-properties" && argv?.[1])this.defineProperties(target,argv[1],node);
-                            else if((atom.operation==="define-property"||atom.operation==="reflect-define-property") && key && argv?.[2])this.defineProperty(target,key,argv[2],node);
-                            else if(key){const value=atom.operation==="set-property" && argv?.[2]?argv[2]:this.newCell();
-                                if(atom.operation==="delete-property")this.publish(value,this.unknown);
-                                this.writeComputedProperty(target,key,value,atom.operation==="delete-property"?"delete":"set",node,atom.operation==="set-property"?argv?.[3]??target:target);
-                            }else this.writeProperty(target,null,this.empty,true,"define",node);
+                            // A List known only as a sequence (a spread) gives each
+                            // operand position's values; only a List known by neither
+                            // may mutate any object.
+                            if(!argv&&!invocation.sequence){this.publish(this.globalMutation,this.unknown);continue;}
+                            // Every one of these throws a TypeError for a missing
+                            // (non-Object) target, a missing Properties object or a
+                            // missing descriptor, and mutates nothing. An absent key
+                            // or value is undefined: ToPropertyKey gives "undefined".
+                            const target=argument(0),key=argument(1)??omittedArgument,operand=argument(2);
+                            if(!target)continue;
+                            if(atom.operation==="define-properties"){const properties=argument(1);if(properties)this.defineProperties(target,properties,node);}
+                            else if(atom.operation==="define-property"||atom.operation==="reflect-define-property"){if(operand)this.defineProperty(target,key,operand,node);}
+                            // A deletion leaves the key undefined, as the delete
+                            // operator's write does.
+                            else {const value=atom.operation==="set-property"?operand??omittedArgument:omittedArgument;
+                                // Reflect.set's receiver defaults to the target when it is
+                                // absent (ES2026 28.1.13 step 3), which a sequence may be.
+                                this.writeComputedProperty(target,key,value,atom.operation==="delete-property"?"delete":"set",node,atom.operation==="set-property"?(argv?argv[3]??target:this.sequenceReceiver(target,argument(3)!)):target);
+                            }
                             // Object.defineProperty/defineProperties return the target;
                             // Reflect.defineProperty, set and deleteProperty a Boolean.
                             if(atom.operation==="define-property"||atom.operation==="define-properties")this.copy(target,result!);
