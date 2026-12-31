@@ -33,6 +33,7 @@ const ITERATORS:readonly {name:string;iterator:string}[]=[
  {name:'Set Iterator',iterator:'new Set([0]).values()'},
  {name:'RegExp String Iterator',iterator:'"00".matchAll(/0/g)'},
  {name:'Iterator Helper',iterator:'[0].values().map(function(x) { return x; })'},
+ {name:'Iterator.from wrapper',iterator:'Iterator.from({next() { return {done: true}; }})'},
 ];
 
 // Before this change the analysis does not converge on four of these: it

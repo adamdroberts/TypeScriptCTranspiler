@@ -1,3 +1,12 @@
+- Source-value analysis (ES2026 23.1.2.5, 23.2.2.4, 24.1.2.3, 24.2.3.2, 25.1.5.3, 25.2.4.2, 27.2.4.9, 22.2.5.2 `get C [ @@species ]`; 10.1.9.2 OrdinarySet): **precision.** Map, Set, ArrayBuffer and SharedArrayBuffer now own the getter-only @@species accessor, as Array, Promise and RegExp already did. One `SPECIES_CONSTRUCTORS` set defines it for all seven constructors and replaces the three per-constructor definitions; %TypedArray% keeps its own, which the concrete TypedArray constructors inherit.
+  - Before, the four constructors had no own @@species, so `Map[Symbol.species] = f` stored `f` as an own data property, and a later `Map[Symbol.species]()` or `new Map[Symbol.species]()` could call it.
+  - [[Set]] of @@species now finds the accessor without a setter and stores nothing (step 2.d–e). In strict code it throws a TypeError; Reflect.set returns false.
+  - The getter still returns its receiver: `C[Symbol.species] === C` holds for every constructor.
+
+  New test: tests/property/builtin-species-accessor. It covers eight constructors (Array, Int8Array, Map, Set, ArrayBuffer, SharedArrayBuffer, Promise, RegExp) × three stores (a sloppy assignment, a strict assignment in try, Reflect.set), and requires exactly `["a;"]`. It fails on the previous code for Map, Set, ArrayBuffer and SharedArrayBuffer. A second case checks that the getter still answers its receiver. tests/property/ordinary-iterator-objects gains an Iterator.from wrapper case, which proposes exactly `["a;"]` since the receiver-correlation change.
+
+  Verification: a sweep of 27 species, collection, Promise, RegExp, ArrayBuffer, iterator and constructor property test files passes (54 tests). Test262 built-ins/TypedArray passes 2,860 of 2,860 scenarios and built-ins/Proxy 607 of 607 at the parent commit.
+
 - Source-value analysis (ES2026 10.1.9.2 OrdinarySet, OrdinarySetWithOwnDescriptor): **precision and termination.** An assignment `x.k = v` now defines the property only on the base objects whose own prototype walk reaches a store (`storingBases`).
   - Before, if any object in the base cell stored, the assignment defined the property on every receiver owner in that cell. An object whose walk ends at a getter-only accessor or another rejection received the value anyway.
   - The receiver of an assignment is its base (Receiver = O). A distinct receiver (Reflect.set, a primitive base's wrapper) still receives every store.

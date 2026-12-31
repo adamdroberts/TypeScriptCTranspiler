@@ -1009,6 +1009,11 @@ const CAPTURE_VIEW_BOUND = 16;
  * stores n, and every view of a value written along a long call chain
  * holds the whole chain. */
 const CAPTURE_ORIGIN_BOUND = 32;
+/** The constructors that own a getter-only @@species accessor (ES2026
+ * 23.1.2.5, 24.1.2.3, 24.2.3.2, 25.1.5.3, 25.2.4.2, 27.2.4.9, 22.2.5.2);
+ * %TypedArray% owns its own (23.2.2.4) and the concrete TypedArray
+ * constructors inherit it. */
+const SPECIES_CONSTRUCTORS: ReadonlySet<string> = new Set(["Array","Map","Set","ArrayBuffer","SharedArrayBuffer","Promise","RegExp"]);
 /** Operand combinations one text operation's value proof may enumerate. Each
  * combination is evaluated and its result interned, so a JSON text, join or
  * concatenation over many independent choices (24 two-way properties already
@@ -8236,19 +8241,11 @@ class SourceValueFlow {
                 if(NATIVE_PROTOTYPE_CONSTRUCTORS.has(key)){this.defineField(fields,"prototype",this.nativeConstructorPrototype(key),false);this.markReadonly(fields,"prototype");}
                 if(runtimeErrorKinds.has(key)){this.defineField(fields,"prototype",this.errorPrototype(key),false);if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
                 if(key==="Object")this.defineField(fields,"prototype",this.objectPrototype(),false);
-                if(key==="Array"){
-                    this.defineField(fields,"prototype",this.arrayPrototype(),false);
-                    const getter=this.newCell();this.publish(getter,this.operation("species-getter"));
-                    this.defineAccessor(fields,this.wellKnownSymbols.get("species")!,"get",getter);
-                    this.ownPresence(fields,this.wellKnownSymbols.get("species")!).initial=true;
-                }
+                if(key==="Array")this.defineField(fields,"prototype",this.arrayPrototype(),false);
                 if(key==="Map"||key==="Set")this.defineField(fields,"prototype",this.collectionPrototype(key),false);
                 if(key==="Promise"){
                     this.defineField(fields,"prototype",this.promisePrototype(),false);
                     for(const [name,member]of runtimePromiseMethods)if(member.static){const value=this.newCell();this.publish(value,this.operation(`promise-member:${name}`));this.defineField(fields,name,value,false);}
-                    const getter=this.newCell();this.publish(getter,this.operation("species-getter"));
-                    this.defineAccessor(fields,this.wellKnownSymbols.get("species")!,"get",getter);
-                    this.ownPresence(fields,this.wellKnownSymbols.get("species")!).initial=true;
                 }
                 if (key === "Buffer") {
                     for (const [name, descriptor] of bufferStaticDescriptors) {
@@ -8265,8 +8262,11 @@ class SourceValueFlow {
                     this.defineField(fields,"prototype",this.iteratorPrototype(),false);
                     const from=this.newCell();this.publish(from,this.operation("iterator-helper:from"));this.defineField(fields,"from",from,false);
                 }
-                if(key==="RegExp"){
-                    this.defineField(fields,"prototype",this.regexpPrototype(),false);
+                if(key==="RegExp")this.defineField(fields,"prototype",this.regexpPrototype(),false);
+                // Each constructor with a species owns a getter-only @@species
+                // accessor returning its this value; [[Set]] of @@species on
+                // it stores nothing (OrdinarySet finds no setter).
+                if(SPECIES_CONSTRUCTORS.has(key)){
                     const getter=this.newCell();this.publish(getter,this.operation("species-getter"));
                     this.defineAccessor(fields,this.wellKnownSymbols.get("species")!,"get",getter);
                     this.ownPresence(fields,this.wellKnownSymbols.get("species")!).initial=true;
