@@ -6037,8 +6037,10 @@ class SourceValueFlow {
                     });
                 };
                 const hook = this.property(receiver, this.wellKnownSymbols.get("toPrimitive")!, context);
-                const callee = this.newCell(), returned = this.newCell(), hintValue = this.newCell();
-                this.publish(hintValue, this.primitive(hint));
+                // One hint cell per hint: the @@toPrimitive call's argument List
+                // is the same at every conversion, so the method's return
+                // projection under it is shared.
+                const callee = this.newCell(), returned = this.newCell(), hintValue = this.atomCell(this.primitive(hint));
                 this.invoke(context, callee, receiver, [{cell: hintValue, spread: false}], returned);
                 const invalid = (): void => {
                     this.publish(result, this.abrupt);
