@@ -1,3 +1,18 @@
+- Source-value analysis (ES2026 10.1 ordinary objects; 22.1.5, 22.2.9, 24.1.5, 24.2.6, 27.1.2.1, 27.1.3.2.1 iterator objects; 7.3.13 Call step 2, 13.3.5.1.1 EvaluateNew step 7): **precision and termination.**
+  - **Iterator objects are ordinary.** String, RegExp String, Map and Set iterators, Iterator Helper objects, the Iterator.from wrapper, %IteratorHelperPrototype% and %WrapForValidIteratorPrototype% now carry the "ordinary" property algorithm, as Array iterators already did. Before, their owners were unmarked, and the solver defaults an unmarked owner to "opaque". A store through a native value the analysis may alias to them, such as `sample.constructor[Symbol.species] = f`, then marked the iterator's shape as written by unknown code. An exception read through it held plain unknown, `"" + e.message` ran an opaque effect, and every global became unknown.
+  - **Non-callable builtins throw.** Calling or constructing Array.prototype or %TypedArray%.prototype (tagged `normalResult: "not-callable"`) is abrupt and adds only a TypeError at the exception handler, as %TypedArray% already did. Before, it ran the generic native call. That covers direct calls, `new`, Reflect.apply, Reflect.construct and Function.prototype.call.
+
+  Together these make an all-strict concatenation of the harness of TypedArray/prototype/slice/detached-buffer-custom-ctor-same-targettype.js with that test converge in about 1.3 s (46k cells); it did not converge before.
+
+  The Test262 scenario itself still does not converge. Its harness scripts are sloppy, and its analysis reaches 60 GB within two minutes on both this code and the previous code; the sloppy variant behaves the same. That work is open (docs/todo.md).
+
+  New test: tests/property/ordinary-iterator-objects. It covers:
+  - each iterator kind under that store, inside a harness-shaped program, proposing exactly `["a;"]` for a later `eval(s)`;
+  - six ways of calling a non-callable builtin, each of which must propose a set that includes the TypeError handler's `"t;"`.
+
+  On the previous code both tests fail.
+
+  Verification: a sweep of 46 related property test files passes (73 tests). It covers the iterator, Iterator.from, Iterator Helper, collection, string, regexp, TypedArray, species, callable and reflection tests.
 - Source-value analysis (ES2026 10.5.5 Proxy [[GetOwnProperty]] step 7): **precision.** A Proxy whose getOwnPropertyDescriptor trap is absent, undefined or null now returns its target's own descriptor. Before, the result was unknown. This covers `Object.getOwnPropertyDescriptor(proxy, "a")` and Reflect.getOwnPropertyDescriptor.
   - proxyReadEffects forwards the read to `ownDescriptors` on the target and keeps that result in its own cell (`proxyForwards`). `proxyOwnDescriptor` returns it with no invariant check, which only applies to a trap's result.
   - A chain of trapless Proxies reaches the innermost target. A trapless Proxy over a trapping one runs the inner trap.

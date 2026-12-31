@@ -8896,7 +8896,7 @@ class SourceValueFlow {
     private iteratorHelperPrototype():Cell {
         if(!this.iteratorHelperPrototypeCell){
             const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};
-            this.iteratorHelperPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.publish(value,{tag:"object",owner});
+            this.iteratorHelperPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(value,{tag:"object",owner});
             for(const member of ["next","return"] as const){const method=this.newCell();this.publish(method,this.operation(`iterator-helper-${member}`));this.defineField(owner,member,method,false);}
             const tag=this.newCell();this.publish(tag,this.primitive("Iterator Helper"));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);
         }
@@ -8907,7 +8907,7 @@ class SourceValueFlow {
     private iteratorHelperObject(context:ts.Node):Cell {
         const prior=this.iteratorHelperObjects.get(context);if(prior)return prior;
         const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorHelperPrototype()};
-        this.iteratorHelperObjects.set(context,value);this.copy(this.opaqueMutation,owner.shape);this.publish(value,{tag:"object",owner});
+        this.iteratorHelperObjects.set(context,value);this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(value,{tag:"object",owner});
         return value;
     }
     /** %StringIteratorPrototype% (sec-%stringiteratorprototype%-object):
@@ -8930,7 +8930,7 @@ class SourceValueFlow {
         const result=this.newCell();this.stringIterators.set(context,result);
         const [text]=this.convertList([receiver],context,"text");
         const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.stringIteratorPrototype()};
-        this.copy(this.opaqueMutation,owner.shape);
+        this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");
         // [[IteratedString]]: %StringIteratorPrototype%.next yields each code
         // point (a lone surrogate on its own) of the converted text, then
         // done; the collection-iterator view gives that element domain.
@@ -8958,7 +8958,7 @@ class SourceValueFlow {
     private wrapForValidIteratorPrototype():Cell {
         if(!this.wrapForValidIteratorPrototypeCell){
             const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};
-            this.wrapForValidIteratorPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.publish(value,{tag:"object",owner});
+            this.wrapForValidIteratorPrototypeCell=value;this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(value,{tag:"object",owner});
             for(const member of ["next","return"] as const){const method=this.newCell();this.publish(method,this.operation(`wrap-iterator:${member}`));this.defineField(owner,member,method,false);}
         }
         return this.wrapForValidIteratorPrototypeCell;
@@ -9003,7 +9003,7 @@ class SourceValueFlow {
         // next method read once here. The wrapper's next and return call
         // through it (wrappedIteratorStep); escapes reach it as a slot.
         const wrapper:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.wrapForValidIteratorPrototype(),iterated:{iterator:objects,next}};
-        this.copy(this.opaqueMutation,wrapper.shape);
+        this.copy(this.opaqueMutation,wrapper.shape);this.markPropertyAlgorithm(wrapper,"ordinary");
         this.rule([objects],()=>{if(objects.values.nonempty)this.publish(result,{tag:"object",owner:wrapper});});
         return result;
     }
@@ -9043,7 +9043,7 @@ class SourceValueFlow {
     private regexpStringIterator(context:ts.Node):Cell {
         const prior=this.regexpStringIterators.get(context);if(prior)return prior;
         const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.regexpStringIteratorPrototype()};
-        this.regexpStringIterators.set(context,value);this.copy(this.opaqueMutation,owner.shape);this.publish(value,{tag:"object",owner});
+        this.regexpStringIterators.set(context,value);this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(value,{tag:"object",owner});
         return value;
     }
     private collectionPrototype(kind:CollectionKind):Cell {
@@ -9134,7 +9134,7 @@ class SourceValueFlow {
         let methods=contexts.get(context);if(!methods){methods=new Map();contexts.set(context,methods);}const key=kind+":"+operation,prior=methods.get(key);if(prior)return prior;
         let prototype=this.collectionIteratorPrototypes.get(kind);
         if(!prototype){prototype=this.newCell();this.collectionIteratorPrototypes.set(kind,prototype);const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.iteratorPrototype()};this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");this.publish(prototype,{tag:"object",owner});const next=this.newCell();this.publish(next,this.operation(`collection-iterator:${kind}:next`));this.defineField(owner,"next",next);const tag=this.newCell();this.publish(tag,this.primitive(kind+" Iterator"));this.defineField(owner,this.wellKnownSymbols.get("toStringTag")!,tag,false);}
-        const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype,collectionIterator:{kind,...this.collectionView(receiver,kind,operation,context)}};methods.set(key,value);this.copy(this.opaqueMutation,owner.shape);
+        const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype,collectionIterator:{kind,...this.collectionView(receiver,kind,operation,context)}};methods.set(key,value);this.copy(this.opaqueMutation,owner.shape);this.markPropertyAlgorithm(owner,"ordinary");
         const self=this.newCell();this.publish(self,this.operation("collection-iterator:self"));this.defineField(owner,this.wellKnownSymbols.get("iterator")!,self);
         this.publish(value,{tag:"object",owner});return value;
     }
@@ -14575,7 +14575,11 @@ class SourceValueFlow {
                     }
                     // %TypedArray% throws a TypeError for every Call and Construct;
                     // a constructor that requires new throws one for every Call.
-                    if(atom.tag==="builtin"&&(atom.name==="TypedArray"||!invocation.construct&&callThrowsWithoutNew(atom.name))){this.publish(result!,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
+                    // An object without [[Call]] (Array.prototype, %TypedArray%.prototype)
+                    // throws a TypeError when called or constructed (ES2026
+                    // 7.3.13 Call step 2, 13.3.5.1.1 EvaluateNew step 7): it
+                    // runs no code and returns nothing.
+                    if(atom.tag==="builtin"&&(atom.normalResult==="not-callable"||atom.name==="TypedArray"||!invocation.construct&&callThrowsWithoutNew(atom.name))){this.publish(result!,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
                     const callConstructs=atom.tag==="builtin"&&CALL_CONSTRUCTS.has(atom.name);
                     if((invocation.construct||callConstructs)&&!(atom.tag==="builtin"&&atom.name==="Promise")){
                         const owner=this.owner(node);
