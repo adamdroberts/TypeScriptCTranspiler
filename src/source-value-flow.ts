@@ -910,7 +910,7 @@ interface SourceCollectionRecord {readonly kind:CollectionKind;readonly entries:
 interface SourceSetLikeRecord {readonly object:Cell;readonly size:Cell;readonly has:Cell;readonly keys:Cell;readonly normal:Cell;}
 interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node;keys:Cell}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
 interface SourcePrivateSlot {readonly kind:"field"|"method"|"accessor";readonly value:Cell;readonly get:Cell;readonly set:Cell;}
-interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
+interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; ownKeyGates?: Cell[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
 interface SourceDescriptorRecord {readonly normal:Cell;readonly fields:Map<string,{present:Cell;value:Cell}>;}
 interface SourceJSONRecord {readonly value:Atom;readonly children:Map<string,SourceJSONRecord>;readonly source:string|null;readonly array:boolean;}
 interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly sequence:ArgumentSequence|null;readonly context:ts.Node;}
@@ -5170,7 +5170,16 @@ class SourceValueFlow {
             if(state.unresolved){this.publish(value,key==="length"?this.nonStringKinds(KIND_NUMBER):this.unknownString);this.copy(value,this.field(owner,key));this.publish(this.presence(owner,key),this.primitive(true));this.publish(this.presence(owner,key),this.primitive(false));}
         });
     }
+    /** Whether every rule still defining the owner's own keys (its
+     * ownKeyGates: a Proxy's keys copied into a descriptor collection) has
+     * finished, so a key it has not defined is absent. */
+    private ownKeysSettled(owner:ObjectOwner,rule:Rule):boolean {
+        let settled=true;
+        for(const gate of owner.ownKeyGates??[]){this.watch(rule,gate);if(!gate.values.nonempty)settled=false;}
+        return settled;
+    }
     private ownerKeys(owner:ObjectOwner,rule:Rule):(SourcePropertyKey|null)[]|null|undefined {
+        if(!this.ownKeysSettled(owner,rule))return undefined;
         const record=this.primitiveStringFields.get(owner),keys=new Set<SourcePropertyKey|null>();
         if(record){
             const state=this.primitiveState(record.input,rule);
@@ -5533,7 +5542,7 @@ class SourceValueFlow {
                 if(deleted)present=false;
                 if(typeof key==="symbol"&&this.freshSymbols.has(key))present=false;
                 if(present)this.publish(result,this.primitive(true));
-                else if(this.presenceClosed){this.publish(result,this.primitive(false));if(record.facts.values.has(this.primitive(true)))this.publish(result,this.primitive(true));}
+                else if(this.presenceClosed&&this.ownKeysSettled(owner,rule)){this.publish(result,this.primitive(false));if(record.facts.values.has(this.primitive(true)))this.publish(result,this.primitive(true));}
             }
         });
         this.presenceRules.add(rule);return result;
@@ -7489,7 +7498,7 @@ class SourceValueFlow {
             this.publish(values,{tag:"object",owner:pair});
         };
         const owner=this.descriptorOwner(context),values=this.newCell(),indices=this.newCell(),length=this.newCell();
-        this.ownKeyElements.set(result,values);
+        this.ownKeyElements.set(result,values);this.ownKeyLengths.set(result,length);
         this.arrayOwner(context,owner);
         this.defineField(owner,"length",length,false);this.publish(indices,this.nonStringKinds(KIND_NUMBER));
         this.defineField(owner,null,values,true,indices);
@@ -7626,6 +7635,7 @@ class SourceValueFlow {
     }
     private readonly forInKeyCells=new Map<ts.Node,Cell>();
     private readonly ownKeyElements=new WeakMap<Cell,Cell>();
+    private readonly ownKeyLengths=new WeakMap<Cell,Cell>();
     private primitiveTextAtom(atom:Atom):boolean {return atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation";}
     /** A String method's argument split into its RegExp values, its other
      * Object values (abrupt and pending marks included) and its primitives,
@@ -7900,7 +7910,7 @@ class SourceValueFlow {
                 // getOwnPropertyDescriptor trap; every key of one
                 // (getOwnPropertyDescriptors) is its ownKeys trap's.
                 if(owner?.proxy){
-                    if(!key){incomplete(atom);continue;}
+                    if(!key){this.proxyOwnDescriptorCollection(owner,collection,context,result,()=>incomplete(atom));continue;}
                     for(const name of keys!){if(name===null)incomplete(atom);else this.copy(this.proxyOwnDescriptor(owner,name,context),result);}
                     continue;
                 }
@@ -7978,6 +7988,92 @@ class SourceValueFlow {
             }
         });
     }
+    /** Object.getOwnPropertyDescriptors of a Proxy (ES2026 20.1.2.9): each
+     * key of its [[OwnPropertyKeys]] (proxyOwnKeys) whose [[GetOwnProperty]]
+     * (proxyOwnDescriptor) is not undefined names that descriptor in the
+     * fresh collection. A key List the analysis cannot enumerate calls
+     * `incomplete`. */
+    private proxyOwnDescriptorCollection(owner:ObjectOwner,collection:ObjectOwner,context:ts.Node,result:Cell,incomplete:()=>void):void {
+        const keys=this.proxyOwnKeys(owner,context,result),seen=new Set<SourcePropertyKey>(),gate=this.newCell();
+        (collection.ownKeyGates??=[]).push(gate);this.ownKeyGateCells.push(gate);
+        let opened=false,listed=false,undecided=0,rule!:Rule;
+        const settle=()=>{if((listed||opened)&&!undecided)this.publish(gate,this.primitive(true));};
+        rule=this.rule([keys],()=>{
+            const state=this.primitiveState(keys,rule);
+            if(!state.proof.primitiveComplete){if(state.pending&&!state.unresolved)return;if(!opened){opened=true;incomplete();settle();}return;}
+            for(const name of state.proof.values){
+                if(typeof name!=="string"&&typeof name!=="symbol"||seen.has(name))continue;seen.add(name);undecided++;
+                const descriptor=this.proxyOwnDescriptor(owner,name,context),field=this.field(collection,name),location=this.ownPresence(collection,name);let decided=false;
+                this.publish(location.enumerable,this.primitive(true));
+                this.rule([descriptor],()=>{
+                    for(const atom of descriptor.values){
+                        if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
+                        if(atom===this.primitive(undefined)||atom.tag==="unknown")this.publish(location.facts,this.primitive(false));
+                        if(atom!==this.primitive(undefined)){this.publish(field,atom);this.publish(location.facts,this.primitive(true));if(!location.initial){location.initial=true;this.publish(collection.shape,{tag:"descriptor",identity:field});}}
+                    }
+                    if(!decided&&descriptor.values.nonempty){decided=true;undecided--;settle();}
+                });
+            }
+            listed=true;settle();
+        });
+    }
+    /** The keys of a Proxy's [[OwnPropertyKeys]] (ES2026 10.5.11): the
+     * String and Symbol elements of its ownKeys trap's result
+     * (CreateListFromArrayLike, 7.3.19), or without a trap (undefined or
+     * null) its target's keys. A trap's List is checked (steps 9-23: only
+     * Strings and Symbols, no duplicate, the target's non-configurable keys
+     * and, for a non-extensible target, exactly its keys) and may throw a
+     * TypeError, as may a trap that is not callable (GetMethod, 7.3.11). A
+     * trap's abrupt completion reaches `result`. One cell per Proxy and
+     * call, so a chain of Proxies closes on itself. */
+    private proxyOwnKeys(owner:ObjectOwner,context:ts.Node,result:Cell):Cell {
+        let calls=this.proxyOwnKeyCells.get(context);if(!calls){calls=new Map();this.proxyOwnKeyCells.set(context,calls);}
+        let keys=calls.get(owner);if(keys)return keys;
+        keys=this.newCell();calls.set(owner,keys);const output=keys;
+        const proxy=owner.proxy!,handler=this.exceptionHandlers.get(context),method=this.proxyTrapCall(owner,"ownKeys",context),returned=this.proxyTrapResults.get(method)!;
+        let forwarding=false,trapped=false,thrown=false;
+        const fail=()=>{if(thrown)return;thrown=true;this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));};
+        this.rule([method],()=>{for(const atom of method.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
+            if(atom===this.primitive(undefined)||atom===this.primitive(null)){
+                if(forwarding)continue;forwarding=true;
+                const targets=proxy.target;
+                this.rule([targets],()=>{for(const target of targets.values){
+                    const inner=this.ordinaryOwner(target);
+                    if(inner?.proxy)this.copy(this.proxyOwnKeys(inner,context,result),output);
+                    else{
+                        // The List is complete once its length is; the
+                        // undefined mark follows its keys (an empty List
+                        // still has one).
+                        const array=this.ownKeyArray(this.atomCell(target),context,"all",false),length=this.ownKeyLengths.get(array)!,elements=this.ownKeyElements.get(array)!;
+                        this.rule([length,elements],()=>{for(const key of elements.values)this.publish(output,key);if(length.values.nonempty)this.publish(output,this.primitive(undefined));});
+                    }
+                }});
+            }
+            else if(atom.tag==="primitive"){fail();}
+            else if(atom.tag==="unknown"||atom.tag==="opaque-object"){this.publish(output,this.unknown);}
+            else if(!trapped){
+                trapped=true;fail();this.proxyInternalMethod(proxy.target,["isExtensible","ownKeys","getOwnPropertyDescriptor"],context,false);
+                // CreateListFromArrayLike (7.3.19) of the trap's result: the
+                // List is complete once every element read has a value, and
+                // the undefined mark follows its keys.
+                let lists!:Rule;
+                lists=this.rule([returned],()=>{
+                    for(const value of returned.values)if(value.tag==="abrupt"||value.tag==="pending-source")this.publish(result,value);
+                    const alternatives=this.arrayLikeLists(returned,context,lists,result);
+                    let complete=alternatives.length>0;
+                    for(const list of alternatives){
+                        if(list===null){this.publish(output,this.unknown);continue;}
+                        for(const cell of list){this.watch(lists,cell);for(const key of cell.values)this.publish(output,key);if(!cell.values.nonempty)complete=false;}
+                    }
+                    if(complete)this.publish(output,this.primitive(undefined));
+                });
+            }
+        }});
+        return output;
+    }
+    private readonly proxyOwnKeyCells=new Map<ts.Node,Map<ObjectOwner,Cell>>();
+    private readonly ownKeyGateCells:Cell[]=[];
     /** A keyed write event (ES2026 10.1.9 [[Set]], 10.1.6
      * [[DefineOwnProperty]], 10.1.10 [[Delete]]) on every Realm's global
      * object, present and later created. */
@@ -15813,6 +15909,10 @@ class SourceValueFlow {
             // consumers, so native normal categories cannot become top at an
             // otherwise empty forwarding edge.
             for(const [node,calls]of this.callResults)for(const cell of calls.values())if(this.normalResults.has(cell))changed=this.sealSourceValue(node,cell)||changed;
+            if(changed)continue;
+            // A collection whose Proxy key List never completed (its rules
+            // stopped short) has its absence decided now.
+            for(const gate of this.ownKeyGateCells)if(!gate.values.nonempty){this.publish(gate,this.primitive(true));changed=true;}
             if(changed)continue;
             if(!this.keysClosed){this.keysClosed=true;if(this.pendingKeyRules.size){for(const rule of this.pendingKeyRules)this.schedule(rule);continue;}}
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell,false,true)||changed;
