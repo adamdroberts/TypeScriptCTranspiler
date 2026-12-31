@@ -9475,9 +9475,12 @@ class SourceValueFlow {
      * may be a buffer the analysis does not represent stays itself. */
     private typedArrayViewedBuffer(owner:ObjectOwner,first:Cell,context:ts.Node):void {
         const viewed=owner.viewedBuffer??=this.newCell();
-        let fresh:Cell|undefined;
+        // The fresh ArrayBuffer (AllocateTypedArrayBuffer) is one abstract
+        // allocation per construction site, as the TypedArray owner is: a
+        // construction handled again (a replayed call, a projection) reuses
+        // it rather than allocating a buffer that flows back as a new actual.
         const allocated=():Cell=>{
-            if(fresh)return fresh;fresh=this.newCell();
+            let fresh=this.typedArrayFreshBuffers.get(owner);if(fresh)return fresh;fresh=this.newCell();this.typedArrayFreshBuffers.set(owner,fresh);
             const buffer:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),nativeInstance:"ArrayBuffer",prototype:this.property(this.globalBinding("ArrayBuffer"),"prototype",context)};
             this.markPropertyAlgorithm(buffer,"opaque","ArrayBuffer");this.ownerCreations.set(buffer,context);this.ownerMutation(buffer);
             this.publish(fresh,{tag:"object",owner:buffer});return fresh;
@@ -9504,6 +9507,8 @@ class SourceValueFlow {
         return result;
     }
     private readonly viewedBufferReads=new WeakMap<Cell,Cell>();
+    /** Each TypedArray owner's fresh [[ViewedArrayBuffer]] cell. */
+    private readonly typedArrayFreshBuffers=new Map<ObjectOwner,Cell>();
     private typedArrayInstancePrototype(owner:ObjectOwner,name:string,newTarget:Cell,context:ts.Node):void {
         let targets=this.typedArrayConstructions.get(context);if(!targets){targets=new Set();this.typedArrayConstructions.set(context,targets);}
         if(targets.has(newTarget.id))return;targets.add(newTarget.id);

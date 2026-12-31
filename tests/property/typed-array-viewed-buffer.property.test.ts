@@ -47,3 +47,27 @@ test('a member call on a fresh viewed buffer leaves program arrays exact',()=>{
   expect({source,admitted}).toEqual({source,admitted:['function;']});
  }
 },300_000);
+
+/* The fresh ArrayBuffer is one abstract allocation per construction site,
+ * like the TypedArray itself. A construction that a replayed call handles
+ * again (a per-actual context, a return projection) must not allocate
+ * another abstract buffer each time: that buffer flows back as an actual,
+ * the call is replayed for it, and the analysis never converges. Folding
+ * buffers through one constructing function must stay exact, and two
+ * constructions at one site must still give distinct buffers. */
+const folds=(count:number,convert:boolean)=>{
+ const names=['Int8Array','Uint8Array','Uint8ClampedArray'];
+ const ctors=Array.from({length:count},(_,index)=>names[index%names.length]).join(', ');
+ return `function mk(TA, v) { ${convert?'var n = Number(v); ':''}return new TA(v).buffer; }\nvar ctors = [${ctors}];\nvar b = 1;\nfor (var i = 0; i < ctors.length; i++) b = mk(ctors[i], b);\nvar s = "a;"; eval(s);\n`;
+};
+test('buffers folded through one construction site stay exact',()=>{
+ for(const convert of [false,true])for(const count of [1,2,4,40]){
+  const source=folds(count,convert);
+  expect({source,expected:oracle(source)}).toEqual({source,expected:'a;'});
+  expect({source,admitted:choices(source)}).toEqual({source,admitted:['a;']});
+ }
+ const identity='function mk() { return new Uint8Array(2).buffer; }\nvar x = mk(), y = mk();\neval(String(x === y) + ";");\n';
+ expect(oracle(identity)).toBe('false;');
+ const admitted=choices(identity);
+ expect({identity,admitted:admitted===null||admitted.includes('false;')}).toEqual({identity,admitted:true});
+},900_000);
