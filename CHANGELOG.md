@@ -1,3 +1,26 @@
+- Source-value analysis (ES2026 20.1.2.4 Object.defineProperty, 28.1.3 Reflect.defineProperty, 20.1.2.8 getOwnPropertyDescriptor, 13.2.5.4 object literal evaluation): **precision and termination.**
+  - **Descriptor correlation.** Take `define(o, k, d)` where o, k and d are const bindings and d's initializer is `get(o, k)` with the same o and k. The analysis now defines each descriptor that call made only under its own owner and key (`correlatedDescriptorCall`, `correlatedDefineProperty`). This is sound for three reasons:
+    - A const binding has one value per scope instance, so both calls see the same owner and key.
+    - ToPropertyKey of a primitive runs no code, so both calls convert the key the same way.
+    - The correlation applies only when both calls receive their written operands (`syntacticArguments`: no bound prefix, call or apply) and every reference resolves lexically (`lexicallyResolved`: no `with`, and no direct eval in a function between the reference and its declaration).
+
+    Object keys, Proxy owners and other bases receive every descriptor.
+  - **Object literal members.** A member with a literal name replaces what an earlier spread copied under that name (`laterLiteralKeys`). The object is fresh and unreachable until the literal completes. The spread still gets the value, so its getter runs.
+
+  Together these make the replace-and-restore loop `for (const key of ownKeys(owner)) { const descriptor = getDescriptor(owner, key); define(owner, key, {...descriptor, value: f}); define(owner, key, descriptor); }` leave each property with its own value and f. Before, every Object and Reflect static could hold every other static's value. That made object-static-owner's subject take over 300 s and keep growing (774k cells at 2M steps); it now analyses in 0.7 s.
+
+  New test: tests/property/descriptor-correlation. It covers:
+  - precision across both descriptor natives × both definers × one or two owners × String or Symbol keys;
+  - seven soundness cases where the correlation must not apply;
+  - a loop over 1,200 keys;
+  - literal member order.
+
+  Before this change the analysis fails the precision and literal cases.
+
+  Verification with this change and the three before it:
+  - tests/property/object-static-owner passes (265 s, 0.6 GB peak). Before, its analysis never converged.
+  - tests/property/symbol-owner passes when run alone (2,137 s).
+  - A sweep of 62 related property tests passes: the descriptor, define, Proxy, eval-environment, spread, literal, Reflect, integrity and `with` tests.
 - Source-value analysis (ES2026 10.5.5 Proxy [[GetOwnProperty]], 20.1.2.8 Object.getOwnPropertyDescriptor, 28.1.7 Reflect.getOwnPropertyDescriptor): **soundness fix.** getOwnPropertyDescriptor of a Proxy now runs its getOwnPropertyDescriptor trap (`proxyOwnDescriptor`).
   - Before, the analysis read the Proxy's own fields as if it were an ordinary object, so a trap's descriptor never reached the result. With a trap that answers with another key's descriptor, `Object.getOwnPropertyDescriptor(proxy, "a").value` had no value at all.
   - Now an undefined trap result gives undefined. An Object result is read by ToPropertyDescriptor, which runs its getters, and is returned as a fresh descriptor object holding those fields. Any other result, or a failed invariant check against the target, may throw a TypeError.

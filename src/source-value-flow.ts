@@ -1411,6 +1411,12 @@ class SourceValueFlow {
     private readonly objectCreations = new Map<ts.Node,Map<string,Cell>>();
     private readonly proxyReads = new Map<string,Cell>();
     private readonly proxyOwnDescriptors = new Map<string,Cell>();
+    /** The owner and key each getOwnPropertyDescriptor result object was
+     * made for, when its call received its own operands. */
+    private readonly descriptorSources = new WeakMap<ObjectOwner,{readonly owner:ObjectOwner;readonly key:SourcePropertyKey;readonly call:ts.Node}>();
+    private readonly descriptorCorrelations = new Map<ts.Node,ts.CallExpression|null>();
+    private readonly directEvalContainers = new Map<ts.Node,boolean>();
+    private readonly correlatedDescriptors = new Map<Cell,Map<ObjectOwner,Map<SourcePropertyKey,Cell>>>();
     private readonly promiseOwners = new WeakMap<Atom,ObjectOwner>();
     private promisePrototypeValue?:Cell;
     private readonly promiseResolveOwners=new Map<ts.Node,ObjectOwner>();
@@ -6954,6 +6960,103 @@ class SourceValueFlow {
         });
         return result;
     }
+    /** Whether a native call received the first `count` arguments of its
+     * call expression as written: no bound prefix, call or apply shifted
+     * the List, and no replay substituted another one. */
+    private syntacticArguments(node:ts.Node,invocation:{readonly boundPath:ReadonlySet<Atom>},argv:readonly Cell[],count:number):boolean {
+        if(invocation.boundPath.size||!ts.isCallExpression(node)||node.arguments.length<count||argv.length<count)return false;
+        for(let index=0;index<count;index++){const argument=node.arguments[index]!;if(ts.isSpreadElement(argument)||argv[index]!==this.cell(argument))return false;}
+        return true;
+    }
+    /** `define(o, k, d)` where o, k and d are const bindings and d's
+     * initializer is a call `get(o, k)` of the same o and k: the
+     * getOwnPropertyDescriptor call whose descriptor d holds. A const
+     * binding has one value in each instance of its scope, and d's scope
+     * instance lies inside one instance of o's and k's, so both calls see
+     * the same owner and key. Null when a reference may resolve elsewhere
+     * at run time: inside a `with` statement, or across a function a sloppy
+     * direct eval may give its own var of the name. */
+    private correlatedDescriptorCall(node:ts.Node):ts.CallExpression|null {
+        if(this.descriptorCorrelations.has(node))return this.descriptorCorrelations.get(node)!;
+        let found:ts.CallExpression|null=null;
+        const constant=(reference:ts.Expression)=>{
+            if(!ts.isIdentifier(reference))return null;
+            const symbol=this.bindingSymbol(reference),declarations=symbol?.declarations??[];if(declarations.length!==1)return null;
+            const declaration=declarations[0]!;
+            if(!ts.isVariableDeclaration(declaration)||!ts.isIdentifier(declaration.name)||!ts.isVariableDeclarationList(declaration.parent)||!(declaration.parent.flags&ts.NodeFlags.Const))return null;
+            return this.lexicallyResolved(reference,declaration)?{symbol:symbol!,declaration}:null;
+        };
+        if(ts.isCallExpression(node)&&node.arguments.length>=3){
+            const owner=constant(node.arguments[0]!),key=constant(node.arguments[1]!),descriptor=constant(node.arguments[2]!);
+            let initializer=descriptor?.declaration.initializer;
+            while(initializer&&(ts.isParenthesizedExpression(initializer)||ts.isNonNullExpression(initializer)||ts.isAsExpression(initializer)||ts.isTypeAssertionExpression(initializer)||ts.isSatisfiesExpression(initializer)))initializer=initializer.expression;
+            if(owner&&key&&initializer&&ts.isCallExpression(initializer)&&initializer.arguments.length>=2&&
+                constant(initializer.arguments[0]!)?.symbol===owner.symbol&&constant(initializer.arguments[1]!)?.symbol===key.symbol)found=initializer;
+        }
+        this.descriptorCorrelations.set(node,found);return found;
+    }
+    /** Whether a reference resolves to its declaration's binding whatever
+     * runs: no `with` statement encloses it, and no function between it and
+     * the declaration's scope holds a direct eval (whose var of the name
+     * would shadow the declaration there, EvalDeclarationInstantiation,
+     * ES2026 19.2.1.3). */
+    private lexicallyResolved(reference:ts.Node,declaration:ts.Node):boolean {
+        const file=reference.getSourceFile();if(declaration.getSourceFile()!==file)return false;
+        for(let node:ts.Node|undefined=reference.parent;node;node=node.parent){
+            if(ts.isWithStatement(node))return false;
+            if(node.pos<=declaration.pos&&declaration.end<=node.end)return !this.enclosingWith(node);
+            if(functionNode(node)&&this.containsDirectEval(node))return false;
+        }
+        return false;
+    }
+    private enclosingWith(node:ts.Node):boolean {
+        for(let current:ts.Node|undefined=node;current;current=current.parent)if(ts.isWithStatement(current))return true;
+        return false;
+    }
+    private containsDirectEval(node:ts.Node):boolean {
+        let known=this.directEvalContainers.get(node);
+        if(known===undefined){
+            known=false;
+            const visit=(child:ts.Node):void=>{if(known)return;if(ts.isCallExpression(child)&&ts.isIdentifier(child.expression)&&child.expression.text==="eval"){known=true;return;}ts.forEachChild(child,visit);};
+            ts.forEachChild(node,visit);this.directEvalContainers.set(node,known);
+        }
+        return known;
+    }
+    /** Object.defineProperty(o, k, d) with d the descriptor
+     * getOwnPropertyDescriptor gave for the same o and k
+     * (correlatedDescriptorCall): each represented owner and primitive key
+     * (ToPropertyKey of a primitive runs no code, so both calls convert it
+     * alike) receives only the descriptors that call made for that owner
+     * and key, and every descriptor of other origin. Other bases and keys
+     * receive every descriptor. */
+    private correlatedDefineProperty(base:Cell,key:Cell,descriptor:Cell,context:ts.Node,call:ts.CallExpression):void {
+        const pairs=new Map<Atom,Set<Atom>>(),otherKeys=new Map<Atom,Cell>();let otherBases:Cell|undefined;
+        this.rule([base,key],()=>{for(const atom of base.values){
+            const owner=this.ordinaryOwner(atom);
+            if(!owner||owner.proxy){if(!otherBases){otherBases=this.newCell();this.defineProperty(otherBases,key,descriptor,context);}this.publish(otherBases,atom);continue;}
+            let names=pairs.get(atom);if(!names){names=new Set();pairs.set(atom,names);}
+            for(const name of key.values){
+                if(names.has(name))continue;names.add(name);
+                if(name.tag!=="primitive"){let keys=otherKeys.get(atom);if(!keys){keys=this.newCell();otherKeys.set(atom,keys);this.defineProperty(this.atomCell(atom),keys,descriptor,context);}this.publish(keys,name);continue;}
+                const property=typeof name.value==="symbol"?name.value:String(name.value);
+                this.defineProperty(this.atomCell(atom),this.atomCell(name),this.correlatedDescriptor(descriptor,owner,property,call),context);
+            }
+        }});
+    }
+    /** The descriptors `descriptor` holds that `call` may have made for
+     * owner and key: all but those it made for another owner or key. */
+    private correlatedDescriptor(descriptor:Cell,owner:ObjectOwner,key:SourcePropertyKey,call:ts.CallExpression):Cell {
+        let owners=this.correlatedDescriptors.get(descriptor);if(!owners){owners=new Map();this.correlatedDescriptors.set(descriptor,owners);}
+        let keys=owners.get(owner);if(!keys){keys=new Map();owners.set(owner,keys);}
+        let result=keys.get(key);if(result)return result;
+        result=this.newCell();keys.set(key,result);const filtered=result;
+        this.rule([descriptor],()=>{for(const atom of descriptor.values){
+            const made=atom.tag==="object"?this.descriptorSources.get(atom.owner):undefined;
+            if(made&&made.call===call&&(made.owner!==owner||made.key!==key))continue;
+            this.publish(filtered,atom);
+        }});
+        return result;
+    }
     private defineProperty(base:Cell,key:Cell,descriptor:Cell,context:ts.Node): void {
         let writes=this.descriptorWrites.get(context);if(!writes){writes=new Set();this.descriptorWrites.set(context,writes);}
         const identity="define:"+base.id+":"+key.id+":"+descriptor.id;if(writes.has(identity))return;writes.add(identity);
@@ -7278,7 +7381,23 @@ class SourceValueFlow {
     }
     /** Copy enumerable own values through the same owner/key graph used by
      * property reads. Unknown key extent retains its actual value locations. */
-    private copyDataProperties(target:ObjectOwner,input:Cell,context:ts.Node):void {
+    /** The keys an object literal's members after `index` define under a
+     * literal name (PropertyDefinitionEvaluation, ES2026 13.2.5.5): each
+     * replaces whatever an earlier spread copied under that key. The object
+     * is fresh and no code can reach it before the literal completes, so
+     * the replaced value is never observable. `__proto__: v` sets the
+     * prototype rather than defining a key. */
+    private laterLiteralKeys(node:ts.ObjectLiteralExpression,index:number):ReadonlySet<SourcePropertyKey> {
+        const keys=new Set<SourcePropertyKey>(),json=!!(node.getSourceFile().flags&ts.NodeFlags.JsonFile);
+        for(const member of node.properties.slice(index+1)){
+            if(ts.isSpreadAssignment(member)||!member.name||ts.isComputedPropertyName(member.name)||ts.isPrivateIdentifier(member.name))continue;
+            const name=propertyName(member.name);if(name===null)continue;
+            if(!json&&ts.isPropertyAssignment(member)&&name==="__proto__")continue;
+            keys.add(name);
+        }
+        return keys;
+    }
+    private copyDataProperties(target:ObjectOwner,input:Cell,context:ts.Node,replaced:ReadonlySet<SourcePropertyKey>=new Set()):void {
         const objects=this.objectValue(input,context),selected=new Set<string>();
         let unknownInputs:Cell|undefined,opaque=false;
         const incomplete=(atom:Atom):void=>{
@@ -7321,7 +7440,10 @@ class SourceValueFlow {
                 if(!presence.values.has(this.primitive(true)))continue;
                 if(enumerable.values.nonempty&&!enumerable.values.has(this.primitive(true)))continue;
                 const signature=owner.shape.id+":"+this.keyIdentity(name);if(selected.has(signature))continue;selected.add(signature);
-                this.defineField(target,name,this.property(objects,name,context),true);
+                // CopyDataProperties still gets a replaced key's value (its
+                // getter runs); a later member defines the key instead.
+                const value=this.property(objects,name,context);
+                if(!replaced.has(name))this.defineField(target,name,value,true);
             }
         }});
     }
@@ -7627,9 +7749,9 @@ class SourceValueFlow {
             }
         });return result;
     }
-    private ownDescriptors(base:Cell,key:Cell|null,context:ts.Node,result:Cell): void {
+    private ownDescriptors(base:Cell,key:Cell|null,context:ts.Node,result:Cell,syntactic=false): void {
         let reads=this.descriptorReads.get(context);if(!reads){reads=new Map();this.descriptorReads.set(context,reads);}
-        const identity=base.id+":"+(key?.id??"all"),prior=reads.get(identity);
+        const identity=base.id+":"+(key?.id??"all")+":"+syntactic,prior=reads.get(identity);
         if(prior){this.copy(prior,result);return;}
         reads.set(identity,result);
         const records=new Map<ObjectOwner,Map<SourcePropertyKey,{value:Cell;owner:ObjectOwner}>>();
@@ -7813,6 +7935,9 @@ class SourceValueFlow {
                     let record=entries.get(name);
                     if(!record){
                         const descriptor=this.descriptorOwner(context);
+                        // The call received its own operands: this object is
+                        // the descriptor of exactly this owner and key.
+                        if(syntactic)this.descriptorSources.set(descriptor,{owner,key:name,call:context});
                         const value=this.newCell();this.publish(value,{tag:"object",owner:descriptor});record={value,owner:descriptor};entries.set(name,record);
                         for(const attribute of ["enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
                     }
@@ -13157,8 +13282,8 @@ class SourceValueFlow {
                     }
                 });
             }
-            if (ts.isObjectLiteralExpression(node)) for (const member of node.properties) {
-                if(ts.isSpreadAssignment(member)){this.copyDataProperties(owner,this.cell(member.expression),member);continue;}
+            if (ts.isObjectLiteralExpression(node)) for (const [index,member] of node.properties.entries()) {
+                if(ts.isSpreadAssignment(member)){this.copyDataProperties(owner,this.cell(member.expression),member,this.laterLiteralKeys(node,index));continue;}
                 if(!(node.getSourceFile().flags & ts.NodeFlags.JsonFile)&&ts.isPropertyAssignment(member)&&!ts.isComputedPropertyName(member.name)&&propertyName(member.name)==="__proto__")continue;
                 this.projectMemberKeys(member.name,member,key=>{
                     if(ts.isGetAccessorDeclaration(member)||ts.isSetAccessorDeclaration(member))this.defineAccessor(owner,key,ts.isGetAccessorDeclaration(member)?"get":"set",this.cell(member),member);
@@ -14899,7 +15024,7 @@ class SourceValueFlow {
                             if(argv?.[0]){
                                 const key=atom.operation==="own-descriptor"?argv?.[1]??this.newCell():null;
                                 if(key && !argv?.[1])this.publish(key,this.primitive(undefined));
-                                this.ownDescriptors(argv[0],key,node,result!);
+                                this.ownDescriptors(argv[0],key,node,result!,!!key&&this.syntacticArguments(node,invocation,argv,2));
                             }else this.publish(result!,this.unknown);
                             continue;
                         }
@@ -14939,7 +15064,10 @@ class SourceValueFlow {
                             const target=argument(0),key=argument(1)??omittedArgument,operand=argument(2);
                             if(!target)continue;
                             if(atom.operation==="define-properties"){const properties=argument(1);if(properties)this.defineProperties(target,properties,node);}
-                            else if(atom.operation==="define-property"||atom.operation==="reflect-define-property"){if(operand)this.defineProperty(target,key,operand,node);}
+                            else if(atom.operation==="define-property"||atom.operation==="reflect-define-property"){if(operand){
+                                const source=argv&&this.syntacticArguments(node,invocation,argv,3)?this.correlatedDescriptorCall(node):null;
+                                if(source)this.correlatedDefineProperty(target,key,operand,node,source);else this.defineProperty(target,key,operand,node);
+                            }}
                             // A deletion leaves the key undefined, as the delete
                             // operator's write does.
                             else {const value=atom.operation==="set-property"?operand??omittedArgument:omittedArgument;
