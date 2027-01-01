@@ -1604,3 +1604,16 @@ Intl folding (2027-01-01): the emitter folded `typeof Intl` to "object" although
 
 HasProperty and the global object's tag (2027-01-01): `key in object` and Reflect.has answer [[HasProperty]] along the prototype chain for every key the analysis knows, instead of both booleans. Object.prototype.toString of the global object is "[object Object]", which closes the "ToString of the global object" item from "Native spread arguments" for the runtime and Test262 hosts. Without a host, a global name the program does not bind stays an external input, since the embedding host may define it. A key that a store or definition under an unknown key (push, a computed key) may create is now possibly present. Open:
 - A property a constructor stores (`this.a = 1`) may be absent at a query, because the store runs in another activation.
+
+Property effect soundness (2027-01-01): **soundness.** A random differential check of property effects (tests/property/property-effect-coverage) found four ways the proposals could leave out the program's result, all fixed:
+- Object.freeze made the owner immutable for the whole analysis.
+- An Array index accessor, or a store under an unknown key, did not grow `length`.
+- A `with` assignment was not the binding object's [[Set]], so setters, Proxy traps and inherited properties were missed.
+- An operation whose operand stayed empty in a cycle contributed nothing to a result that other branches had made non-empty.
+
+Verification: the property tests above, a random differential fuzzer (no unsound proposal in 3,800 programs), and Test262 with, in, Reflect.has, freeze, defineProperty, push, Array length, join and delete (all pass).
+
+Open:
+- Precision: a store after a freeze is still a possible value, and a `with` assignment is always weak. Ordering a freeze before a store, or deciding HasBinding, needs the same proof a strong update needs.
+- About a third of the generated programs (seeds 41 to 43, 1,000 programs each) get an unknown proposal.
+- Cost: `var o = {k: "i"}; for (const [a, b] of Object.entries(o)) o[a] = b; Object.assign(o, {0: 1}); Object.defineProperty(Object.getPrototypeOf(o), "1", {value: 1});` grows without bound (about 350,000 cells after 1.6 million steps) before the step budget stops it. Object.assign makes the keys unknown, so `a` may be `__proto__`, and each prototype link the store makes feeds the next key set. The same shape was slow before this change.

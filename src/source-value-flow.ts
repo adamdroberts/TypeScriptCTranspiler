@@ -1365,6 +1365,16 @@ class SourceValueFlow {
      * unknown, instead of being sealed itself as an unknown value first. */
     private readonly pendingKeyRules = new Set<Rule>();
     private keysClosed = false;
+    /** Rules that read a primitive operand still empty (primitiveState
+     * pending, not unresolved) and so contributed nothing. After every other
+     * closure, an operand still empty is in a cycle (an Array whose length
+     * converts the Array itself) or waits on a fact no rule will publish:
+     * `primitivesClosed` re-runs these rules once with such operands read as
+     * unresolved, so each contributes its unknown result instead of none. An
+     * empty node cell is sealed as unknown already; this covers a result
+     * other contributions made non-empty. */
+    private readonly pendingPrimitiveRules = new Set<Rule>();
+    private primitivesClosed = false;
     private readonly errorPrototypes = new Map<string,Cell>();
     private readonly primitivePrototypes = new Map<string,Cell>();
     private readonly typedArrayPrototypes = new Map<string,Cell>();
@@ -3564,7 +3574,7 @@ class SourceValueFlow {
         // (nativeOrigins), since the keys it writes hold what it read or was
         // handed, never unknown code's values.
         this.writeProperty(other,null,this.empty,false,"set",context,other,undefined,this.nativeOrigins(this.executionOrigins(context)));
-        const indices=this.newCell();this.publish(indices,this.numberValue());
+        const indices=this.newCell();this.publish(indices,this.numberValue());this.inBoundsIndexKeys.add(indices);
         if(effect.set){
             const values=this.newCell();this.copy(this.computedProperty(ordinary,indices,context),values);
             for(const [index,input] of inputs.entries())if(index>=effect.stores)this.copy(input,values);
@@ -4924,13 +4934,16 @@ class SourceValueFlow {
         }
         // Presence and unscopables can change during execution. Keep both
         // object-record and declarative destinations in this may-flow graph;
-        // runtime Reference capture makes the actual selection.
-        for (const base of this.withBindingObjects(node)) this.rule([base], () => {
-            for (const atom of base.values) {
-                const owner = this.ordinaryOwner(atom);
-                if (owner) this.copyWrite(value,this.field(owner,node.text),context);
-            }
-        });
+        // runtime Reference capture makes the actual selection. A write
+        // through an object Environment Record is Set(bindingObject, N, V,
+        // S) (SetMutableBinding, ES2026 9.1.1.2.5): OrdinarySet along the
+        // object's chain with the object as receiver, so a setter or a
+        // Proxy's set trap runs and an inherited data property gives the
+        // object an own one. HasBinding may answer false instead, and then
+        // the outer binding receives the value: the store is weak.
+        const withObjects=this.withBindingObjects(node);
+        if(withObjects.length)this.publish(this.writeUncertainty(context??node),this.primitive(true));
+        for (const base of withObjects) this.writeProperty(base,node.text,value,true,"set",context??node);
     }
     private intrinsic(domain: Domain, kind: DynamicFunctionKind,realm=this.currentRealm): Atom {
         const key = domain + ":" + kind;
@@ -5581,6 +5594,25 @@ class SourceValueFlow {
     private defineBooleanField(owner:ObjectOwner,key:string): void {
         this.publish(this.booleanResult,this.primitive(false));this.publish(this.booleanResult,this.primitive(true));this.defineField(owner,key,this.booleanResult);
     }
+    /** ArrayDefineOwnProperty (ES2026 10.4.2.1) step 3: defining an array
+     * index at or past an Array's length, as a data property or an
+     * accessor, sets the length to index + 1. A definition under a key the
+     * analysis does not know may name any index, so the length may then be
+     * any Number; a native's in-bounds index writes (`inBoundsIndexKeys`:
+     * fill, reverse, sort, copyWithin and the other receiver stores below a
+     * length they read, JSON.parse's reviver over existing indices) keep it. */
+    private readonly grownListLengths=new WeakMap<ObjectOwner,Set<string>>();
+    private readonly inBoundsIndexKeys=new WeakSet<Cell>();
+    private growListLength(owner:ObjectOwner,key:SourcePropertyKey|null,keys?:Cell):void {
+        const length=owner.listLength;if(!length)return;
+        if(key===null&&(keys&&this.inBoundsIndexKeys.has(keys)||!this.arrayExotic(owner)))return;
+        let grown=this.grownListLengths.get(owner);if(!grown){grown=new Set();this.grownListLengths.set(owner,grown);}
+        const signature=key===null?"null:"+(keys?.id??"any"):this.keyIdentity(key);if(grown.has(signature))return;grown.add(signature);
+        if(key===null){let rule!:Rule;rule=this.rule(keys?[keys]:[],()=>{if(!keys||this.keyMayBeCanonicalNumeric(keys,rule))this.publish(length,this.numberValue());});return;}
+        const index=typeof key==="string"?Number(key):NaN;
+        if(String(index)!==key||!Number.isInteger(index)||index<0||index>=0xffffffff)return;
+        this.rule([length],()=>{for(const atom of [...length.values])if(atom.tag==="primitive"&&typeof atom.value==="number")this.publish(length,this.primitive(Math.max(atom.value,index+1)));});
+    }
     private defineAccessor(owner:ObjectOwner,key:SourcePropertyKey|null,kind:"get"|"set",value:Cell,context?:ts.Node,keys?:Cell): void {
         if(owner.immutableOwn){const handler=context&&this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context!,"TypeError"));return;}
         let accessor=owner.accessors.get(key);
@@ -5588,6 +5620,7 @@ class SourceValueFlow {
         if(context){this.accessorDefinitions.set(accessor.get,context);this.accessorDefinitions.set(accessor.set,context);}
         if(context&&(ts.isGetAccessorDeclaration(context)||ts.isSetAccessorDeclaration(context)))this.copy(value,accessor[kind]);
         else this.copyWrite(value,accessor[kind],context);
+        this.growListLength(owner,key,keys);
         if(key===null)this.recordUnknownProperty(owner,"define",context,keys);
         else {if(context&&(ts.isGetAccessorDeclaration(context)||ts.isSetAccessorDeclaration(context))){const location=this.ownPresence(owner,key);location.initial=true;this.publish(location.enumerable,this.primitive(!ts.isClassLike(context.parent)));}this.publish(this.presence(owner,key),this.primitive(true));}
         if (typeof key === "symbol" && this.freshSymbols.has(key)) this.publish(this.presence(owner,key),this.primitive(false));
@@ -5663,6 +5696,7 @@ class SourceValueFlow {
                 if(key===null){
                     const mutation=origins??this.executionOrigins(context);
                     if(value===this.empty)this.copy(mutation,owner.shape);else this.recordUnknownProperty(owner,mode,context,keys);
+                    if(mode!=="delete"&&value!==this.empty)this.growListLength(owner,null,keys);
                     if(mode!=="delete")this.copyWrite(value,this.unknownPropertyLocation(owner),context);
                     // A value-less (opaque) mutation already marks the shape.
                     if(mode!=="delete"&&value!==this.empty&&this.arrayExotic(owner)&&this.keyMayContain(keys,"length",rule))this.copyWrite(this.arraySetLength(owner,value,context),this.field(owner,"length"),context);
@@ -5691,14 +5725,7 @@ class SourceValueFlow {
                     // (hint Number) may call the value's own methods.
                     if(mode!=="delete"&&value!==this.empty&&context&&typeof key==="string"&&(key==="-0"||String(Number(key))===key)&&this.typedArrayInstance(owner))
                         this.copyWrite(this.coerceCell(value,context,"number"),this.field(owner,key),context);
-                    const index = typeof key === "string" ? Number(key) : NaN;
-                    if (owner.listLength && String(index) === key && Number.isInteger(index) && index >= 0 && index < 0xffffffff) {
-                        const length = owner.listLength;
-                        this.rule([length], () => {
-                            for (const atom of [...length.values]) if (atom.tag === "primitive" && typeof atom.value === "number")
-                                this.publish(length, this.primitive(Math.max(atom.value, index + 1)));
-                        });
-                    }
+                    this.growListLength(owner,key);
                 }
         };
         rule=this.rule([base,receiver,...(keys?[keys]:[])],()=>{
@@ -6331,7 +6358,12 @@ class SourceValueFlow {
         const proof = this.primitiveChoiceProof(root);
         if (proof.primitiveComplete) return {proof, pending: false, pendingSource: false, unresolved: false};
         const state = this.primitiveReadiness(root);
-        return {proof,pending:state.pending,pendingSource:state.pendingSource,unresolved:nonString ? state.scalarUnresolved : state.unresolved};
+        const unresolved=nonString ? state.scalarUnresolved : state.unresolved;
+        if(state.pending&&!unresolved&&!state.pendingSource){
+            if(this.primitivesClosed)return {proof,pending:true,pendingSource:false,unresolved:true};
+            this.pendingPrimitiveRules.add(rule);
+        }
+        return {proof,pending:state.pending,pendingSource:state.pendingSource,unresolved};
     }
     private primitiveReadiness(root: Cell): PrimitiveReadiness {
         this.flushPrimitiveChanges();
@@ -7242,7 +7274,18 @@ class SourceValueFlow {
                 // its descriptor is Get(Props, key) (step 4.c.i).
                 if(name===null){
                     const key=owner.shape.id+":unknown";if(selected.has(key))continue;selected.add(key);
-                    const unknownKey=this.proxyTrapKey();
+                    // The keys the analysis does not name are those its
+                    // unknown-key events may write, and a TypedArray's
+                    // integer indices: the definitions use that domain, not
+                    // every String and Symbol. Numeric keys are read as one
+                    // numeric key, so a domain of many indices stays one
+                    // abstract definition.
+                    const unknownKey=this.newCell(),record=this.unknownPropertyLocations.get(owner);
+                    if(record){const keys=record.keys;this.rule([keys],()=>{for(const atom of keys.values){
+                        const numeric=atom.tag==="primitive"&&(typeof atom.value==="number"||typeof atom.value==="string"&&String(Number(atom.value))===atom.value);
+                        this.publish(unknownKey,numeric?this.indexKeyText():atom);
+                    }});}
+                    if(this.typedArrayInstance(owner))this.publish(unknownKey,this.indexKeyText());
                     this.defineProperty(base,unknownKey,this.computedProperty(this.atomCell(atom),unknownKey,context),context);continue;
                 }
                 const key=owner.shape.id+":"+this.keyIdentity(name);if(selected.has(key))continue;selected.add(key);
@@ -8724,7 +8767,7 @@ class SourceValueFlow {
         return this.indexKeyTextAtom??={tag:"text-operation",operation:"to-string",parts:[this.anyNumberKey()]};
     }
     private anyNumberKey():Cell {
-        if(!this.anyNumberKeyCell){this.anyNumberKeyCell=this.newCell();this.publish(this.anyNumberKeyCell,this.numberValue());}
+        if(!this.anyNumberKeyCell){this.anyNumberKeyCell=this.newCell();this.publish(this.anyNumberKeyCell,this.numberValue());this.inBoundsIndexKeys.add(this.anyNumberKeyCell);}
         return this.anyNumberKeyCell;
     }
     private numberValue():Atom {
@@ -10456,7 +10499,7 @@ class SourceValueFlow {
             else this.publish(species,atom);
         }});
         const receiver=this.newCell(),length=this.newCell(),constructed=this.newCell(),indices=this.newCell();
-        this.publish(receiver,{tag:"object",owner:this.owner(step)});this.publish(length,this.numberValue());this.publish(indices,this.numberValue());
+        this.publish(receiver,{tag:"object",owner:this.owner(step)});this.publish(length,this.numberValue());this.publish(indices,this.numberValue());this.inBoundsIndexKeys.add(indices);
         let started=false;
         this.rule([species],()=>{
             if(started||!species.values.nonempty)return;started=true;
@@ -10659,7 +10702,7 @@ class SourceValueFlow {
         const result=this.newCell(),objects=this.toObject(receiver,context),selected=this.newCell(),values=this.newCell(),indices=this.newCell(),extent=this.newCell();calls.set(key,result);
         if(args)for(const value of args)this.copy(value,values);else if(sequence)this.copy(this.allArgumentValues(sequence),values);else this.publish(values,this.unknown);
         const number=this.nonStringKinds(KIND_NUMBER);
-        this.publish(indices,number);this.publish(extent,number);
+        this.publish(indices,number);this.publish(extent,number);this.inBoundsIndexKeys.add(indices);
         const length=this.coerceCell(this.property(objects,"length",context),context,"length");let rule!:Rule;
         rule=this.rule([length],()=>{
             const state=this.primitiveState(length,rule,true);if(state.pending&&!state.unresolved)return;
@@ -15603,12 +15646,14 @@ class SourceValueFlow {
                             this.copy(this.ownKeyArray(argument(0)??omittedArgument,node,kind,atom.operation!=="reflect-own-keys"),result);continue;
                         }
                         // SetIntegrityLevel / TestIntegrityLevel: the argument is returned
-                        // unchanged (a primitive as itself), freeze marks a represented
-                        // owner's own properties immutable, the tests answer either way; no
-                        // argument escapes and no code runs.
+                        // unchanged (a primitive as itself) and the tests answer either way;
+                        // no argument escapes and no code runs. A freeze does not make the
+                        // owner immutable: the owner stands for every object of its creation
+                        // site at every point of the program, and the stores that ran before
+                        // the freeze (ES2026 7.3.15 SetIntegrityLevel changes only later
+                        // [[Set]] and [[Delete]] results) stay visible after it.
                         if (atom.operation.startsWith("object-integrity:")) {
                             const input=argument(0)??omittedArgument;this.copy(input,result);
-                            if(atom.operation==="object-integrity:freeze")this.rule([input],()=>{for(const value of input.values){const owner=this.ordinaryOwner(value);if(owner&&!owner.proxy)owner.immutableOwn=true;}});
                             continue;
                         }
                         if (atom.operation.startsWith("object-integrity-test:")) {
@@ -16141,7 +16186,9 @@ class SourceValueFlow {
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell,false,true)||changed;
             if(changed)continue;
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell)||changed;
-            if (!changed) break;
+            if(changed)continue;
+            if(!this.primitivesClosed){this.primitivesClosed=true;if(this.pendingPrimitiveRules.size){for(const rule of this.pendingPrimitiveRules)this.schedule(rule);continue;}}
+            break;
         }
         if (exhausted) {
             reportSourceAnalysisExhaustion(`tsc2c: warning: source-value analysis stopped after ${runs} steps and ${this.nextCell} cells (limits: ${budget} steps, ${cellBudget} cells, ${memoryLimit===undefined?`${Math.round(reserve/1048576)} MB of available memory kept free`:`${Math.round(memoryLimit/1048576)} MB`}); dynamic code sources stay unproven (raise TSC2C_SOURCE_ANALYSIS_BUDGET, TSC2C_SOURCE_ANALYSIS_CELLS or TSC2C_SOURCE_ANALYSIS_MEMORY_MB to analyze further)\n`);
