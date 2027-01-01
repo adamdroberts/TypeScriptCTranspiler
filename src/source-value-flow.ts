@@ -13680,6 +13680,90 @@ class SourceValueFlow {
         this.returnTransforms.set(result,{kind:"conversion",inputs:[operand],evaluate:inputs=>this.typeofValue(inputs[0]!)});
         return result;
     }
+    /** The substitutions of a template that read one binding, by span
+     * index, for each binding read more than once. A template evaluates its
+     * substitutions once each, left to right, applying ToString (ES2026
+     * 13.2.8.6). When each is a literal or a read of a declarative binding
+     * (GetBindingValue runs no code, 9.1.1.1.6) nothing between two reads of
+     * one binding runs code but the ToString of an Object value, which
+     * templateCases rules out by value. Empty when some substitution may run
+     * code itself: a call or other expression, a regular expression literal
+     * (its ToString looks up toString), a read an object Environment Record
+     * may answer (with, the global object, a caller's environment), or the
+     * arguments object. */
+    private templateReadGroups(node:ts.TemplateExpression):readonly (readonly number[])[] {
+        const groups=new Map<ts.Symbol,number[]>();
+        for(const [index,span]of node.templateSpans.entries()){
+            const expression=unwrap(span.expression);
+            if(ts.isStringLiteral(expression)||ts.isNumericLiteral(expression)||ts.isBigIntLiteral(expression)||ts.isNoSubstitutionTemplateLiteral(expression)||
+                expression.kind===ts.SyntaxKind.TrueKeyword||expression.kind===ts.SyntaxKind.FalseKeyword||expression.kind===ts.SyntaxKind.NullKeyword)continue;
+            if(!ts.isIdentifier(expression))return [];
+            const symbol=this.declarativeReadSymbol(expression);if(!symbol)return [];
+            let group=groups.get(symbol);if(!group){group=[];groups.set(symbol,group);}group.push(index);
+        }
+        return [...groups.values()].filter(group=>group.length>1);
+    }
+    /** The binding a reference reads when ResolveBinding finds it in a
+     * declarative Environment Record on every evaluation, so reading it runs
+     * no code: a parameter, a lexical declaration, or a var or function
+     * declaration inside a function or module. Undefined for a global object
+     * property (a Script's var or function, an undeclared name), a name a
+     * `with` object or a caller's environment may supply, and the implicit
+     * arguments object. */
+    private declarativeReadSymbol(node:ts.Identifier):ts.Symbol|undefined {
+        if(this.evaluationGlobalTargets.has(node)||this.implicitArgumentsOwner(node)||this.isAmbientIdentifier(node)||this.evaluationReferenceEnvironment(node)||this.withBindingObjects(node).length)return undefined;
+        const symbol=this.bindingSymbol(node),declarations=(symbol?.declarations??[]).filter(sourceDeclarationIntroducesBinding);
+        if(!symbol||!declarations.length)return undefined;
+        const globalProperty=(declaration:ts.Declaration):boolean=>{
+            if(ts.isExternalModule(declaration.getSourceFile()))return false;
+            if(ts.isFunctionDeclaration(declaration))return !this.enclosingActivation(declaration);
+            return ts.isVariableDeclaration(declaration)&&ts.isVariableDeclarationList(declaration.parent)&&!(declaration.parent.flags&ts.NodeFlags.BlockScoped)&&!this.enclosingActivation(declaration);
+        };
+        return declarations.some(globalProperty)?undefined:symbol;
+    }
+    private readonly templateCaseResults=new Map<ts.TemplateExpression,Map<string,Cell>>();
+    /** A template whose repeated substitutions read one binding (groups, by
+     * span index; reads, each span's value; parts, the converted head,
+     * substitutions and literals). While every read holds only values whose
+     * ToString runs no code (a primitive, a String operation, an unknown
+     * String), no code runs between the reads of one binding, so they are one
+     * value: the result is one template per choice of each group's value,
+     * that value at all of the group's positions. A value whose ToString
+     * may run code (an Object, an unknown value) may reassign the binding
+     * between its reads, so the result then also holds the template over
+     * every independent combination, as it does past
+     * PRIMITIVE_CHOICE_PRODUCT_LIMIT choices. A return projection re-derives
+     * the cases from its own reads. */
+    private templateCases(node:ts.TemplateExpression,groups:readonly (readonly number[])[],reads:readonly Cell[],parts:readonly Cell[]):Cell {
+        let results=this.templateCaseResults.get(node);if(!results){results=new Map();this.templateCaseResults.set(node,results);}
+        const key=[...reads,...parts].map(cell=>cell.id).join(",");
+        let result=results.get(key);if(result)return result;
+        const cell=this.newCell();result=cell;results.set(key,cell);
+        this.returnTransforms.set(cell,{kind:"conversion",inputs:[...reads,...parts],evaluate:inputs=>this.templateCases(node,groups,inputs.slice(0,reads.length),inputs.slice(reads.length))});
+        const codeFree=(atom:Atom):boolean=>atom.tag==="primitive"||atom.tag==="text-operation"||atom.tag==="abrupt"||atom.tag==="unknown-string";
+        const constants=groups.map(()=>new Map<Atom,Cell>()),ids=new Map<Atom,number>(),published=new Set<string>();
+        const constant=(group:number,atom:Atom):Cell=>{
+            let value=constants[group]!.get(atom);
+            if(!value){value=this.newCell();this.publish(value,atom);constants[group]!.set(atom,value);}
+            return value;
+        };
+        let combined=false;
+        this.rule(reads,()=>{
+            if(combined)return;
+            const choices=groups.map(group=>{const values:Atom[]=[];for(const atom of reads[group[0]!]!.values)if(atom.tag!=="abrupt")values.push(atom);return values;});
+            let open=choices.reduce((product,values)=>product*values.length,1)>PRIMITIVE_CHOICE_PRODUCT_LIMIT;
+            for(const read of reads){if(open)break;for(const atom of read.values)if(!codeFree(atom)){open=true;break;}}
+            if(open){combined=true;this.publish(cell,{tag:"text-operation",operation:"template",parts});return;}
+            for(const tuple of sourceChoiceTuples(choices)){
+                const id=tuple.map(atom=>{let known=ids.get(atom);if(known===undefined){known=ids.size;ids.set(atom,known);}return known;}).join(",");
+                if(published.has(id))continue;published.add(id);
+                const arranged=[...parts];
+                for(const [group,indices]of groups.entries())for(const index of indices)arranged[2*index+1]=constant(group,tuple[group]!);
+                this.publish(cell,{tag:"text-operation",operation:"template",parts:arranged});
+            }
+        });
+        return cell;
+    }
     private readonly narrowedValues=new Map<Cell,Map<ReadonlySet<string>,Map<string,Cell>>>();
     /** source narrowed to the types names lists, under the same predicate
      * guards; one cell per input, type set and callee cells. */
@@ -14172,7 +14256,9 @@ class SourceValueFlow {
             const literal = (text: string): void => { const cell = this.newCell(); this.publish(cell, this.text(text)); parts.push(cell); };
             literal(node.head.text);
             for (const span of node.templateSpans) { parts.push(this.cell(span.expression)); literal(span.literal.text); }
-            this.publish(result, { tag: "text-operation", operation: "template", parts: this.convertList(parts,node,"text") });
+            const converted=this.convertList(parts,node,"text"),groups=this.templateReadGroups(node);
+            if(groups.length)this.copy(this.templateCases(node,groups,node.templateSpans.map(span=>this.cell(span.expression)),converted),result);
+            else this.publish(result, { tag: "text-operation", operation: "template", parts: converted });
         } else if(ts.isYieldExpression(node)){
             const owner=this.enclosingActivation(node);
             if(owner)this.copy(node.asteriskToken?this.yieldDelegation(node,owner):owner.yieldReceives,result);else this.publish(result,this.unknown);
