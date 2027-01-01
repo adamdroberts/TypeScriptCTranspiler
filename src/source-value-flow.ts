@@ -902,6 +902,9 @@ interface OwnPresence {
     readonly facts: Cell;
     readonly writes: Map<string,SourcePropertyWrite>;
     readonlyWrite?:Cell;
+    /** Non-writable and non-configurable since the owner was made (a
+     * builtin's): it never changes and is never deleted (ES2026 6.1.7.3). */
+    permanentReadonly?:true;
     readonly contexts: Map<ts.Node|undefined,Cell>;
     initial: boolean;
     readonly enumerable: Cell;
@@ -5161,8 +5164,8 @@ class SourceValueFlow {
             const state=this.primitiveState(record.input,rule);
             for(const text of state.proof.values){
                 if(typeof text!=="string")continue;
-                if(key==="length"){this.publish(value,this.primitive(text.length));this.defineField(owner,key,value,false);this.markReadonly(owner,key);}
-                else if(Number(key)<text.length){this.publish(value,this.primitive(text[Number(key)]));this.defineField(owner,key,value,true);this.markReadonly(owner,key);}
+                if(key==="length"){this.publish(value,this.primitive(text.length));this.defineField(owner,key,value,false);this.markReadonly(owner,key,true);}
+                else if(Number(key)<text.length){this.publish(value,this.primitive(text[Number(key)]));this.defineField(owner,key,value,true);this.markReadonly(owner,key,true);}
                 else this.publish(this.presence(owner,key),this.primitive(false));
             }
             // An unresolved text still gives a String wrapper a Number
@@ -5203,7 +5206,7 @@ class SourceValueFlow {
     private attachField(owner:ObjectOwner,key:SourcePropertyKey,cell:Cell):void {
         if(owner.fields.has(key))return;
         this.propertyLocations.add(cell);owner.fields.set(key,cell);this.publish(owner.shape,this.primitive(key));
-        if(this.ownerRealms.has(owner)&&typeof key==="string"&&this.immutableGlobalBinding(key)){this.markReadonly(owner,key);return;}
+        if(this.ownerRealms.has(owner)&&typeof key==="string"&&this.immutableGlobalBinding(key)){this.markReadonly(owner,key,true);return;}
         let effects=this.ownerFieldEffects.get(owner);
         if(!effects){effects=this.newCell();this.ownerFieldEffects.set(owner,effects);this.copy(owner.shape,effects,"origin");}
         this.copy(effects,cell);
@@ -5384,8 +5387,11 @@ class SourceValueFlow {
         return record;
     }
     private presence(owner:ObjectOwner,key:SourcePropertyKey):Cell {return this.ownPresence(owner,key).facts;}
-    private markReadonly(owner:ObjectOwner,key:SourcePropertyKey):void {
-        const record=this.ownPresence(owner,key);
+    /** A builtin constructor's `prototype` is non-writable and
+     * non-configurable (ES2026 20.1.2.21, 23.1.2.4, 27.2.5, ...). */
+    private constructorPrototype(owner:ObjectOwner,prototype:Cell):void {this.defineField(owner,"prototype",prototype,false);this.markReadonly(owner,"prototype",true);}
+    private markReadonly(owner:ObjectOwner,key:SourcePropertyKey,permanent=false):void {
+        const record=this.ownPresence(owner,key);if(permanent)record.permanentReadonly=true;
         // Already marked: publishing the same true fact again is a no-op.
         if(record.readonlyWrite&&record.readonlyWrite.values.ownHas(this.primitive(true)))return;
         if(!record.readonlyWrite){record.readonlyWrite=this.newCell();this.publish(owner.shape,{tag:"descriptor",identity:record.readonlyWrite});}
@@ -5689,7 +5695,7 @@ class SourceValueFlow {
             for(const atom of base.values){
             const owner=this.ordinaryOwner(atom);
             if(owner){
-                let store = mode !== "set";
+                let store = mode !== "set",undecided=false;
                 if(mode === "set"){
                     const pending=[owner],visited=new Set<ObjectOwner>();
                     while(pending.length){
@@ -5715,8 +5721,13 @@ class SourceValueFlow {
                                 this.invoke(context ?? this.accessorDefinitions.get(accessor.set)!,key===null&&name==="__proto__"?this.unknownKeySetterCallee(accessor.set):this.accessorCallee(accessor.set),receiver,[{cell:value,spread:false}],this.newCell());
                             }
                         }
+                        // A String object's own length and index keys exist from
+                        // its creation (10.4.3): make them before their presence.
+                        // Until its text is known the walk waits.
+                        if(key!==null&&this.primitiveStringFields.has(current))this.stringField(current,key);
                         const presence=key===null?null:this.presence(current,key);
                         if(presence)this.watch(rule,presence);
+                        if(key!==null&&!presence!.values.nonempty&&this.primitiveStringFields.get(current)?.keys.has(key)){undecided=true;break;}
                         const data=key===null?undefined:current.fields.get(key);if(data)this.watch(rule,data);
                         const readonly=key===null?undefined:this.ownPresence(current,key).readonlyWrite;
                         if(readonly){this.watch(rule,readonly);if(readonly.values.has(this.primitive(true)))this.publish(weak,this.primitive(true));}
@@ -5724,6 +5735,10 @@ class SourceValueFlow {
                         // Infinity) rejects every [[Set]]: nothing is stored for any receiver.
                         if(typeof key==="string"&&this.ownerRealms.has(current)&&this.immutableGlobalBinding(key)&&mode==="set"){this.publish(weak,this.primitive(true));continue;}
                         if(key!==null && current.accessors.has(key) && presence?.values.has(this.primitive(true)) && !presence.values.has(this.primitive(false)) && !data?.values.nonempty)continue;
+                        // A permanently read-only data property, own or
+                        // inherited, rejects the store (OrdinarySetWithOwn-
+                        // Descriptor step 2.a): nothing is defined anywhere.
+                        if(key!==null && this.ownPresence(current,key).permanentReadonly && !current.accessors.has(key) && !current.accessors.has(null) && presence?.values.has(this.primitive(true)) && !presence.values.has(this.primitive(false)))continue;
                         if(presence?.values.has(this.primitive(true)) && !presence.values.has(this.primitive(false))){store=true;continue;}
                         if(!current.prototype){store=true;continue;}
                         this.watch(rule,current.prototype);
@@ -5743,7 +5758,7 @@ class SourceValueFlow {
                         }
                     }
                 }
-                if(!store)continue;
+                if(!store||undecided)continue;
                 if(mode==="set"){receiverStore=true;storingBases.add(owner);}else storeInto(owner);
             }
             if(atom.tag==="global"){
@@ -8324,7 +8339,7 @@ class SourceValueFlow {
                 }
                 // Number's (21.1.2) and Math's (21.3.1) value properties are
                 // non-writable, non-enumerable, non-configurable Numbers.
-                for(const [name,number] of BUILTIN_NUMERIC_CONSTANTS.get(key)??[]){const value=this.newCell();this.publish(value,this.primitive(number));this.defineField(fields,name,value,false);this.markReadonly(fields,name);}
+                for(const [name,number] of BUILTIN_NUMERIC_CONSTANTS.get(key)??[]){const value=this.newCell();this.publish(value,this.primitive(number));this.defineField(fields,name,value,false);this.markReadonly(fields,name,true);}
                 // Proxy.revocable (ES2026 28.2.2.1): a native operation.
                 if(key==="Proxy"){const value=this.newCell();this.publish(value,this.operation("proxy-revocable"));this.defineField(fields,"revocable",value,false);}
                 if(key==="JSON") {
@@ -8334,13 +8349,13 @@ class SourceValueFlow {
                     this.publish(value,this.primitive("JSON"));this.defineField(fields,tag,value);
                 }
                 if (descriptor.normalResult !== "not-callable") fields.prototype = this.callablePrototype("ordinary");
-                if(NATIVE_PROTOTYPE_CONSTRUCTORS.has(key)){this.defineField(fields,"prototype",this.nativeConstructorPrototype(key),false);this.markReadonly(fields,"prototype");}
-                if(runtimeErrorKinds.has(key)){this.defineField(fields,"prototype",this.errorPrototype(key),false);if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
-                if(key==="Object")this.defineField(fields,"prototype",this.objectPrototype(),false);
-                if(key==="Array")this.defineField(fields,"prototype",this.arrayPrototype(),false);
-                if(key==="Map"||key==="Set")this.defineField(fields,"prototype",this.collectionPrototype(key),false);
+                if(NATIVE_PROTOTYPE_CONSTRUCTORS.has(key)){this.constructorPrototype(fields,this.nativeConstructorPrototype(key));}
+                if(runtimeErrorKinds.has(key)){this.constructorPrototype(fields,this.errorPrototype(key));if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
+                if(key==="Object")this.constructorPrototype(fields,this.objectPrototype());
+                if(key==="Array")this.constructorPrototype(fields,this.arrayPrototype());
+                if(key==="Map"||key==="Set")this.constructorPrototype(fields,this.collectionPrototype(key));
                 if(key==="Promise"){
-                    this.defineField(fields,"prototype",this.promisePrototype(),false);
+                    this.constructorPrototype(fields,this.promisePrototype());
                     for(const [name,member]of runtimePromiseMethods)if(member.static){const value=this.newCell();this.publish(value,this.operation(`promise-member:${name}`));this.defineField(fields,name,value,false);}
                 }
                 if (key === "Buffer") {
@@ -8355,10 +8370,10 @@ class SourceValueFlow {
                     }
                 }
                 if(key==="Iterator"){
-                    this.defineField(fields,"prototype",this.iteratorPrototype(),false);
+                    this.constructorPrototype(fields,this.iteratorPrototype());
                     const from=this.newCell();this.publish(from,this.operation("iterator-helper:from"));this.defineField(fields,"from",from,false);
                 }
-                if(key==="RegExp")this.defineField(fields,"prototype",this.regexpPrototype(),false);
+                if(key==="RegExp")this.constructorPrototype(fields,this.regexpPrototype());
                 // Each constructor with a species owns a getter-only @@species
                 // accessor returning its this value; [[Set]] of @@species on
                 // it stores nothing (OrdinarySet finds no setter).
@@ -8367,11 +8382,11 @@ class SourceValueFlow {
                     this.defineAccessor(fields,this.wellKnownSymbols.get("species")!,"get",getter);
                     this.ownPresence(fields,this.wellKnownSymbols.get("species")!).initial=true;
                 }
-                if(runtimePrimitiveDescriptors.has(key))this.defineField(fields,"prototype",this.primitivePrototype(key),false);
+                if(runtimePrimitiveDescriptors.has(key))this.constructorPrototype(fields,this.primitivePrototype(key));
                 const element=runtimeTypedArrayDescriptors.get(key);
                 if(element){
                     const width=this.newCell(),name=this.newCell(),length=this.newCell();this.publish(width,this.primitive(element.width));this.publish(name,this.primitive(key));this.publish(length,this.primitive(3));
-                    this.defineField(fields,"BYTES_PER_ELEMENT",width,false);this.defineField(fields,"prototype",this.typedArrayPrototype(key,width),false);
+                    this.defineField(fields,"BYTES_PER_ELEMENT",width,false);this.markReadonly(fields,"BYTES_PER_ELEMENT",true);this.constructorPrototype(fields,this.typedArrayPrototype(key,width));
                     this.defineField(fields,"name",name,false);this.defineField(fields,"length",length,false);
                     // A concrete constructor owns exactly these (and Uint8Array its
                     // base64 and hex factories) and inherits %TypedArray%.
@@ -8797,7 +8812,7 @@ class SourceValueFlow {
         const raw=parts.map(part=>part.rawText===undefined?valueCell(this.unknownString):valueCell(this.text(part.rawText.replace(/\r\n?/g,"\n"))));
         const strings=frozenArray(cooked),rawStrings=frozenArray(raw);
         this.defineField(strings.owner,"raw",rawStrings.cell,false);
-        for(const owner of [strings.owner,rawStrings.owner]){for(const key of owner.fields.keys())this.markReadonly(owner,key);owner.immutableOwn=true;}
+        for(const owner of [strings.owner,rawStrings.owner]){for(const key of owner.fields.keys())this.markReadonly(owner,key,true);owner.immutableOwn=true;}
         this.templateObjects.set(node,strings.cell);
         return strings.cell;
     }
@@ -11410,7 +11425,7 @@ class SourceValueFlow {
                 if (atom.domain === "constructor"){
                     owner.prototype=this.newCell();this.publish(owner.prototype,this.intrinsic("prototype","ordinary",atom.realm));
                     const name=this.newCell(),length=this.newCell(),prototype=this.newCell();this.publish(name,this.primitive(runtimeDynamicFunctionDescriptors.get(atom.kind)!.name));this.publish(length,this.primitive(1));this.publish(prototype,this.intrinsic("prototype",atom.kind,atom.realm));
-                    this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);this.defineField(owner,"prototype",prototype,false);this.markReadonly(owner,"prototype");
+                    this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);this.defineField(owner,"prototype",prototype,false);this.markReadonly(owner,"prototype",true);
                 }
                 if (atom.domain === "prototype" && atom.kind !== "ordinary"){owner.prototype=this.newCell();this.publish(owner.prototype!,this.intrinsic("prototype","ordinary",atom.realm));}
                 if (atom.domain === "prototype" && atom.kind === "ordinary") {
@@ -11419,7 +11434,7 @@ class SourceValueFlow {
                         const value=this.newCell();this.publish(value,this.realmOperation(atom.realm??this.currentRealm,operation));this.defineField(owner,descriptor.name,value,false);
                     }
                     const constructor=this.newCell();this.publish(constructor,this.intrinsic("constructor","ordinary",atom.realm));this.defineField(owner,"constructor",constructor,false);
-                    const method=this.newCell();this.publish(method,this.realmOperation(atom.realm??this.currentRealm,"ordinary-has-instance"));this.defineField(owner,this.wellKnownSymbols.get("hasInstance")!,method,false);this.markReadonly(owner,this.wellKnownSymbols.get("hasInstance")!);
+                    const method=this.newCell();this.publish(method,this.realmOperation(atom.realm??this.currentRealm,"ordinary-has-instance"));this.defineField(owner,this.wellKnownSymbols.get("hasInstance")!,method,false);this.markReadonly(owner,this.wellKnownSymbols.get("hasInstance")!,true);
                     // AddRestrictedFunctionProperties(%Function.prototype%)
                     // (ES2026 10.2.4): "caller" and "arguments" are accessors
                     // whose getter and setter are both %ThrowTypeError%.
