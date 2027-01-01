@@ -79,7 +79,10 @@ test('two hundred native writes of one object keep its conversion exact',()=>{
  * objects, arrays and primitives, or throws a SyntaxError. A program member of
  * %Object.prototype% or %Array.prototype% that a later access of the result
  * calls, and a callable reviver, still run. */
-const unresolvedText='var mainValue = "main";\nvar text;\ntry { text = "" + Object.member0(); } catch (error) { text = "1"; }\n';
+// Two random code units: any of them, "{}" and "[]" included, so the
+// analysis cannot resolve the text. (%Object% owns exactly its spec members,
+// so `Object.member0()` always throws and no longer leaves text unresolved.)
+const unresolvedText='var mainValue = "main";\nvar text;\ntext = String.fromCharCode(Math.random() * 128 | 0, Math.random() * 128 | 0);\n';
 const parses:[string,string,readonly string[]][]=[
  ['top-level parse','try { JSON.parse(text); } catch (error) {}\n',['T;']],
  ['parse after an await','async function parse() { return JSON.parse(await Promise.resolve(text)); }\nparse();\n',['T;']],
@@ -109,7 +112,9 @@ const promiseStatics:[string,string,readonly string[]][]=[
  ['every static','for (const name of ["reject", "all", "race"]) {}\ntry { Promise.reject(1).catch(function () {}); Promise.all([]); Promise.race([]); } catch (error) {}\n',['T;']],
  ['ordinary object owning resolve','var holder = {resolve: saved.value.resolve};\nObject.member0(holder);\ntry { holder.resolve(1); } catch (error) {}\n',['T;']],
  ['native escape reaching resolve','Object.member0({resolve: saved.value.resolve, reject: saved.value.reject});\n',['T;']],
- ['native escape reaching a program constructor','Object.member0({resolve: saved.value.resolve, construct: function (executor) { mainValue = "changed"; }});\n',['F;','T;']],
+ // %Object% has no member0, so the call throws a TypeError before it reaches
+ // the object: nothing calls its construct function (Node 26 gives T).
+ ['absent Object member given a program constructor','try { Object.member0({resolve: saved.value.resolve, construct: function (executor) { mainValue = "changed"; }}); } catch (error) {}\n',['T;']],
  ['program constructor owning resolve','define(host, "Promise", {value: function (executor) { mainValue = "changed"; }, writable: true, configurable: true});\nPromise.resolve = saved.value.resolve;\ndefine(host, "Promise", saved);\nasync function settle() { return await Promise.resolve(1); }\nsettle();\n',['F;','T;']],
 ];
 

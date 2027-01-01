@@ -5341,8 +5341,15 @@ class SourceValueFlow {
      * (ES2026 10.2.1.3 step 6.a: the base's [[Construct]] creates the
      * object). A Proxy or other unknown exotic mark, or a base of unknown
      * origin, is not resolved. */
-    private derivedAlgorithmsKnown(owner:ObjectOwner,rule?:Rule):boolean {
-        if(owner.unknownExotic)return false;
+    private derivedAlgorithmsKnown(owner:ObjectOwner,rule?:Rule):boolean {return this.derivedAlgorithmsState(owner,rule)==="known";}
+    /** derivedAlgorithmsKnown's answer, or "pending" while a builtin base
+     * (other than %Promise%, whose construction records no kind) has not
+     * yet recorded its kind here: its [[Construct]] records it when the
+     * analysis reaches that construction (the delegated construction at the
+     * same site, or the SuperCall's), and until then no such object exists. */
+    private derivedAlgorithmsState(owner:ObjectOwner,rule?:Rule):"known"|"pending"|"unknown" {
+        if(owner.unknownExotic)return "unknown";
+        let pending=false;
         for(const base of owner.derivedBases??[]){
             if(rule)this.watch(rule,base);
             for(const value of base.values){
@@ -5352,10 +5359,11 @@ class SourceValueFlow {
                 // ES2026 23.2.1.1 step 1; an object without [[Call]])
                 // constructs no object through this mark.
                 if(value.tag==="builtin"&&(value.name==="TypedArray"||value.normalResult==="not-callable"))continue;
-                return false;
+                if(value.tag==="builtin"&&value.name!=="Promise"){pending=true;continue;}
+                return "unknown";
             }
         }
-        return true;
+        return pending?"pending":"known";
     }
     private markPropertyAlgorithm(owner:ObjectOwner,algorithm:"ordinary"|"opaque",builtin?:string,derivedBase?:Cell):void {
         owner.propertyAlgorithm??=this.newCell();this.publish(owner.propertyAlgorithm,this.primitive(algorithm));
@@ -5415,7 +5423,11 @@ class SourceValueFlow {
             if(!algorithm.values.nonempty)return;
             // A derived class's "opaque" mark whose bases are resolved adds
             // nothing: the base's construction marks the instance too.
-            const derived=!owner.proxy&&!!owner.exoticAlgorithm&&this.derivedAlgorithmsKnown(owner,rule);
+            const state=!owner.proxy&&owner.exoticAlgorithm?this.derivedAlgorithmsState(owner,rule):undefined;
+            // A derived instance whose builtin base has not recorded its kind
+            // yet waits for it rather than deciding its writes run code.
+            if(state==="pending")return;
+            const derived=state==="known";
             const ordinary=algorithm.values.has(this.primitive("ordinary"))&&(!algorithm.values.has(this.primitive("opaque"))||derived);
             const array=owner.nativeInstance==="Array"&&!owner.proxy,lengthKey=array&&this.keyMayContain(current.keys,"length",rule);
             const kinds=!owner.proxy&&(!owner.exoticAlgorithm||derived)?owner.builtinKinds:undefined;
@@ -14213,7 +14225,11 @@ class SourceValueFlow {
             // class's own construction made (an owner whose derivedBases hold
             // this class's base, the receiver already) is not copied again,
             // so each construction site keeps its own instance.
-            if(superOwner){const bound=superOwner.receiver,base=superOwner.base;this.rule([result],()=>{for(const value of result.values)if(value.tag!=="abrupt"&&!this.constructionInstanceOf(value,base))this.publish(bound,value);});}
+            if(superOwner){const bound=superOwner.receiver,base=superOwner.base;this.rule([result],()=>{for(const value of result.values)if(value.tag!=="abrupt"&&!this.constructionInstanceOf(value,base))this.publish(bound,value);});
+                // A builtin base's [[Construct]] creates the object the class's
+                // construction yields (ES2026 10.2.1.3 step 6.a): each instance
+                // this class allocates has that builtin's algorithms.
+                if(base)this.rule([base,bound],()=>{for(const parent of base.values)if(parent.tag==="builtin"&&parent.name!=="Promise")for(const value of bound.values)if(value.tag==="object"&&this.constructionInstanceOf(value,base))this.markPropertyAlgorithm(value.owner,"opaque",parent.name);});}
         }
     }
     /** ImportCall operand evaluation is synchronous; conversion and option
