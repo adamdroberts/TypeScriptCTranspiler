@@ -11135,7 +11135,9 @@ class Emitter {
             ]).has(unwrapped.text)) {
                 return "function";
             }
-            if (new Set(["Atomics", "Intl", "JSON", "Reflect"]).has(unwrapped.text)) {
+            // ECMA-402's Intl is outside the ES2026 target: the runtime's
+            // global object has no Intl, so `typeof Intl` is not folded.
+            if (new Set(["Atomics", "JSON", "Reflect"]).has(unwrapped.text)) {
                 return "object";
             }
         }

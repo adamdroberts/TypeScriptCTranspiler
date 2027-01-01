@@ -1597,3 +1597,7 @@ Key order (2027-01-01): Object.keys, values and entries, getOwnPropertyNames and
 Proxy descriptor traps (2027-01-01): Object.getOwnPropertyDescriptor and getOwnPropertyDescriptors call a Proxy's getOwnPropertyDescriptor and ownKeys traps only with their own keys, and the result is the completed descriptor with exactly its fields. This closes the unknown-key item from "Proxy own descriptors". Open:
 - A trap's parameter holds every key it is called with, so a trap that branches on its key gives a covering set.
 - `[].indexOf(k) < 0` is not decided even for a known `k`.
+
+Intl folding (2027-01-01): the emitter folded `typeof Intl` to "object" although the runtime has no Intl, so `typeof Intl !== "undefined"` guards ran code that threw a ReferenceError. Fixed; tests/property/typeof-global-folding checks every static typeof form against the runtime's global object. Open:
+- Test262 staging/sm/Proxy/revoked-get-function-realm-typeerror.js still fails: the analysis does not compute ToString of an ArrayBuffer, DataView, Map or TypedArray instance, so a dynamic-function call site that may receive `[new ArrayBuffer(0)]` has unknown sources and the GeneratorFunction call throws EvalError at run time.
+- staging/sm/TypedArray/from_realms.js is unsupported: `h.eval(...)` on another Realm's global has unknown source.
