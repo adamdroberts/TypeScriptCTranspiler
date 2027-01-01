@@ -1554,6 +1554,7 @@ class SourceValueFlow {
     private readonly returnTransforms = new Map<Cell,{kind:"projection"|"allocation"|"binding-read"|"conversion";inputs:readonly Cell[];evaluate:(inputs:readonly Cell[])=>Cell}>();
     private readonly normalResults = new Map<Cell, Atom>();
     private readonly exceptionHandlers = new Map<ts.Node, Cell>();
+    private readonly constructorCompletions=new Map<ts.Block,StatementBodyCompletions>();
     private readonly classHeritages=new Map<ts.ClassLikeDeclaration,{superclass:Cell;nullParent:Cell;protoParent:Cell;thrown:Cell}>();
     private readonly exceptionCells = new Set<Cell>();
     private readonly catchGuards = new Map<ts.CatchClause, Cell>();
@@ -2094,6 +2095,13 @@ class SourceValueFlow {
                     continue;
                 }
                 if (ts.isThrowStatement(node) && handler) this.copy(this.cell(node.expression), handler);
+                // GetThisBinding (ES2026 9.1.1.3.4) and BindThisValue
+                // (9.1.1.3.1) throw a ReferenceError in a derived class
+                // constructor whose SuperCall may not run exactly once first.
+                if (handler && (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword)) {
+                    const scope = this.thisScope(node).parent;
+                    if (scope && ts.isConstructorDeclaration(scope) && !this.derivedSuperFirst(scope)) this.publish(handler, this.nativeException(node, "ReferenceError"));
+                }
                 if (handler && ts.isClassLike(node)) {
                     const heritage = node.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
                     if (heritage) this.copy(this.classHeritage(node, heritage.expression).thrown, handler);
@@ -5297,6 +5305,30 @@ class SourceValueFlow {
     /** Whether a value is an object a derived class with this base cell
      * constructs at some site (its owner's derivedBases hold the cell):
      * that site's [[Construct]] result is the object already. */
+    /** A derived class construction's completion after its body (ES2026
+     * 10.2.2 steps 10-12): a returned Object is the result (the return
+     * flow publishes it); a return of any other value than undefined
+     * throws a TypeError; a normal completion or a return of undefined
+     * yields the this binding, the allocated object, which throws a
+     * ReferenceError instead while super() may not have initialized it
+     * (derivedSuperFirst). Each throw reaches the construction's handler. */
+    private derivedThisResult(constructor:ts.ConstructorDeclaration,body:ts.Block,allocated:Atom,result:Cell,context:ts.Node):void {
+        let summary=this.constructorCompletions.get(body);if(!summary){summary=statementBodyCompletions(body);this.constructorCompletions.set(body,summary);}
+        const proved=this.derivedSuperFirst(constructor);
+        const thrown=(kind:string)=>{this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,kind));};
+        const thisResult=()=>{this.publish(result,allocated);if(!proved)thrown("ReferenceError");};
+        if(!summary.complete||summary.normal||summary.returns.includes(null))thisResult();
+        const returns:ts.Expression[]=[];
+        const collect=(node:ts.Node):void=>{if(functionNode(node)||ts.isClassLike(node))return;if(ts.isReturnStatement(node)&&node.expression)returns.push(node.expression);ts.forEachChild(node,collect);};
+        ts.forEachChild(body,collect);
+        for(const expression of returns){const value=this.cell(expression);
+            this.rule([value],()=>{for(const atom of value.values){
+                if(atom===this.primitive(undefined))thisResult();
+                else if(atom.tag==="primitive")thrown("TypeError");
+                else if(atom.tag==="unknown"||atom.tag==="pending-source"||atom.tag==="non-string"){thisResult();thrown("TypeError");}
+            }});
+        }
+    }
     private constructionInstanceOf(value:Atom,base:Cell|undefined):boolean {
         if(!base||value.tag!=="object")return false;
         return !!value.owner.derivedBases?.has(base);
@@ -5316,6 +5348,10 @@ class SourceValueFlow {
             for(const value of base.values){
                 if(value.tag==="abrupt"||value.tag==="primitive"||value.tag==="function")continue;
                 if(value.tag==="builtin"&&value.name!=="Promise"&&(owner.builtinKinds?.has(value.name)||value.name==="RegExp"&&this.regexpData.has(owner)))continue;
+                // A base whose [[Construct]] always throws (%TypedArray%,
+                // ES2026 23.2.1.1 step 1; an object without [[Call]])
+                // constructs no object through this mark.
+                if(value.tag==="builtin"&&(value.name==="TypedArray"||value.normalResult==="not-callable"))continue;
                 return false;
             }
         }
@@ -6922,17 +6958,18 @@ class SourceValueFlow {
     /** The `this` binding a `this` (or super reference) at `node` reads:
      * the nearest non-arrow function's receiver, a class element's class
      * (static) or instance receiver, or the Script/module/eval `this`. */
-    private thisBinding(node:ts.Node):Cell {
-        const prior=this.thisBindings.get(node);if(prior)return prior;
-        const result=this.newCell();this.thisBindings.set(node,result);
+    /** The function or class whose this binding a `this` or `super`
+     * node uses (ES2026 9.4.3 GetThisEnvironment): the nearest non-arrow
+     * function, or the class for a field initializer or static block. A
+     * computed key, a decorator and a class's heritage are evaluated in the
+     * code around the function or class. */
+    private thisScope(node:ts.Node):{parent:ts.Node|undefined;member:ts.Node} {
         let parent: ts.Node | undefined = node.parent;
         let member: ts.Node = node;
         const within=(inner:ts.Node,outer:ts.Node|undefined):boolean=>!!outer&&inner.pos>=outer.pos&&inner.end<=outer.end;
         for(;;){
             while (parent && !ts.isClassLike(parent) && (!functionNode(parent) || ts.isArrowFunction(parent))) {member=parent;parent = parent.parent;}
             if(!parent)break;
-            // A computed key, a decorator and a class's heritage are evaluated
-            // in the code around the function or class, with its `this`.
             const element=ts.isClassLike(parent)?member:parent;
             const outside=ts.isHeritageClause(member)||ts.isDecorator(member)||
                 (ts.canHaveDecorators(element)&&(ts.getDecorators(element)??[]).some(decorator=>within(node,decorator)))||
@@ -6940,6 +6977,48 @@ class SourceValueFlow {
             if(!outside)break;
             member=parent;parent=parent.parent;
         }
+        return {parent,member};
+    }
+    /** Whether a class constructor's this binding is initialized before
+     * anything observes it: a base class constructor's always is; a
+     * derived one's (ES2026 10.2.1.1 OrdinaryCallBindThis leaves it
+     * uninitialized) when its body's only SuperCall is a top-level
+     * statement `super(...)` whose arguments observe nothing, preceded only
+     * by statements with no return, this, super, arrow function, class or
+     * direct eval. Otherwise a this or super reference may throw a
+     * ReferenceError (9.1.1.3.4 GetThisBinding), as may a second SuperCall
+     * (9.1.1.3.1 BindThisValue) and the construction's completion with the
+     * binding still uninitialized (10.2.2 step 12). */
+    private derivedSuperFirst(constructor:ts.ConstructorDeclaration):boolean {
+        const known=this.derivedSuperProofs.get(constructor);if(known!==undefined)return known;
+        const derived=ts.isClassLike(constructor.parent)&&!!constructor.parent.heritageClauses?.some(clause=>clause.token===ts.SyntaxKind.ExtendsKeyword);
+        const body=constructor.body;let proved=!derived||!body;
+        if(!proved&&body){
+            let superCalls=0;
+            // A non-arrow function has its own this binding; only its computed
+            // name is evaluated here.
+            const observes=(node:ts.Node):boolean=>{
+                if(ts.isCallExpression(node)&&node.expression.kind===ts.SyntaxKind.SuperKeyword)superCalls++;
+                if(functionNode(node)&&!ts.isArrowFunction(node)){const name=(node as ts.NamedDeclaration).name;return !!name&&ts.isComputedPropertyName(name)&&observes(name);}
+                let found=node.kind===ts.SyntaxKind.ThisKeyword||node.kind===ts.SyntaxKind.SuperKeyword||ts.isReturnStatement(node)||ts.isArrowFunction(node)||ts.isClassLike(node)||ts.isIdentifier(node)&&node.text==="eval";
+                ts.forEachChild(node,child=>{if(observes(child))found=true;});
+                return found;
+            };
+            const first=body.statements.find(statement=>observes(statement));
+            for(const statement of body.statements)if(statement!==first)observes(statement);
+            let call:ts.Expression|undefined=first&&ts.isExpressionStatement(first)?first.expression:undefined;
+            while(call&&ts.isParenthesizedExpression(call))call=call.expression;
+            let argumentsObserve=false;
+            if(call&&ts.isCallExpression(call))for(const argument of call.arguments){const counted=superCalls;if(observes(argument))argumentsObserve=true;superCalls=counted;}
+            proved=superCalls===1&&!!call&&ts.isCallExpression(call)&&call.expression.kind===ts.SyntaxKind.SuperKeyword&&!argumentsObserve;
+        }
+        this.derivedSuperProofs.set(constructor,proved);return proved;
+    }
+    private readonly derivedSuperProofs=new Map<ts.ConstructorDeclaration,boolean>();
+    private thisBinding(node:ts.Node):Cell {
+        const prior=this.thisBindings.get(node);if(prior)return prior;
+        const result=this.newCell();this.thisBindings.set(node,result);
+        const {parent,member}=this.thisScope(node);
         if (parent && functionNode(parent)) this.copy(this.function(parent).receiver, result);
         else if (parent && ts.isClassLike(parent)) {
             const isStatic = ts.isClassStaticBlockDeclaration(member) || (ts.canHaveModifiers(member) ? ts.getModifiers(member) ?? [] : []).some(modifier=>modifier.kind===ts.SyntaxKind.StaticKeyword);
@@ -10006,6 +10085,32 @@ class SourceValueFlow {
         return result;
     }
     private readonly typedArrayNameReads=new WeakMap<Cell,Cell>();
+    /** The values of a TypedArray constructor's first argument whose
+     * conversion may run code. An object with [[TypedArrayName]]
+     * (InitializeTypedArrayFromTypedArray) or [[ArrayBufferData]]
+     * (InitializeTypedArrayFromArrayBuffer) is read through its internal
+     * slots only (ES2026 23.2.5.1 step 6.a): it runs nothing it reaches.
+     * Any other object is iterated or read as an array-like (steps
+     * 6.b.iii-iv). An owner that one construction site may give an
+     * ordinary or another builtin kind stays. */
+    private typedArraySourceConversions(first:Cell):Cell {
+        let result=this.typedArraySourceReads.get(first);if(result)return result;
+        result=this.newCell();this.typedArraySourceReads.set(first,result);const output=result,seen=new Set<Atom>();
+        const slotted=(owner:ObjectOwner,rule:Rule):boolean=>{
+            if(owner.proxy||owner.exoticAlgorithm&&!this.derivedAlgorithmsKnown(owner,rule))return false;
+            const kinds=[...owner.builtinKinds??[],...owner.nativeInstance!==undefined?[owner.nativeInstance]:[]];
+            return kinds.length>0&&kinds.every(kind=>runtimeTypedArrayDescriptors.has(kind)||kind==="ArrayBuffer"||kind==="SharedArrayBuffer")&&!owner.propertyAlgorithm?.values.has(this.primitive("ordinary"));
+        };
+        this.rule([first],()=>{for(const atom of first.values){
+            if(seen.has(atom))continue;seen.add(atom);
+            const owner=atom.tag==="object"?this.ordinaryOwner(atom):undefined;
+            if(!owner?.propertyAlgorithm){this.publish(output,atom);continue;}
+            const algorithm=owner.propertyAlgorithm;
+            let rule!:Rule;rule=this.rule([algorithm],()=>{if(!slotted(owner,rule))this.publish(output,atom);});
+        }});
+        return result;
+    }
+    private readonly typedArraySourceReads=new WeakMap<Cell,Cell>();
     /** Each TypedArray owner's fresh [[ViewedArrayBuffer]] cell. */
     private readonly typedArrayFreshBuffers=new Map<ObjectOwner,Cell>();
     private typedArrayInstancePrototype(owner:ObjectOwner,name:string,newTarget:Cell,context:ts.Node):void {
@@ -14076,7 +14181,11 @@ class SourceValueFlow {
             // The callee publishes the actual native/exotic result owner.
             const target = unwrap(node.expression);
             const activation=this.enclosingActivation(node);
-            const superOwner=target.kind===ts.SyntaxKind.SuperKeyword && activation?.node && isClassConstructor(activation.node) && ts.isClassLike(activation.node.parent) ? this.function(activation.node.parent) : null;
+            // A SuperCall uses the constructor GetThisEnvironment finds
+            // (ES2026 13.3.7.1, 9.4.3): an arrow function's is its
+            // enclosing one's.
+            const superScope=target.kind===ts.SyntaxKind.SuperKeyword?this.thisScope(target).parent:undefined;
+            const superOwner=superScope && isClassConstructor(superScope) && ts.isClassLike(superScope.parent) ? this.function(superScope.parent) : null;
             const objects = ts.isCallExpression(node) && ts.isIdentifier(target) ? this.withBindingObjects(target) : [];
             const constructedReceiver = this.newCell();
             this.publish(constructedReceiver,{tag:"object",owner:this.owner(node)});
@@ -15348,7 +15457,14 @@ class SourceValueFlow {
                                 }
                             }
                         }
-                        this.publish(result!,{tag:"object",owner});
+                        // A derived class constructor returns its this binding
+                        // (ES2026 10.2.2 steps 10-12) only when its body
+                        // completes normally or returns undefined; one that only
+                        // throws or returns an Object never returns the object
+                        // its construction allocated.
+                        const derivedConstructor=atom.tag==="function"&&invocation.construct&&ts.isClassLike(atom.owner.definition)&&atom.owner.base&&atom.owner.node&&ts.isConstructorDeclaration(atom.owner.node)?atom.owner.node:undefined;
+                        if(derivedConstructor?.body)this.derivedThisResult(derivedConstructor,derivedConstructor.body,{tag:"object",owner},result!,node);
+                        else this.publish(result!,{tag:"object",owner});
                         // A derived class constructor's result is its this
                         // binding after super() (ES2026 10.2.2 step 12): what
                         // super() bound (SuperCall), a promise a %Promise%
@@ -15469,7 +15585,11 @@ class SourceValueFlow {
                         // BUILTIN_ARGUMENT_ESCAPE names the builtins that only inspect.
                         const argumentKind = BUILTIN_ARGUMENT_ESCAPE.has(atom.name) ? BUILTIN_ARGUMENT_ESCAPE.get(atom.name)! : "direct";
                         if (argumentKind && atom.normalResult !== "primitive-string" && !handled(atom, signature + ":arguments")) {
-                            const escaping = argv ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : []);
+                            let escaping = argv ?? (invocation.sequence ? [this.allArgumentValues(invocation.sequence)] : []);
+                            if (invocation.construct && runtimeTypedArrayDescriptors.has(atom.name)) {
+                                if (argv?.length) escaping = [this.typedArraySourceConversions(argv[0]!), ...argv.slice(1)];
+                                else if (!argv && invocation.sequence) escaping = [this.typedArraySourceConversions(this.argumentPosition(invocation.sequence, 0)), this.allArgumentValues(this.transformArguments(invocation.sequence, {offset: 1}))];
+                            }
                             if (escaping.length) this.onActive(node, () => {for (const argument of escaping) this.escapeCallableArgument(argument, node, false, argumentKind);});
                         }
                         const stringValue = atom.normalResult === "primitive-string" && argv?.[0]
