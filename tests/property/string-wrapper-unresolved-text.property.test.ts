@@ -60,3 +60,14 @@ test('many objects in one base stay precise under computed reads',async()=>{
  const admitted=await choices(source);
  expect(admitted).toContain('S;');
 },600_000);
+
+// One site that may construct a String wrapper or a TypedArray makes one
+// owner: a read under an unproven key gives both the String's index values
+// and the TypedArray's elements. Each program selects by the type Node 26
+// reads (a Number element, a one-code-unit String).
+test('a site making a String wrapper or a TypedArray reads both',async()=>{
+ for(const [constructors,actual] of [['Int8Array:String','N;'],['String:Int8Array','S;']] as const){
+  const source=`var C = Math.random() < 2 ? ${constructors};\nvar w = new C(2);\nvar v = w[String(Math.floor(Math.random()))];\neval(typeof v === "number" ? "N;" : typeof v === "string" ? "S;" : "A;");\n`;
+  expect({source,sound:(await choices(source))?.includes(actual)}).toEqual({source,sound:true});
+ }
+},300_000);

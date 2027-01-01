@@ -11321,13 +11321,15 @@ class SourceValueFlow {
             // A String wrapper whose text is not proven still owns only its
             // index keys (one-code-unit Strings), "length" and the members
             // the program gave it (10.4.3): unknown indices, not unknown code.
-            if(names===null&&this.primitiveStringFields.has(owner)){unknownKeys=true;locations.add(this.stringIndexValues());add("length");}
             // A TypedArray's integer indices are its elements (10.4.5.4
             // TypedArrayGetElement): a Number, or a BigInt for a BigInt kind.
             if(owner.propertyAlgorithm)this.watch(rule,owner.propertyAlgorithm);
-            if(this.typedArrayInstance(owner)){unknownKeys=true;for(const kind of owner.builtinKinds!){const descriptor=runtimeTypedArrayDescriptors.get(kind);if(descriptor)locations.add(this.typedArrayElementValues(descriptor.kind.startsWith("BIG_")));}}
-            else if(names===null){opaque=true;generic=true;}
-            else if(names===undefined)unresolved=true;
+            // One site may make both (a String wrapper and a TypedArray), so
+            // each contributes its own locations.
+            const stringWrapper=names===null&&this.primitiveStringFields.has(owner),typedArray=this.typedArrayInstance(owner);
+            if(stringWrapper){unknownKeys=true;locations.add(this.stringIndexValues());add("length");}
+            if(typedArray){unknownKeys=true;for(const kind of owner.builtinKinds!){const descriptor=runtimeTypedArrayDescriptors.get(kind);if(descriptor)locations.add(this.typedArrayElementValues(descriptor.kind.startsWith("BIG_")));}}
+            if(!stringWrapper&&!typedArray){if(names===null){opaque=true;generic=true;}else if(names===undefined)unresolved=true;}
             for(const key of names??[...owner.fields.keys(),...owner.accessors.keys()])add(key);
             const location=this.unknownPropertyLocations.get(owner);if(location)locations.add(location.value);
             const accessor=owner.accessors.get(null);if(accessor){getters.add(accessor.get);accessors.add(accessor);unknownKeys=true;}
