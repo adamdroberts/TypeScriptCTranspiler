@@ -213,7 +213,7 @@ const NATIVE_PROXY_INTERNAL_METHODS:ReadonlyMap<string,readonly NativeProxyOpera
     // Reflect.has(O, P): ToPropertyKey(P), then O.[[HasProperty]], which an
     // ordinary object forwards to its prototype. Reflect.isExtensible and
     // Reflect.preventExtensions: the target's own method.
-    ["reflect-has",[{operand:0,traps:["has"],chain:true},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
+    ["reflect-has",[{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
     ["reflect-extensibility:isExtensible",[{operand:0,traps:["isExtensible"],chain:false}]],
     ["reflect-extensibility:preventExtensions",[{operand:0,traps:["preventExtensions"],chain:false}]],
     ["own-descriptor",[{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
@@ -5538,6 +5538,13 @@ class SourceValueFlow {
             const unknownDeletes=unknownRecord&&this.keyMayContain(unknownRecord.keys,key,rule)?[...unknownRecord.events.values()].filter(event=>event.mode==="delete"&&event.context&&this.effectVisible({tag:"unknown",origin:event.context},context)):[];
             const visibleDeletes=[...record.writes].filter(([,event])=>event.mode==="delete"&&this.effectVisible({tag:"unknown",origin:event.context},context));
             const deleted=visibleDeletes.length>0||unknownDeletes.length>0;
+            // A store or definition under a key the analysis does not know
+            // (a native's index writes, a computed key) may create this one:
+            // the key may be present wherever that event is visible.
+            if(unknownRecord&&this.keyMayContain(unknownRecord.keys,key,rule))for(const event of unknownRecord.events.values()){
+                if(event.mode==="delete"||!this.keyMayContain(event.keys,key,rule))continue;
+                if(!event.context||this.effectVisible({tag:"unknown",origin:event.context},context)){this.publish(result,this.primitive(true));break;}
+            }
             if(record.initial&&!deleted&&!(typeof key==="symbol"&&this.freshSymbols.has(key))){this.publish(result,this.primitive(true));return;}
             const points=context&&this.enclosingActivation(context)?[...(origins?.values??[])].map(atom=>atom.tag==="unknown"?atom.origin:undefined):[context];
             if(!points.length)return;
@@ -6922,6 +6929,36 @@ class SourceValueFlow {
         }
         return result;
     }
+    /** `key in object` and Reflect.has(object, key) (ES2026 13.10.1,
+     * 28.1.9): a primitive object throws a TypeError, and an Object answers
+     * its [[HasProperty]] of ToPropertyKey(key) (`hasProperty`: the own
+     * property or the prototype's, a Proxy's has trap with that key). A key
+     * the analysis does not know gives either answer, with the has traps
+     * along the chain called with an unknown key. A native value's
+     * [[HasProperty]] runs no code. The caller converts the key. */
+    private hasPropertyOperation(object:Cell,key:Cell,context:ts.Node):Cell {
+        let calls=this.hasPropertyOperations.get(context);if(!calls){calls=new Map();this.hasPropertyOperations.set(context,calls);}
+        const signature=object.id+":"+key.id,prior=calls.get(signature);if(prior)return prior;
+        const result=this.newCell(),objects=this.newCell(),handler=this.exceptionHandlers.get(context),seen=new Set<SourcePropertyKey>();calls.set(signature,result);
+        let unknownKey=false;
+        this.rule([object],()=>{for(const atom of object.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
+            if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation"){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));continue;}
+            if(!this.ordinaryOwner(atom)&&this.isNativeValue(atom)){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));continue;}
+            this.publish(objects,atom);
+        }});
+        let rule!:Rule;rule=this.rule([key],()=>{
+            const keys=this.propertyKeys(key,rule,context);
+            if(keys===undefined)return;
+            if(keys===null){
+                if(!unknownKey){unknownKey=true;this.proxyInternalMethod(objects,["has"],context,true);this.rule([objects],()=>{if(objects.values.nonempty){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}});}
+                return;
+            }
+            for(const name of keys)if(!seen.has(name)){seen.add(name);this.copy(this.hasProperty(objects,name,context),result);}
+        });
+        return result;
+    }
+    private readonly hasPropertyOperations=new Map<ts.Node,Map<string,Cell>>();
     private hasProperty(base:Cell,key:SourcePropertyKey,context:ts.Node):Cell {
         let bases=this.hasProperties.get(context);if(!bases){bases=new Map();this.hasProperties.set(context,bases);}
         let keys=bases.get(base);if(!keys){keys=new Map();bases.set(base,keys);}const previous=keys.get(key);if(previous)return previous;
@@ -10035,6 +10072,10 @@ class SourceValueFlow {
             else if(atom.tag==="function")defaults.push(atom.owner.kind==="async"?"AsyncFunction":atom.owner.kind==="generator"?"GeneratorFunction":atom.owner.kind==="async-generator"?"AsyncGeneratorFunction":"Function");
             else if(owner?.boxed?.size){for(const kind of owner.boxed.keys())defaults.push([...runtimePrimitiveDescriptors].find(([,descriptor])=>descriptor.kind===kind)![0]);if(owner.unboxed)defaults.push("Object");}
             else if(owner?.arguments)defaults.push("Arguments");else if(owner?.listLength)defaults.push("Array");else if(owner?.ordinary)defaults.push("Object");
+            // The runtime's global object is an ordinary object (its
+            // [[Prototype]], implementation-defined by ES2026 19, is
+            // %Object.prototype%): builtinTag "Object".
+            else if(atom.tag==="global")defaults.push("Object");
             if(!defaults.length){this.publish(result,this.unknownString);continue;}
             if(!owner){for(const tag of defaults)this.publish(result,this.primitive("[object "+tag+"]"));continue;}
             const receiver=this.newCell();this.publish(receiver,atom);const tag=this.property(receiver,this.wellKnownSymbols.get("toStringTag")!,context);let read!:Rule;
@@ -13388,17 +13429,15 @@ class SourceValueFlow {
         }
         if(ts.isBinaryExpression(node)&&node.operatorToken.kind===ts.SyntaxKind.InKeyword&&ts.isPrivateIdentifier(node.left)){this.copy(this.privateAccess(this.cell(node.right),node.left,node,"has"),result);return;}
         if(ts.isBinaryExpression(node)&&node.operatorToken.kind===ts.SyntaxKind.InstanceOfKeyword){this.copy(this.instanceofSource(this.cell(node.left),this.cell(node.right),node),result);return;}
+        if(ts.isBinaryExpression(node)&&node.operatorToken.kind===ts.SyntaxKind.InKeyword){
+            // ToPropertyKey(left) runs before HasProperty and can call the
+            // key's own toString / valueOf / @@toPrimitive.
+            this.convertList([this.cell(node.left)],node,"string");
+            this.copy(this.hasPropertyOperation(this.cell(node.right),this.cell(node.left),node),result);return;
+        }
         if (ts.isDeleteExpression(node) || ts.isBinaryExpression(node) && BOOLEAN_BINARY_RESULTS.has(node.operatorToken.kind)) {
             this.publish(result, this.primitive(true)); this.publish(result, this.primitive(false));
             // `key in value` throws TypeError for a non-Object right operand.
-            if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InKeyword) {
-                // ToPropertyKey(left) runs before HasProperty and can call
-                // the key's own toString / valueOf / @@toPrimitive.
-                this.convertList([this.cell(node.left)], node, "string");
-                const right = this.cell(node.right), handler = this.exceptionHandlers.get(node);
-                this.proxyInternalMethod(right,["has"],node,true);
-                if (handler) this.rule([right], () => { if ([...right.values].some(atom => atom.tag === "primitive")) this.publish(handler, this.nativeException(node, "TypeError")); });
-            }
             return;
         }
         if (ts.isVoidExpression(node)) { this.publish(result, this.primitive(undefined)); return; }
@@ -15582,9 +15621,12 @@ class SourceValueFlow {
                         // [[HasProperty]], [[IsExtensible]] or [[PreventExtensions]]
                         // runs only Proxy traps (the native table above). The answer
                         // is either Boolean; no operand escapes.
-                        if(atom.operation==="reflect-has"||atom.operation.startsWith("reflect-extensibility:")){
+                        if(atom.operation==="reflect-has"){
+                            this.convertList([argument(1)??omittedArgument],node,"string");
+                            this.copy(this.hasPropertyOperation(argument(0)??omittedArgument,argument(1)??omittedArgument,node),result);continue;
+                        }
+                        if(atom.operation.startsWith("reflect-extensibility:")){
                             const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));
-                            if(atom.operation==="reflect-has")this.convertList([argument(1)??omittedArgument],node,"string");
                             this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));continue;
                         }
                         if (atom.operation === "object-get-prototype" || atom.operation === "reflect-get-prototype") {
