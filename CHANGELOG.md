@@ -1,3 +1,9 @@
+- Runtime (Node fs host owner): **link fix.** Without `TSC_HAS_LIBUV`, `runtime/tsc_node.c` now defines every libuv-backed filesystem entry point that `runtime/tsc_fs_owner.c` references: the 40 `tsc_fs_promises_*_async` functions and `tsc_fs_open_flags_value`. Each one fails closed: a promise entry point returns a Promise rejected with "filesystem operation requires libuv", and `tsc_fs_open_flags_value` throws a TypeError.
+  - A program that imports `fs` or `fs/promises` always compiles with `TSC_HAS_LIBUV`, and the compiler rejects it when libuv is missing, so these functions are unreachable without it. A link without LTO still keeps their callers, though: the `--wrap` link of tests/property/shared-array-buffer-storage needs that mode, and it stopped on 41 undefined symbols.
+  - Programs built with libuv are unchanged.
+
+  Verification: tests/property/shared-array-buffer-storage links and passes. Test262 at 62295114d: built-ins/String with annexB/built-ins/String passes 2,665 of 2,665 scenarios, built-ins/JSON 330 of 330 and built-ins/Function 905 of 905.
+
 - Source-value analysis (ES2026 27.1.3.2.1 Iterator.from; 7.3.22 OrdinaryHasInstance): **precision.** Iterator.from now returns the iterator itself only when %Iterator.prototype% may be on its prototype chain, and the %WrapForValidIteratorPrototype% wrapper only when it may not be (`inheritsIteratorPrototype`).
   - Before, every iterator gave both results, so `Iterator.from({next() {...}}).tag` could read the plain object's own `tag` and `Iterator.from([1].values()).tag` could read undefined from the wrapper.
   - The chain walk answers "maybe" (both results) at a link the analysis does not represent: unknown code, a native value, or a Proxy, whose getPrototypeOf trap answers. An empty link waits, at the latest until the presence closure.

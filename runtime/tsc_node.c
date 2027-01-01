@@ -14403,6 +14403,53 @@ void tsc_fs_libuv_run_once(bool block) {
 #else
 bool tsc_fs_libuv_pending(void) { return false; }
 void tsc_fs_libuv_run_once(bool block) { (void)block; }
+/* A program that imports fs or fs/promises compiles with TSC_HAS_LIBUV
+ * (and is rejected when libuv is missing), so without it these entry
+ * points are unreachable. tsc_fs_owner.c still references them, and a
+ * link without LTO, which keeps the unreferenced callers, needs their
+ * symbols: each one fails closed. */
+#define TSC_FS_NO_LIBUV "filesystem operation requires libuv"
+int tsc_fs_open_flags_value(tsc_value_t value) { (void)value;tsc_throw_error(TSC_ERROR_TYPE,tsc_str_from_cstr(TSC_FS_NO_LIBUV));return 0; }
+tsc_promise_t* tsc_fs_promises_access_async(const tsc_str_t* path, double mode, tsc_value_t signal) { (void)path;(void)mode;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_chmod_async(const tsc_str_t* path, double mode) { (void)path;(void)mode;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_chown_async(const tsc_str_t* path, double uid, double gid) { (void)path;(void)uid;(void)gid;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_copy_file_async(const tsc_str_t* src, const tsc_str_t* dest, double mode) { (void)src;(void)dest;(void)mode;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_cp_async(const tsc_str_t* src, const tsc_str_t* dest, bool recursive, bool force, bool error_on_exist, bool dereference, bool verbatim_symlinks, double mode, bool preserve_timestamps) { (void)src;(void)dest;(void)recursive;(void)force;(void)error_on_exist;(void)dereference;(void)verbatim_symlinks;(void)mode;(void)preserve_timestamps;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_fchmod_async(double fd, double mode) { (void)fd;(void)mode;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_fchown_async(double fd, double uid, double gid) { (void)fd;(void)uid;(void)gid;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_fdatasync_async(double fd) { (void)fd;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_fstat_async(double fd) { (void)fd;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_fsync_async(double fd) { (void)fd;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_ftruncate_async(double fd, double length) { (void)fd;(void)length;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_futimes_async(double fd, double atime, double mtime) { (void)fd;(void)atime;(void)mtime;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_lchown_async(const tsc_str_t* path, double uid, double gid) { (void)path;(void)uid;(void)gid;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_link_async(const tsc_str_t* existing_path, const tsc_str_t* new_path) { (void)existing_path;(void)new_path;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_lutimes_async(const tsc_str_t* path, double atime, double mtime) { (void)path;(void)atime;(void)mtime;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_mkdir_async(const tsc_str_t* path, double mode, tsc_value_t signal) { (void)path;(void)mode;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_mkdir_recursive_async(const tsc_str_t* path, double mode, tsc_value_t signal) { (void)path;(void)mode;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_mkdtemp_async(const tsc_str_t* prefix, int encoding, tsc_value_t signal) { (void)prefix;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_open_async(const tsc_str_t* path, const tsc_str_t* flags_str, double flags_num, bool flags_is_num, double mode) { (void)path;(void)flags_str;(void)flags_num;(void)flags_is_num;(void)mode;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_readdir_async(const tsc_str_t* path, bool want_buffer, tsc_value_t signal) { (void)path;(void)want_buffer;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_readdir_dirents_async(const tsc_str_t* path, tsc_str_t* encoding, tsc_value_t signal) { (void)path;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_readdir_encoded_async(const tsc_str_t* path, tsc_str_t* encoding, tsc_value_t signal) { (void)path;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_readdir_recursive_async(const tsc_str_t* path, bool want_buffer, tsc_value_t signal) { (void)path;(void)want_buffer;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_readdir_recursive_dirents_async(const tsc_str_t* path, tsc_str_t* encoding, tsc_value_t signal) { (void)path;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_readdir_recursive_encoded_async(const tsc_str_t* path, tsc_str_t* encoding, tsc_value_t signal) { (void)path;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_read_file_async(const tsc_str_t* path, bool want_buffer, tsc_value_t signal) { (void)path;(void)want_buffer;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_read_file_encoded_async(const tsc_str_t* path, tsc_str_t* encoding, tsc_value_t signal) { (void)path;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_readlink_async(const tsc_str_t* path, int encoding, tsc_value_t signal) { (void)path;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_realpath_async(const tsc_str_t* path, int encoding, tsc_value_t signal) { (void)path;(void)encoding;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_rename_async(const tsc_str_t* old_path, const tsc_str_t* new_path) { (void)old_path;(void)new_path;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_rm_async(const tsc_str_t* path, bool force, tsc_value_t signal) { (void)path;(void)force;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_rmdir_async(const tsc_str_t* path, tsc_value_t signal) { (void)path;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_rmdir_recursive_async(const tsc_str_t* path, tsc_value_t signal) { (void)path;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_rm_recursive_async(const tsc_str_t* path, bool force, tsc_value_t signal) { (void)path;(void)force;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_statfs_async(const tsc_str_t* path, tsc_value_t signal) { (void)path;(void)signal;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_symlink_async(const tsc_str_t* target, const tsc_str_t* path) { (void)target;(void)path;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_truncate_async(const tsc_str_t* path, double len) { (void)path;(void)len;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_unlink_async(const tsc_str_t* path) { (void)path;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_utimes_async(const tsc_str_t* path, double atime, double mtime) { (void)path;(void)atime;(void)mtime;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
+tsc_promise_t* tsc_fs_promises_write_file_buffer_flags_async(const tsc_str_t* path,const tsc_buffer_t* data,int flags,double mode,bool flush,tsc_value_t signal,tsc_value_t opened_options) { (void)path;(void)data;(void)flags;(void)mode;(void)flush;(void)signal;(void)opened_options;return tsc_promise_reject(tsc_value_string(tsc_str_from_cstr(TSC_FS_NO_LIBUV))); }
 #endif
 
 struct tsc_fs_stats {
