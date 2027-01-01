@@ -43,8 +43,9 @@ test('a native construction admits every write the program can observe',()=>{
 },900_000);
 
 test('a native construction leaves a plain array argument exact',()=>{
- // Map and Set run the argument's iterator, a native call on it.
- for(const constructor of constructors.filter(name=>name!=='Map'&&name!=='Set'))for(const construction of constructions.slice(0,1)){
+ // Map, Set and WeakSet run the argument's iterator, a native call on it
+ // (ES2026 24.1.1.1, 24.2.2.1, 24.4.1.1).
+ for(const constructor of constructors.filter(name=>name!=='Map'&&name!=='Set'&&name!=='WeakSet'))for(const construction of constructions.slice(0,1)){
   const source=`var f = function () {}, a = [f];\ntry { ${construction(constructor)}; } catch (e) {}\neval(typeof a[0] + ";");\n`,admitted=choices(source);
   expect({source,admitted}).toEqual({source,admitted:['function;']});
  }

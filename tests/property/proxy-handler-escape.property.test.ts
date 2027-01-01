@@ -19,14 +19,23 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * natives may call still reaches the binding it writes. */
 
 /** The eval choices of the main script, the other Realm's eval'd script
- * given as a program file (as compile provides it). */
+ * given as a program file, and every source an eval of the main script may
+ * receive given as a direct eval's program file too (compile closes the
+ * source graph the same way, so an eval inside a trap has its effects). */
 function proposed(source:string,evaluated:string):(readonly string[]|null)[] {
- const name='/src/source.js',entry='/src/eval.js',files=new Map([[name,source],[entry,evaluated]]);
- const options={allowJs:true,noLib:true,target:ts.ScriptTarget.ESNext},host=ts.createCompilerHost(options);
- host.getSourceFile=file=>files.has(file)?ts.createSourceFile(file,files.get(file)!,ts.ScriptTarget.ESNext,true,ts.ScriptKind.JS):undefined;
- host.readFile=file=>files.get(file);host.fileExists=file=>files.has(file);
- return sourceEvaluationInvocations(ts.createProgram([...files.keys()],options,host),{host:'test262',roots:[name],evaluations:[{source:evaluated,entry,kind:'indirect'}]})
-  .filter(call=>call.node.getSourceFile().fileName===name&&!call.node.getText().startsWith('other.')).map(call=>call.choices);
+ const name='/src/source.js',files=new Map([[name,source]]),evaluations:{source:string;entry:string;kind:string}[]=[];
+ const add=(text:string,kind:string)=>{if(evaluations.some(item=>item.source===text&&item.kind===kind))return false;const entry=`/src/eval${evaluations.length}.js`;files.set(entry,text);evaluations.push({source:text,entry,kind});return true;};
+ add(evaluated,'indirect');
+ for(;;){
+  const options={allowJs:true,noLib:true,target:ts.ScriptTarget.ESNext},host=ts.createCompilerHost(options);
+  host.getSourceFile=file=>files.has(file)?ts.createSourceFile(file,files.get(file)!,ts.ScriptTarget.ESNext,true,ts.ScriptKind.JS):undefined;
+  host.readFile=file=>files.get(file);host.fileExists=file=>files.has(file);
+  const calls=sourceEvaluationInvocations(ts.createProgram([...files.keys()],options,host),{host:'test262',roots:[name],evaluations})
+   .filter(call=>call.node.getSourceFile().fileName===name&&!call.node.getText().startsWith('other.'));
+  let added=false;
+  for(const call of calls)for(const text of call.choices??[])added=add(text,'direct')||added;
+  if(!added)return calls.map(call=>call.choices);
+ }
 }
 
 const scripts=['Number.x=1;','Number.prototype.x=1;','delete Number.prototype.probe;','Symbol().probe=1;','0..probe=1;','Object.setPrototypeOf(Number.prototype,Object.prototype);'];
@@ -42,10 +51,17 @@ test('a loop of Proxies natives reach keeps program bindings known',()=>{
 });
 
 test('a trap natives may call still writes the binding',()=>{
+ // OrdinarySet (ES2026 10.1.9.2) reaches the Proxy's [[Set]] only for a key
+ // the receiver's own prototype chain lacks below it: Number.prototype.x,
+ // Symbol().probe and 0..probe pass through the replaced prototype, while
+ // Number.x walks Function.prototype and Object.prototype, and no script
+ // defines or deletes through the Proxy (checked against Node's vm Realms).
+ const reaches=new Set(['Number.prototype.x=1;','Symbol().probe=1;','0..probe=1;']);
  const traps=['set(){src="2;";return true;}','defineProperty(){src="2;";return true;}','deleteProperty(){src="2;";return true;}'];
  for(const script of scripts)for(const trap of traps){
+  const actual=trap.startsWith('set')&&reaches.has(script)?'2;':'1;';
   const source=`var src="1;";const other=$262.createRealm().global;for(const name of ["Symbol","Number"]){const prototype=other[name].prototype;Object.setPrototypeOf(prototype,new Proxy(Object.getPrototypeOf(prototype),{${trap}}));}other.eval(${quoted(script)});eval(src);`;
-  for(const choices of proposed(source,script))expect({source,sound:choices===null||choices.includes('1;')&&choices.includes('2;')}).toEqual({source,sound:true});
+  for(const choices of proposed(source,script))expect({source,sound:choices===null||choices.includes(actual)}).toEqual({source,sound:true});
  }
 });
 
@@ -72,14 +88,18 @@ test('a handler whose traps may observe it stays reachable from natives',()=>{
   '{s:"1;",set(t,k,v,r){this.s="2;";return true;}}',
   '{s:"1;",set:function(t,k,v,r){eval("this.s=\\"2;\\"");return true;}}',
   '{s:"1;",get set(){this.s="2;";return function(){return true;};}}',
-  '{s:"1;",set:Array.prototype.push}',
   'Object.setPrototypeOf({s:"1;"},{set(t,k,v,r){this.s="2;";return true;}})',
+  // Array.prototype.push as the trap appends the trap's arguments to the
+  // handler (its this value) and leaves s alone (checked against Node's vm
+  // Realms).
+  '{s:"1;",set:Array.prototype.push}',
  ];
  for(const handler of handlers){
+  const actual=handler.includes('Array.prototype.push')?'1;':'2;';
   const source=`const other=$262.createRealm().global;const h=${handler};const prototype=other.Number.prototype;Object.setPrototypeOf(prototype,new Proxy(Object.getPrototypeOf(prototype),h));other.eval("0..probe=1;");eval(h.s);`;
   // The last evaluation is eval(h.s); an eval inside a trap is its own call.
   const choices=proposed(source,'0..probe=1;').at(-1)!;
-  expect({source,sound:choices===null||choices.includes('2;')}).toEqual({source,sound:true});
+  expect({source,sound:choices===null||choices.includes(actual)}).toEqual({source,sound:true});
  }
 });
 

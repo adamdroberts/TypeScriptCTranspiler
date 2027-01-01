@@ -104,7 +104,13 @@ type SourceTypeGuard={readonly call:ts.CallExpression;readonly definition?:ts.Fu
 type SourceTypeCalleeGuard={readonly callee:Cell;readonly definition?:ts.FunctionDeclaration;readonly predicate?:{readonly index:number;readonly truthy:boolean}};
 type SourceTypeFact={readonly names:ReadonlySet<string>;readonly guards:readonly SourceTypeGuard[]}|null;
 type Domain = "constructor" | "prototype" | "instance";
-type CollectionKind = "Map" | "Set";
+type CollectionKind = "Map" | "Set" | "WeakMap" | "WeakSet";
+/** A Map or WeakMap stores values under its keys; a Set or WeakSet stores
+ * its keys only. */
+const collectionMapLike=(kind:CollectionKind):boolean=>kind==="Map"||kind==="WeakMap";
+/** A WeakMap's or WeakSet's entries cannot be listed or counted (ES2026
+ * 24.3.3, 24.4.3 define no clear, forEach, size or iterators). */
+const WEAK_COLLECTION_ABSENT:ReadonlySet<string>=new Set(["CLEAR","KEYS","VALUES","ENTRIES","FOR_EACH","SIZE"]);
 type Operation = "object-value-of" | `promise-capability-executor:${number}` | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | "reflect-has" | "reflect-define-property" | `reflect-extensibility:${"isExtensible"|"preventExtensions"}` | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "host-detach-array-buffer" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
     "proxy-revocable" | "proxy-revoke" | "define-property" | "define-properties" | "create-object" | "set-property" | "delete-property" | "own-descriptor" | "own-descriptors" | "function-text" | "object-locale-text" | "object-text" | "symbol-for" | "symbol-key-for" | "array-join" | "array-text" | "array-values" | "array-keys" | "array-entries" | "json-stringify" | "json-parse" | "json-raw" | "json-is-raw" | "error-text" | "error-brand" | "array-brand" | "array-from" | "array-of" | `native-buffer-slice:${string}` | "util-format" | "native-require" | `set-composition:${string}` | `collection-iterator:${string}` | "regexp-string-iterator-next" | `iterator-helper:${string}` | "wrap-iterator:next" | "wrap-iterator:return" | "string-iterator" | "string-iterator-next" | "iterator-helper-next" | "iterator-helper-return" | `collection-member:${string}` | "promise-finally-forward" | `promise-element:${number}` | "species-getter" | "proto-accessor:get" | "proto-accessor:set" | `promise-member:${string}` | `generator-member:${string}` | `agent-member:${string}` | `primitive-value:${string}` | `primitive-text:${string}` | `math-member:${string}` | `atomics-member:${string}` | `primitive-member:${string}`;
 type Primitive = SourcePrimitive;
@@ -928,7 +934,7 @@ interface SourceCollectionRecord {readonly kind:CollectionKind;readonly entries:
 interface SourceSetLikeRecord {readonly object:Cell;readonly size:Cell;readonly has:Cell;readonly keys:Cell;readonly normal:Cell;}
 interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node;keys:Cell}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
 interface SourcePrivateSlot {readonly kind:"field"|"method"|"accessor";readonly value:Cell;readonly get:Cell;readonly set:Cell;}
-interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; derivedBases?:Set<Cell>; unknownExotic?:true; constructedOrdinary?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; ownKeyGates?: Cell[]; creationOrder?: readonly SourcePropertyKey[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
+interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; derivedBases?:Set<Cell>; unknownExotic?:true; constructedOrdinary?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; ownKeyGates?: Cell[]; creationOrder?: readonly SourcePropertyKey[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; immutablePrototype?:true; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
 interface SourceDescriptorRecord {readonly normal:Cell;readonly fields:Map<string,{present:Cell;value:Cell}>;}
 interface SourceJSONRecord {readonly value:Atom;readonly children:Map<string,SourceJSONRecord>;readonly source:string|null;readonly array:boolean;}
 interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly sequence:ArgumentSequence|null;readonly context:ts.Node;}
@@ -1090,12 +1096,14 @@ const CALL_CONSTRUCTS:ReadonlySet<string>=new Set(["Error","EvalError","RangeErr
 /** ECMA-262 constructors whose prototype object the analysis leaves native.
  * Each owns `prototype` as a non-writable, non-configurable data property
  * (ES2026 21.4.3.3 Date, 25.3.3.1 DataView, 25.1.5.2 ArrayBuffer, 25.2.4.2
- * SharedArrayBuffer, 24.3.2.1 WeakMap, 24.4.2.1 WeakSet, 26.1.2.1 WeakRef,
- * 26.2.2.1 FinalizationRegistry), so a read of it never reaches
- * %Function.prototype%: its value is the native intrinsic. */
-const NATIVE_PROTOTYPE_CONSTRUCTORS:ReadonlySet<string>=new Set(["Date","DataView","ArrayBuffer","SharedArrayBuffer","WeakMap","WeakSet","WeakRef","FinalizationRegistry"]);
+ * SharedArrayBuffer, 26.1.2.1 WeakRef, 26.2.2.1 FinalizationRegistry), so a
+ * read of it never reaches %Function.prototype%: its value is the native
+ * intrinsic. WeakMap's and WeakSet's prototypes are represented as
+ * collections (collectionPrototype). */
+const NATIVE_PROTOTYPE_CONSTRUCTORS:ReadonlySet<string>=new Set(["Date","DataView","ArrayBuffer","SharedArrayBuffer","WeakRef","FinalizationRegistry"]);
 /** The own members ECMA-262 (2026) gives each NATIVE_PROTOTYPE_CONSTRUCTORS
- * prototype beside `constructor` and its accessors
+ * prototype, and the WeakMap and WeakSet prototypes collectionPrototype
+ * represents, beside `constructor` and its accessors
  * (runtimeNativePrototypeAccessors): its methods (21.4.4 Date, with Annex
  * B's getYear, setYear and toGMTString; 25.3.4 DataView; 25.1.6 ArrayBuffer;
  * 25.2.5 SharedArrayBuffer; 24.3.3 WeakMap; 24.4.3 WeakSet; 26.1.3 WeakRef;
@@ -1546,6 +1554,7 @@ class SourceValueFlow {
     private readonly returnTransforms = new Map<Cell,{kind:"projection"|"allocation"|"binding-read"|"conversion";inputs:readonly Cell[];evaluate:(inputs:readonly Cell[])=>Cell}>();
     private readonly normalResults = new Map<Cell, Atom>();
     private readonly exceptionHandlers = new Map<ts.Node, Cell>();
+    private readonly classHeritages=new Map<ts.ClassLikeDeclaration,{superclass:Cell;nullParent:Cell;protoParent:Cell;thrown:Cell}>();
     private readonly exceptionCells = new Set<Cell>();
     private readonly catchGuards = new Map<ts.CatchClause, Cell>();
     private readonly bindings = new Map<ts.Symbol, Cell>();
@@ -2085,6 +2094,10 @@ class SourceValueFlow {
                     continue;
                 }
                 if (ts.isThrowStatement(node) && handler) this.copy(this.cell(node.expression), handler);
+                if (handler && ts.isClassLike(node)) {
+                    const heritage = node.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+                    if (heritage) this.copy(this.classHeritage(node, heritage.expression).thrown, handler);
+                }
                 const operands = handler && !sourceNumericOperation(node) && conversionOperands(node);
                 if (handler && operands) {
                     const propertyKey = ts.isComputedPropertyName(node) || ts.isElementAccessExpression(node);
@@ -5458,6 +5471,7 @@ class SourceValueFlow {
     }
     /** Unknown Set can select the legacy prototype setter. */
     private unknownSetPrototype(owner:ObjectOwner,value:Cell):void {
+        if(owner.immutablePrototype)return;
         const record=this.unknownPropertyRecord(owner);if(record.prototypeInputs.has(value))return;record.prototypeInputs.add(value);
         const prototype=this.prototypeLocation(owner);
         this.rule([value],()=>{for(const atom of value.values)if(this.ordinaryOwner(atom)||atom===this.primitive(null)||atom.tag==="unknown"||atom.tag==="opaque-object"||atom.tag==="pending-source")this.publish(prototype,atom);});
@@ -5871,7 +5885,12 @@ class SourceValueFlow {
             if(atom.tag==="global"){
                 if(key===null){
                     const domain=keys?this.computedKeyDomain(keys):null;
-                    if(domain&&!domain.numeric){for(const name of domain.keys)if(typeof name==="string"&&!this.immutableGlobalBinding(name))this.copyWrite(value,this.realmBinding(atom.realm,name),context);}
+                    // A Number's or BigInt's String (ES2026 6.1.6.1.20,
+                    // 6.1.6.2.21) names no binding an identifier can read but
+                    // NaN and Infinity, which are immutable: a numeric key
+                    // changes only the global object's own keys, which the
+                    // owner's unknown-key record above keeps with its keys.
+                    if(domain){for(const name of domain.keys)if(typeof name==="string"&&!this.immutableGlobalBinding(name))this.copyWrite(value,this.realmBinding(atom.realm,name),context);}
                     else this.copy((origins??this.executionOrigins(context)),this.realmMutation(atom.realm));
                 }
                 else if (typeof key === "string" && !this.immutableGlobalBinding(key)) this.copyWrite(value,this.realmBinding(atom.realm,key),context);
@@ -8522,18 +8541,25 @@ class SourceValueFlow {
         Object.assign(realm,{global:{tag:"global",realm},record:{tag:"realm-record",realm}});
         return realm;
     }
-    private realmObjectPrototype(realm:SourceRealmRecord):Cell {
-        if(realm===this.currentRealm)return this.objectPrototype();
-        if(!realm.objectPrototype){
-            realm.objectPrototype=this.newCell();const prototype=this.newCell();this.publish(prototype,this.primitive(null));
-            const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype,ordinary:true};
-            // Another Realm's %Object.prototype% (CreateIntrinsics, ES2026
-            // 9.3.2): its members, unrepresented here, are that Realm's
-            // intrinsics (native values); program writes to it arrive
-            // through opaqueMutation.
-            this.publish(owner.shape,this.realmIntrinsic);this.copy(this.opaqueMutation,owner.shape);this.publish(realm.objectPrototype,{tag:"object",owner});
-        }
-        return realm.objectPrototype;
+    /** Another Realm's %Object.prototype% shares this Realm's owner, as its
+     * other built-ins do (see realmBinding). */
+    private realmObjectPrototype(_realm:SourceRealmRecord):Cell {
+        return this.objectPrototype();
+    }
+    /** Every other Realm's Function-family constructor of one kind: a shared
+     * prototype's `constructor` (this Realm's %Function.prototype% reached
+     * from another Realm's built-in or function) may be any Realm's. */
+    private readonly foreignRealms:SourceRealmRecord[]=[];
+    private readonly foreignRealmConstructorCells=new Map<DynamicFunctionKind,Cell>();
+    private foreignRealmConstructors(kind:DynamicFunctionKind):Cell {
+        let cell=this.foreignRealmConstructorCells.get(kind);
+        if(!cell){cell=this.newCell();this.foreignRealmConstructorCells.set(kind,cell);for(const realm of this.foreignRealms)this.publish(cell,this.intrinsic("constructor",kind,realm));}
+        return cell;
+    }
+    private allocateForeignRealm():SourceRealmRecord {
+        const realm=this.newRealm();this.foreignRealms.push(realm);
+        for(const[kind,cell]of this.foreignRealmConstructorCells)this.publish(cell,this.intrinsic("constructor",kind,realm));
+        return realm;
     }
     private realmBinding(realm:SourceRealmRecord,key:string):Cell {
         if(realm===this.currentRealm)return this.globalBinding(key);
@@ -8546,9 +8572,18 @@ class SourceValueFlow {
         else if(key==="undefined")this.publish(cell,this.primitive(undefined));
         else if(key==="NaN")this.publish(cell,this.primitive(NaN));
         else if(key==="Infinity")this.publish(cell,this.primitive(Infinity));
-        // Another realm's remaining runtime bindings start as that realm's
-        // intrinsics: native values, like an unmodelled builtin member here.
-        else if(runtimeGlobalBindings.has(key))this.publish(cell,this.realmIntrinsic);
+        // Another Realm's remaining runtime bindings start as that Realm's
+        // intrinsics (CreateIntrinsics, ES2026 9.3.2): the same algorithms as
+        // this Realm's, so they share this Realm's built-in owners. Writes
+        // either Realm makes to a shared owner reach both (an
+        // over-approximation), identity stays undecided (SameValue and
+        // instanceof already give both answers for objects), and the
+        // Function-family constructors reachable through shared prototypes
+        // stand for every Realm's (foreignRealmConstructors).
+        else if(runtimeGlobalBindings.has(key)){
+            const initial=this.initialGlobalValues.get(this.globalBinding(key));
+            if(initial?.size)for(const value of initial)this.publish(cell,value);else this.publish(cell,this.realmIntrinsic);
+        }
         this.initialGlobalValues.set(cell,new Set(cell.values.ownValues()));
         if(realm.owner)this.attachField(realm.owner,key,cell);
         return cell;
@@ -8624,7 +8659,7 @@ class SourceValueFlow {
                 if(runtimeErrorKinds.has(key)){this.constructorPrototype(fields,this.errorPrototype(key));if(key!=="Error")fields.prototype=this.intrinsicErrorConstructor();}
                 if(key==="Object")this.constructorPrototype(fields,this.objectPrototype());
                 if(key==="Array")this.constructorPrototype(fields,this.arrayPrototype());
-                if(key==="Map"||key==="Set")this.constructorPrototype(fields,this.collectionPrototype(key));
+                if(key==="Map"||key==="Set"||key==="WeakMap"||key==="WeakSet")this.constructorPrototype(fields,this.collectionPrototype(key));
                 if(key==="Promise"){
                     this.constructorPrototype(fields,this.promisePrototype());
                     for(const [name,member]of runtimePromiseMethods)if(member.static){const value=this.newCell();this.publish(value,this.operation(`promise-member:${name}`));this.defineField(fields,name,value,false);}
@@ -9483,11 +9518,11 @@ class SourceValueFlow {
         this.collectionPrototypes.set(kind,value);this.publish(value,{tag:"object",owner});this.copy(this.opaqueMutation,owner.shape);
         this.defineField(owner,"constructor",this.globalBinding(kind),false);
         const tag=this.newCell();this.publish(tag,this.primitive(kind));this.defineToStringTag(owner,tag);
-        let values:Cell|undefined;
+        let values:Cell|undefined;const mapLike=collectionMapLike(kind),weak=kind==="WeakMap"||kind==="WeakSet";
         for(const descriptor of runtimeCollectionMethods.values()){
-            if(descriptor.mapOnly&&kind!=="Map"||kind==="Set"&&descriptor.operation==="KEYS")continue;
+            if(descriptor.mapOnly&&!mapLike||!mapLike&&descriptor.operation==="KEYS"||weak&&WEAK_COLLECTION_ABSENT.has(descriptor.operation))continue;
             const method=this.newCell();this.publish(method,this.operation(`collection-member:${kind}:${descriptor.operation}`));
-            const name=descriptor.operation==="WRITE"?(kind==="Map"?"set":"add"):descriptor.name;
+            const name=descriptor.operation==="WRITE"?(mapLike?"set":"add"):descriptor.name;
             if(descriptor.operation==="SIZE")this.defineAccessor(owner,name,"get",method);else this.defineField(owner,name,method);
             if(descriptor.operation==="VALUES")values=method;
             if(descriptor.operation===(kind==="Map"?"ENTRIES":"VALUES"))this.defineField(owner,this.wellKnownSymbols.get("iterator")!,method);
@@ -9530,8 +9565,8 @@ class SourceValueFlow {
         this.rule([input],()=>{
             for(const atom of input.values)if(atom!==this.primitive(null)&&atom!==this.primitive(undefined))this.publish(iterable,atom);
             if(opened||!iterable.values.nonempty)return;opened=true;
-            const elements=this.iteratorElements(iterable,context),adder=this.property(result,kind==="Map"?"set":"add",context);
-            if(kind==="Set")this.invoke(context,adder,result,[{cell:elements,spread:false}],this.newCell());
+            const elements=this.iteratorElements(iterable,context),adder=this.property(result,collectionMapLike(kind)?"set":"add",context);
+            if(!collectionMapLike(kind))this.invoke(context,adder,result,[{cell:elements,spread:false}],this.newCell());
             else {
                 const entries=new Map<Atom,Cell>();
                 this.rule([elements],()=>{for(const atom of elements.values){
@@ -9583,7 +9618,7 @@ class SourceValueFlow {
     }
     private collectionMember(kind:CollectionKind,operation:string,receiver:Cell,args:readonly Cell[]|null,context:ts.Node,result:Cell,construct:boolean):void {
         if(construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context));return;}
-        const omitted=this.newCell();this.publish(omitted,this.primitive(undefined));const key=this.collectionKey(args?.[0]??omitted),value=kind==="Map"?(args?.[1]??omitted):key;
+        const omitted=this.newCell();this.publish(omitted,this.primitive(undefined));const key=this.collectionKey(args?.[0]??omitted),value=collectionMapLike(kind)?(args?.[1]??omitted):key;
         const producedByRecord=new Map<SourceCollectionRecord,Cell>();
         const callbacksByEntry=new Set<object>();
         let rule!:Rule;
@@ -9593,6 +9628,14 @@ class SourceValueFlow {
             this.watch(rule,record.changes);this.watch(rule,record.shape);
             if(this.opaqueShape({fields:new Map(),accessors:new Map(),shape:record.shape},context))this.publish(result,this.unknown);
             if(!args){this.publish(result,this.unknown);this.publish(record.shape,this.unknown);return;}
+            // A weak collection stores only a key CanBeHeldWeakly accepts
+            // (ES2026 9.13: an Object, or a Symbol that Symbol.for did not
+            // register): set, add, getOrInsert and getOrInsertComputed throw
+            // a TypeError for any other key before they store or call. A
+            // Symbol may be registered, so it may throw too.
+            if((kind==="WeakMap"||kind==="WeakSet")&&(operation==="WRITE"||operation==="GET_OR_INSERT"||operation==="GET_OR_INSERT_COMPUTED")&&this.primitiveKinds(key)&KIND_PRIMITIVE){
+                this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));
+            }
             if(operation==="WRITE"){this.collectionWrite(record,key,value);this.copy(receiver,result);continue;}
             if(operation==="CLEAR"||operation==="DELETE"){
                 // Removed entry alternatives remain in the monotone source
@@ -10373,7 +10416,10 @@ class SourceValueFlow {
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
             const owner=this.ordinaryOwner(atom);
             if(owner&&!owner.proxy){
-                if(!selected.has(atom)){selected.add(atom);this.copy(valid,this.prototypeLocation(owner));}
+                // SetImmutablePrototype (10.4.7.2): %Object.prototype% keeps
+                // its null [[Prototype]]; only SameValue(V, null) succeeds,
+                // which changes nothing.
+                if(!selected.has(atom)){selected.add(atom);if(!owner.immutablePrototype)this.copy(valid,this.prototypeLocation(owner));}
                 if(reflect){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}else this.publish(result,atom);
                 // Cycles, immutable prototypes and nonextensible owners may
                 // fail; neither that failure nor ordinary success calls hooks.
@@ -10485,7 +10531,7 @@ class SourceValueFlow {
             const owner: ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.newCell()};
             // An immutable prototype exotic object (10.4.7): only
             // [[SetPrototypeOf]] differs, so its own keys are its fields.
-            owner.ordinary=true;this.markPropertyAlgorithm(owner,"ordinary");
+            owner.ordinary=true;owner.immutablePrototype=true;this.markPropertyAlgorithm(owner,"ordinary");
             this.copy(this.opaqueMutation,owner.shape);this.publish(owner.prototype!,this.primitive(null));
             this.publish(this.ordinaryObjectPrototype,{tag:"object",owner});
             // Every built-in property is non-enumerable (ES2026 clause 18).
@@ -11309,8 +11355,12 @@ class SourceValueFlow {
                     // its chain may hold the prototype.
                     if(!owner){if(input.tag==="unknown"||input.tag==="opaque-object")this.publish(result,this.primitive(true));if(input.tag!=="pending-source"&&input.tag!=="abrupt")this.publish(result,this.primitive(false));continue;}
                     const pending=[owner],visited=new Set<ObjectOwner>();while(pending.length){const current=pending.pop()!;if(visited.has(current))continue;visited.add(current);this.watch(rule,current.shape);
-                        // A Proxy's getPrototypeOf trap may return any object.
-                        if(current.proxy){this.proxyReadEffects(current,"prototype","get",context);this.activateOpaqueEffect(context);this.publish(result,this.primitive(true));}
+                        // A Proxy without a getPrototypeOf trap answers with its
+                        // target's [[GetPrototypeOf]] (ES2026 10.5.1 step 7), so
+                        // the walk continues at its targets; a native target's
+                        // chain is not represented and may hold the prototype.
+                        // A trap may return any object.
+                        if(current.proxy){const targets=this.traplessProxyTargets(current,["getPrototypeOf"],rule);if(targets){pending.push(...targets.owners);if(targets.natives)this.publish(result,this.primitive(true));continue;}this.proxyReadEffects(current,"prototype","get",context);this.activateOpaqueEffect(context);this.publish(result,this.primitive(true));}
                         if(current.prototype){this.watch(rule,current.prototype);for(const parent of current.prototype.values){if(this.ordinaryOwner(parent)===this.ordinaryOwner(atom)||parent.tag==="unknown"||parent.tag==="opaque-object")this.publish(result,this.primitive(true));const next=this.ordinaryOwner(parent);if(next)pending.push(next);}}
                     }
                     this.publish(result,this.primitive(false));
@@ -11933,7 +11983,7 @@ class SourceValueFlow {
                     for(const[operation,descriptor]of SOURCE_NATIVE_METHODS)if(descriptor.owner==="Function"){
                         const value=this.newCell();this.publish(value,this.realmOperation(atom.realm??this.currentRealm,operation));this.defineField(owner,descriptor.name,value,false);
                     }
-                    const constructor=this.newCell();this.publish(constructor,this.intrinsic("constructor","ordinary",atom.realm));this.defineField(owner,"constructor",constructor,false);
+                    const constructor=this.newCell();this.publish(constructor,this.intrinsic("constructor","ordinary",atom.realm));if((atom.realm??this.currentRealm)===this.currentRealm)this.copy(this.foreignRealmConstructors("ordinary"),constructor);this.defineField(owner,"constructor",constructor,false);
                     const method=this.newCell();this.publish(method,this.realmOperation(atom.realm??this.currentRealm,"ordinary-has-instance"));this.defineField(owner,this.wellKnownSymbols.get("hasInstance")!,method,false);this.markReadonly(owner,this.wellKnownSymbols.get("hasInstance")!,true);
                     // AddRestrictedFunctionProperties(%Function.prototype%)
                     // (ES2026 10.2.4): "caller" and "arguments" are accessors
@@ -11944,7 +11994,7 @@ class SourceValueFlow {
                     }
                 }
                 if(atom.domain==="prototype"&&atom.kind!=="ordinary"){
-                    const constructor=this.newCell();this.publish(constructor,this.intrinsic("constructor",atom.kind,atom.realm));this.defineField(owner,"constructor",constructor,false);this.markReadonly(owner,"constructor");
+                    const constructor=this.newCell();this.publish(constructor,this.intrinsic("constructor",atom.kind,atom.realm));if((atom.realm??this.currentRealm)===this.currentRealm)this.copy(this.foreignRealmConstructors(atom.kind),constructor);this.defineField(owner,"constructor",constructor,false);this.markReadonly(owner,"constructor");
                     if(atom.kind.includes("generator")){const prototype=this.newCell();this.publish(prototype,this.intrinsic("instance",atom.kind,atom.realm));this.defineField(owner,"prototype",prototype,false);this.markReadonly(owner,"prototype");}
                 }
                 if(atom.domain==="instance"&&atom.kind.includes("generator")){
@@ -12253,6 +12303,39 @@ class SourceValueFlow {
             }
         }
     }
+    /** ClassDefinitionEvaluation's superclass steps (ES2026 15.7.14 step 8)
+     * for one class: null gives a null-prototype class (`nullParent`); a
+     * superclass IsConstructor accepts is a parent (`superclass`) whose
+     * "prototype", when an Object or null, is the prototype's parent
+     * (`protoParent`). Any other superclass or "prototype" throws a
+     * TypeError (`thrown`, which the statement pass hands the enclosing
+     * handler) and creates no class. */
+    private classHeritage(node:ts.ClassLikeDeclaration,expression:ts.Expression):{superclass:Cell;nullParent:Cell;protoParent:Cell;thrown:Cell} {
+        const prior=this.classHeritages.get(node);if(prior)return prior;
+        const base=this.cell(expression),record={superclass:this.newCell(),nullParent:this.newCell(),protoParent:this.newCell(),thrown:this.newCell()};this.classHeritages.set(node,record);
+        const throwTypeError=()=>this.publish(record.thrown,this.nativeException(node,"TypeError"));
+        const candidates=new Map<Atom,Cell>();
+        this.rule([base],()=>{for(const value of base.values){
+            if(value.tag==="primitive"&&value.value===null){this.publish(record.nullParent,this.primitive(true));continue;}
+            if(value.tag==="abrupt")continue;
+            if(value.tag==="pending-source"){this.publish(record.superclass,value);continue;}
+            if(candidates.has(value))continue;
+            const candidate=this.newCell();candidates.set(value,candidate);this.publish(candidate,value);
+            const valid=this.constructorValidity(candidate,expression);
+            this.rule([valid],()=>{
+                if(valid.values.has(this.primitive(true)))this.publish(record.superclass,value);
+                if(valid.values.has(this.primitive(false)))throwTypeError();
+            });
+        }});
+        const prototype=this.property(record.superclass,"prototype",expression);
+        this.rule([prototype],()=>{for(const value of prototype.values){
+            if(value.tag==="primitive"&&value.value!==null||value.tag==="unknown-string"||value.tag==="text-operation"){throwTypeError();continue;}
+            // An unknown non-string primitive may also be an Object.
+            if(value.tag==="non-string")throwTypeError();
+            this.publish(record.protoParent,value);
+        }});
+        return record;
+    }
     private function(node: CallableDefinition): FunctionOwner {
         let owner = this.functions.get(node);
         if (owner) return owner;
@@ -12303,14 +12386,9 @@ class SourceValueFlow {
                 const base = this.cell(heritage.expression), parent = this.newCell();
                 owner.base=base;
                 owner.fields.prototype = parent;
-                this.rule([base],()=>{
-                    for (const value of base.values) {
-                        if (value.tag === "primitive" && value.value === null) {
-                            this.copy(this.callablePrototype("ordinary"),parent);this.publish(prototype.prototype!,value);
-                        } else this.publish(parent,value);
-                    }
-                });
-                this.copy(this.property(base,"prototype"),prototype.prototype!);
+                const accepted=this.classHeritage(node,heritage.expression);
+                this.rule([accepted.nullParent],()=>{if(accepted.nullParent.values.size){this.copy(this.callablePrototype("ordinary"),parent);this.publish(prototype.prototype!,this.primitive(null));}});
+                this.copy(accepted.superclass,parent);this.copy(accepted.protoParent,prototype.prototype!);
             } else this.copy(this.objectPrototype(),prototype.prototype!);
             const initializers: {keys:Cell;value:Cell}[]=[];
             const privateInitializers:{name:ClassPrivateName;template:SourcePrivateSlot}[]=[];
@@ -15328,7 +15406,7 @@ class SourceValueFlow {
                             if(!invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));continue;}
                             this.copy(this.promiseConstruction(node,argument(0)??omittedArgument),result);continue;
                         }
-                        if(atom.name==="Map"||atom.name==="Set"){
+                        if(atom.name==="Map"||atom.name==="Set"||atom.name==="WeakMap"||atom.name==="WeakSet"){
                             if(!invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));}
                             else this.copy(this.constructCollection(atom.name,argument(0)??omittedArgument,node,invocation.newTarget??invocation.target),result);
                             continue;
@@ -15867,7 +15945,7 @@ class SourceValueFlow {
                                 else this.publish(result!, this.unknownString);
                             }
                         }
-                        if (atom.operation === "realm") {let realm=this.realmAllocations.get(node);if(!realm){realm=this.newRealm();this.realmAllocations.set(node,realm);}this.publish(result!,realm.record);}
+                        if (atom.operation === "realm") {let realm=this.realmAllocations.get(node);if(!realm){realm=this.allocateForeignRealm();this.realmAllocations.set(node,realm);}this.publish(result!,realm.record);}
                         if (atom.operation === "eval" || atom.operation === "eval-script" || atom.operation === "agent-start") {
                             const first = argument(0);
                             const source = first ? atom.operation === "eval" ? first : this.stringHintCell(first, node) : null;

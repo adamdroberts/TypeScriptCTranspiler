@@ -9,12 +9,12 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * choices are exactly the values the analysis lets reach the global `w`;
  * null means the analysis lost `w` (an unknown value or unknown code).
  *
- * Keyed writes through a foreign value: another Realm's Array.prototype is
- * a value the analysis does not represent, so it may be any Realm's global
- * object or any object that reached a native. Every write form (Set,
+ * Keyed writes through a foreign value: another Realm's Array.prototype
+ * shares this Realm's built-in owner in the analysis, and another Realm's
+ * global object is that Realm's own. Every write form (Set,
  * DefineOwnProperty, Delete; through Reflect or syntax) with a known key
- * changes only that key: `w` stays exact unless the key is "w", where a Set
- * or definition adds exactly the stored value.
+ * changes only that key of that object, so `w` (this Realm's binding) stays
+ * exact, as Node gives it, for every key.
  *
  * Native aliases stay sound: an object handed back by a native that is
  * deleted through that native value loses exactly the deleted key, so a
@@ -48,15 +48,10 @@ const writes=[
 ] as const;
 
 test('known-key writes through a foreign value change only that key',async()=>{
- for(const write of writes)for(const key of ["'w'","'other'","Symbol.iterator"]){
+ for(const foreign of ['$262.createRealm().global.Array.prototype','$262.createRealm().global'])for(const write of writes)for(const key of ["'w'","'other'","Symbol.iterator"]){
   const statement=write(key);
-  const result=await choices(prelude+"var foreign = $262.createRealm().global.Array.prototype;\n"+statement+finish);
-  // A Set or data definition of "w" through a value that may be a global
-  // object stores the program's 2 into that binding (a native value's
-  // [[Set]] and [[DefineOwnProperty]] run no unknown code); a deletion of
-  // "w" fails closed.
-  const expected=key!=="'w'"?["print('1')"]:/delete/i.test(statement)?null:["print('1')","print('2')"];
-  expect({statement,result}).toEqual({statement,result:expected});
+  const result=await choices(prelude+`var foreign = ${foreign};\n`+statement+finish);
+  expect({foreign,statement,result}).toEqual({foreign,statement,result:["print('1')"]});
  }
 },600_000);
 
