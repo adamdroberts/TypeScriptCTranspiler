@@ -5288,6 +5288,26 @@ class SourceValueFlow {
         if(!base||value.tag!=="object")return false;
         return !!value.owner.derivedBases?.has(base);
     }
+    /** Whether every exotic mark on the owner is a derived class's whose
+     * base is resolved: each value its super() may construct through is a
+     * program function or class (whose [[Construct]] marks the owner itself)
+     * or a builtin other than %Promise% whose construction recorded its kind
+     * here. The owner's own-property algorithms are then those marks'
+     * (ES2026 10.2.1.3 step 6.a: the base's [[Construct]] creates the
+     * object). A Proxy or other unknown exotic mark, or a base of unknown
+     * origin, is not resolved. */
+    private derivedAlgorithmsKnown(owner:ObjectOwner,rule?:Rule):boolean {
+        if(owner.unknownExotic)return false;
+        for(const base of owner.derivedBases??[]){
+            if(rule)this.watch(rule,base);
+            for(const value of base.values){
+                if(value.tag==="abrupt"||value.tag==="primitive"||value.tag==="function")continue;
+                if(value.tag==="builtin"&&value.name!=="Promise"&&(owner.builtinKinds?.has(value.name)||value.name==="RegExp"&&this.regexpData.has(owner)))continue;
+                return false;
+            }
+        }
+        return true;
+    }
     private markPropertyAlgorithm(owner:ObjectOwner,algorithm:"ordinary"|"opaque",builtin?:string,derivedBase?:Cell):void {
         owner.propertyAlgorithm??=this.newCell();this.publish(owner.propertyAlgorithm,this.primitive(algorithm));
         // Each builtin kind is also a value of the algorithm cell, so a rule
@@ -5344,9 +5364,12 @@ class SourceValueFlow {
         const forwarded=new Set<object>();
         let rule!:Rule;rule=this.rule([algorithm,owner.shape,keys],()=>{
             if(!algorithm.values.nonempty)return;
-            const ordinary=algorithm.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"));
+            // A derived class's "opaque" mark whose bases are resolved adds
+            // nothing: the base's construction marks the instance too.
+            const derived=!owner.proxy&&!!owner.exoticAlgorithm&&this.derivedAlgorithmsKnown(owner,rule);
+            const ordinary=algorithm.values.has(this.primitive("ordinary"))&&(!algorithm.values.has(this.primitive("opaque"))||derived);
             const array=owner.nativeInstance==="Array"&&!owner.proxy,lengthKey=array&&this.keyMayContain(current.keys,"length",rule);
-            const kinds=!owner.proxy&&!owner.exoticAlgorithm?owner.builtinKinds:undefined;
+            const kinds=!owner.proxy&&(!owner.exoticAlgorithm||derived)?owner.builtinKinds:undefined;
             for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))&&!kinds){
                 // A trapless Proxy's [[Set]], [[DefineOwnProperty]] or
                 // [[Delete]] is its target's: the event and the values it may
@@ -10221,16 +10244,7 @@ class SourceValueFlow {
             // kind. A base whose construction is not marked here (a bound or
             // unknown function, a Proxy, %Promise%) leaves it unknown.
             const algorithm=owner.propertyAlgorithm?.values,ordinary=!!algorithm?.has(this.primitive("ordinary"));
-            if(owner.unknownExotic)return null;
-            for(const base of owner.derivedBases??[]){
-                if(rule)this.watch(rule,base);
-                for(const value of base.values){
-                    if(value.tag==="abrupt"||value.tag==="primitive")continue;
-                    if(value.tag==="function")continue;
-                    if(value.tag==="builtin"&&value.name!=="Promise"&&(owner.builtinKinds?.has(value.name)||value.name==="RegExp"&&this.regexpData.has(owner)))continue;
-                    return null;
-                }
-            }
+            if(!this.derivedAlgorithmsKnown(owner,rule))return null;
             if(!found.size&&(owner.ordinary||ordinary||this.nativePrototypeOwners.has(owner))||owner.builtinKinds?.size&&ordinary||owner.constructedOrdinary)found.add("Object");
             // The runtime's global object is an ordinary object (its
             // [[Prototype]], implementation-defined by ES2026 19, is

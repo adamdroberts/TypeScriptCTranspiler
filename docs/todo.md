@@ -1636,3 +1636,7 @@ ArrayBuffer slice (2027-01-01): ArrayBuffer.prototype.slice and SharedArrayBuffe
 TypedArray iteration (2027-01-01): iterating a TypedArray and reading it at an unknown index now give its elements: Numbers, or BigInts for the BigInt kinds. This resolves the TypedArray spread item of "ArrayBuffer slice". Before, an unknown-index read of a TypedArray admitted only undefined, which was unsound. Open:
 - staging/sm/ArrayBuffer/slice-species.js still has an unknown `${ctor.name}` source. No single section of its loop body causes this by itself; a combination of sections does.
 - An element's value is any Number or BigInt of its kind. The analysis does not bound an element by the kind's range.
+
+Derived-class instance writes (2027-01-01): an unknown-key write to an instance of a class whose base is resolved (a program function or class, or a builtin whose kind its construction records) no longer runs unknown code. Open:
+- staging/sm/ArrayBuffer/slice-species.js still leaves `${ctor.name}` unknown, and its source analysis takes about 450 s and 121 GB. Both the precision loss and the cost come from the whole loop body taken together; the reduced cases are exact.
+- staging/sm/Function/arguments-iterator.js needs about 16 minutes and 74 GB to compile, and its two `$262.createRealm().global.eval` sources, which are literal templates, come out unknown.
