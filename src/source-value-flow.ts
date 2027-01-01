@@ -1132,6 +1132,10 @@ const NATIVE_INSTANCE_OWN_KEYS:ReadonlyMap<string,NativeOwnKeys>=new Map<string,
     // `new Object()` is OrdinaryObjectCreate(%Object.prototype%): its own
     // properties are exactly those the program defines.
     ["Object",NO_NATIVE_OWN_KEYS],
+    // An Iterator constructed through a subclass is
+    // OrdinaryCreateFromConstructor(NewTarget, %Iterator.prototype%) (ES2026
+    // 27.1.3.1): no slot and no own property.
+    ["Iterator",NO_NATIVE_OWN_KEYS],
     // A native prototype's methods and well-known-symbol member are fields
     // (nativeConstructorPrototype); only its accessors' results are native.
     ...[...NATIVE_PROTOTYPE_CONSTRUCTORS].map(name=>[`%${name}.prototype%`,{named:runtimeNativePrototypeAccessors.get(name)??new Set<string>(),indices:false}] as const),
@@ -9108,11 +9112,16 @@ class SourceValueFlow {
         const method=this.property(iterable,this.wellKnownSymbols.get("iterator")!,context),callee=this.newCell(),returned=this.newCell(),iterator=this.newCell();
         this.rule([method],()=>{for(const atom of method.values)if(atom===this.primitive(undefined)||atom===this.primitive(null))this.copy(iterable,iterator);else this.publish(callee,atom);});
         this.invoke(context,callee,iterable,[],returned);this.copy(returned,iterator);
-        const objects=this.newCell(),next=this.property(objects,"next",context);
-        this.rule([iterator],()=>{for(const atom of iterator.values){
+        const objects=this.newCell(),next=this.property(objects,"next",context),wrapped=this.newCell();
+        let checks!:Rule;
+        checks=this.rule([iterator],()=>{for(const atom of iterator.values){
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
             if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation"){typeError();continue;}
-            this.publish(objects,atom);this.publish(result,atom);
+            this.publish(objects,atom);
+            const inherits=this.inheritsIteratorPrototype(atom,checks);
+            if(inherits==="pending")continue;
+            if(inherits!=="no")this.publish(result,atom);
+            if(inherits!=="yes")this.publish(wrapped,this.primitive(true));
             if(handler&&(atom.tag==="opaque-object"||atom.tag==="unknown"))this.publish(handler,this.unknown);
         }});
         this.proxyInternalMethod(objects,["getPrototypeOf"],context,true);
@@ -9121,8 +9130,36 @@ class SourceValueFlow {
         // through it (wrappedIteratorStep); escapes reach it as a slot.
         const wrapper:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.wrapForValidIteratorPrototype(),iterated:{iterator:objects,next}};
         this.copy(this.opaqueMutation,wrapper.shape);this.markPropertyAlgorithm(wrapper,"ordinary");
-        this.rule([objects],()=>{if(objects.values.nonempty)this.publish(result,{tag:"object",owner:wrapper});});
+        this.rule([wrapped],()=>{if(wrapped.values.nonempty)this.publish(result,{tag:"object",owner:wrapper});});
         return result;
+    }
+    /** OrdinaryHasInstance(%Iterator%, O) (ES2026 7.3.22): whether
+     * %Iterator.prototype% is on O's prototype chain. "maybe" when a link
+     * is not represented (unknown code, a native value or a Proxy, whose
+     * getPrototypeOf trap answers), "pending" while a link is empty. */
+    private inheritsIteratorPrototype(atom:Atom,rule:Rule):"yes"|"no"|"maybe"|"pending" {
+        const target=this.ordinaryOwner([...this.iteratorPrototype().values][0]!),start=this.ordinaryOwner(atom);
+        if(!target||!start||start.proxy)return "maybe";
+        let found=false,missed=false,pending=false;
+        const queue=[start],visited=new Set<ObjectOwner>();
+        while(queue.length){
+            const owner=queue.pop()!;if(visited.has(owner))continue;visited.add(owner);
+            if(owner===target){found=true;continue;}
+            if(owner.proxy)return "maybe";
+            if(!owner.prototype){missed=true;continue;}
+            this.watch(rule,owner.prototype);
+            if(!owner.prototype.values.nonempty){pending=true;continue;}
+            for(const prototype of owner.prototype.values){
+                if(prototype===this.primitive(null)){missed=true;continue;}
+                if(prototype.tag==="pending-source"){pending=true;continue;}
+                const parent=this.ordinaryOwner(prototype);
+                if(!parent)return "maybe";
+                queue.push(parent);
+            }
+        }
+        // An empty link waits, at the latest until the presence closure.
+        if(pending&&!found&&!missed){if(this.presenceClosed)return "maybe";this.presenceRules.add(rule);return "pending";}
+        return found&&(missed||pending)?"maybe":found?"yes":pending?"maybe":"no";
     }
     /** %WrapForValidIteratorPrototype%.next and .return (27.1.3.2.1.1): on a
      * receiver without [[Iterated]], TypeError; next is

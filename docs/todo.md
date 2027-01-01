@@ -1584,3 +1584,5 @@ Proxy own descriptors (2026-12-31): Object.getOwnPropertyDescriptors of a Proxy 
 
 Permanent read-only properties (2026-12-31): a [[Set]] that finds a builtin's non-writable, non-configurable data property, own or inherited, stores nothing. This closes the read-only item from "Receiver correlation" for builtins. Test262 Symbol.hasInstance, GeneratorFunction, tagged-template, Symbol, Number and Math pass in full. Open:
 - A program's own non-writable, non-configurable definition (`Object.defineProperty(o, "k", {value, writable: false, configurable: false})`) still only weakens a store: the definition may run after the store, which a flow-insensitive analysis cannot order.
+
+Iterator.from instances (2026-12-31): Iterator.from returns the iterator only when %Iterator.prototype% may be on its chain, and the wrapper only when it may not be. An instance a subclass of Iterator constructs now has no native own keys, so its members are those the program gives it. Test262 built-ins/Iterator passes 840 of 840.
