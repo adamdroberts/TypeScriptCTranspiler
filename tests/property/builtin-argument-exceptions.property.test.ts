@@ -31,7 +31,10 @@ function oracle(source:string):string|null {
  return typeof sources[0]==='string'?sources[0]:null;
 }
 
-const builtins=['new ArrayBuffer(@)','new Uint8Array(@)','new Float64Array(@)','new Error("m", @)','Number(@)'];
+// Date (ES2026 21.4.2.1) and the URI and escape functions (19.2.6, B.2.1)
+// run only their arguments' conversions: Date called ignores them.
+const builtins=['new ArrayBuffer(@)','new Uint8Array(@)','new Float64Array(@)','new Error("m", @)','Number(@)',
+ 'new Date(@)','new Date(@, 0)','Date(@)','encodeURI(@)','decodeURIComponent(@)','unescape(@)'];
 // Arguments whose reachable code is the program's.
 const programArguments=['{valueOf: function () { throw "1;"; }}','{get length() { throw "1;"; }}','{get cause() { throw "1;"; }}','[]','{}','[{valueOf: function () { throw "1;"; }}]'];
 const programPrefixes=['','Object.prototype.valueOf = function () { throw "2;"; };','Array.prototype.toString = function () { throw "3;"; };'];
@@ -54,4 +57,23 @@ test('a builtin argument throws only what the code it reaches throws',()=>{
   if(!unknown){precise++;expect({source,proven:choices!==null}).toEqual({source,proven:true});}
  }
  expect(precise).toBe(builtins.length*programPrefixes.length*programArguments.length);
+},600_000);
+
+/* OrdinaryCreateFromConstructor and CreateDynamicFunction read a distinct
+ * newTarget's "prototype" (GetPrototypeFromConstructor, ES2026 10.1.14):
+ * a Proxy's get trap runs there and, when it returns a non-Object,
+ * GetFunctionRealm (7.3.24) of a Proxy whose trap revoked it throws a
+ * TypeError. The catch admits that object and nothing unknown code could
+ * throw (the flow-insensitive analysis does not prove the Proxy revoked when
+ * GetFunctionRealm runs, so the normal completion stays admitted). node:vm's
+ * JavaScriptCore returns normally for some constructors, so the spec's
+ * result is the expectation. */
+test('a construct throws what GetPrototypeFromConstructor of its newTarget throws',()=>{
+ const constructors=['Object','Array','Date','Map','Error','ArrayBuffer','Uint8Array','Function','function*(){}.constructor','async function(){}.constructor','async function*(){}.constructor'];
+ const results=constructors.map(constructor=>{
+  const source=`var C = ${constructor};\nvar {proxy: p, revoke} = Proxy.revocable(function(){}, { get(t, k, r) { if (k === "prototype") { revoke(); return undefined; } return Reflect.get(t, k, r); } });\nvar r = "0;";\ntry { Reflect.construct(C, [], p); } catch (e) { r = typeof e + ";"; }\neval(r);\n`;
+  const choices=sourceEvaluationInvocations(program(source))[0]?.choices??null;
+  return {constructor,admitted:!!choices?.includes('object;'),outside:choices?choices.filter(choice=>choice!=='object;'&&choice!=='0;'):null};
+ });
+ expect(results).toEqual(constructors.map(constructor=>({constructor,admitted:true,outside:[]})));
 },600_000);
