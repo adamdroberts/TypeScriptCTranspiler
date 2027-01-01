@@ -136,7 +136,7 @@ const shapes:Record<string,{source:string;exact:string[]|null}>={
  nativePrototypeRead:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;var a={toString(){w='2';return ''}};var o=print.length>=0?v:a;var p=Object.getPrototypeOf(o);${P}`,exact:["print('1')"]},
  nativeConstruct:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;try{var o=new v();o.m()}catch(e){}${P}`,exact:["print('1')"]},
  regexpGroupsAbsent:{source:`var w='1';var m=/a/.exec('a');if(m)w=typeof m.groups;${P}`,exact:["print('1')","print('undefined')"]},
- regexpGroupKey:{source:`var w='1';var m=/(?<x>a)/.exec('a');if(m)w=Object.keys(m.groups)[0];${P}`,exact:["print('1')","print('x')","print('undefined')"]},
+ regexpGroupKey:{source:`var w='1';var m=/(?<x>a)/.exec('a');if(m)w=Object.keys(m.groups)[0];${P}`,exact:["print('1')","print('x')"]},
  objectValueOfReceiver:{source:`var w='1';var a=[1,2];var v=a.valueOf();var it=v[Symbol.iterator]();${P}`,exact:["print('1')"]},
  objectValueOfConversion:{source:`var w='1';var o={toString(){w='2';return ''}};var v=Object.prototype.valueOf.call(o);var t=''+v;${P}`,exact:["print('1')","print('2')"]},
  nativeThrown:{source:`var w='1';var v=Object.getOwnPropertyDescriptors(Math).abs.value;Function.prototype.valueOf=function(){throw 'q'};try{var t=1/v}catch(e){w=typeof e}${P}`,exact:null},

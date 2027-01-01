@@ -167,6 +167,9 @@ const PROXY_INVARIANT_TRAPS:readonly string[]=["getOwnPropertyDescriptor","isExt
  * an earlier getter may have deleted reaches the chain too. Builtins are
  * keyed "builtin:" + name. Every other native may perform any internal method
  * on any operand and the objects it inherits from. */
+/** FromPropertyDescriptor (ES2026 6.2.6.4) creates a descriptor object's
+ * fields in this order, each only when the descriptor has it. */
+const DESCRIPTOR_KEY_ORDER:readonly string[]=["value","writable","get","set","enumerable","configurable"];
 type NativeProxyOperand={readonly operand:"receiver"|number;readonly traps:readonly string[];readonly chain:boolean};
 const PROXY_KEY_CONVERSION:NativeProxyOperand["traps"]=["get"];
 const PROXY_DESCRIPTOR_READ:NativeProxyOperand["traps"]=["has","get"];
@@ -913,7 +916,7 @@ interface SourceCollectionRecord {readonly kind:CollectionKind;readonly entries:
 interface SourceSetLikeRecord {readonly object:Cell;readonly size:Cell;readonly has:Cell;readonly keys:Cell;readonly normal:Cell;}
 interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node;keys:Cell}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
 interface SourcePrivateSlot {readonly kind:"field"|"method"|"accessor";readonly value:Cell;readonly get:Cell;readonly set:Cell;}
-interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; ownKeyGates?: Cell[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
+interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; ownKeyGates?: Cell[]; creationOrder?: readonly SourcePropertyKey[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
 interface SourceDescriptorRecord {readonly normal:Cell;readonly fields:Map<string,{present:Cell;value:Cell}>;}
 interface SourceJSONRecord {readonly value:Atom;readonly children:Map<string,SourceJSONRecord>;readonly source:string|null;readonly array:boolean;}
 interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly sequence:ArgumentSequence|null;readonly context:ts.Node;}
@@ -7263,7 +7266,7 @@ class SourceValueFlow {
      * descriptor (`stored`, OrdinarySet's CreateDataProperty or value-only
      * redefinition, 10.1.9.2) is a data descriptor holding the stored value. */
     private proxyTrapDescriptor(context:ts.Node,stored?:Cell):Cell {
-        const owner=this.descriptorOwner(context),object=this.newCell(),value=this.newCell(),flag=this.newCell();
+        const owner=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell(),value=this.newCell(),flag=this.newCell();
         this.publish(flag,this.primitive(false));this.publish(flag,this.primitive(true));
         if(stored)this.copy(stored,value);else this.publish(value,this.nativeUnknown);
         for(const name of stored?["value"]:["value","get","set"])this.defineField(owner,name,value,true);
@@ -7294,7 +7297,7 @@ class SourceValueFlow {
             else if(this.ordinaryOwner(atom)||atom.tag==="opaque-object")this.publish(objects,atom);
             else this.publish(result,this.abrupt);
         }});
-        const converted=this.propertyDescriptor(objects,context),descriptor=this.descriptorOwner(context),object=this.newCell(),flag=this.newCell();
+        const converted=this.propertyDescriptor(objects,context),descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell(),flag=this.newCell();
         this.publish(object,{tag:"object",owner:descriptor});this.publish(flag,this.primitive(false));this.publish(flag,this.primitive(true));
         for(const field of ["value","get","set"])this.defineField(descriptor,field,converted.fields.get(field)!.value,true);
         for(const attribute of ["writable","enumerable","configurable"])this.defineField(descriptor,attribute,flag,true);
@@ -7422,8 +7425,10 @@ class SourceValueFlow {
     }
     /** Descriptor results are allocated ordinary objects whose stored values
      * remain reachable when the result itself escapes to opaque code. */
-    private descriptorOwner(context:ts.Node):ObjectOwner {
-        const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true};
+    /** A fresh ordinary object a native makes at `context`; `creationOrder`
+     * is the order its creation defines its keys in, when decided. */
+    private descriptorOwner(context:ts.Node,creationOrder?:readonly SourcePropertyKey[]):ObjectOwner {
+        const owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true,...creationOrder?{creationOrder}:{}};
         this.ownerCreations.set(owner,context);this.markPropertyAlgorithm(owner,"ordinary");this.ownerMutation(owner);return owner;
     }
     /** Copy enumerable own values through the same owner/key graph used by
@@ -7443,6 +7448,27 @@ class SourceValueFlow {
             keys.add(name);
         }
         return keys;
+    }
+    /** Whether a later static member of the literal replaces member
+     * `index`'s definition (PropertyDefinitionEvaluation, ES2026 13.2.5.5,
+     * through [[DefineOwnProperty]]): a later data definition replaces any
+     * earlier one, a later accessor replaces an earlier data property, and a
+     * later getter (setter) an earlier getter (setter). The replaced
+     * member's value is still evaluated. */
+    private literalMemberReplaced(node:ts.ObjectLiteralExpression,index:number):boolean {
+        const json=!!(node.getSourceFile().flags&ts.NodeFlags.JsonFile);
+        const definition=(member:ts.ObjectLiteralElementLike):{key:SourcePropertyKey;kind:"data"|"get"|"set"}|undefined=>{
+            if(ts.isSpreadAssignment(member)||!member.name||ts.isComputedPropertyName(member.name)||ts.isPrivateIdentifier(member.name))return undefined;
+            const key=propertyName(member.name);if(key===null)return undefined;
+            if(!json&&ts.isPropertyAssignment(member)&&key==="__proto__")return undefined;
+            return {key,kind:ts.isGetAccessorDeclaration(member)?"get":ts.isSetAccessorDeclaration(member)?"set":"data"};
+        };
+        const own=definition(node.properties[index]!);if(!own)return false;
+        for(const member of node.properties.slice(index+1)){
+            const later=definition(member);
+            if(later?.key===own.key&&(later.kind==="data"||own.kind==="data"||later.kind===own.kind))return true;
+        }
+        return false;
     }
     private copyDataProperties(target:ObjectOwner,input:Cell,context:ts.Node,replaced:ReadonlySet<SourcePropertyKey>=new Set()):void {
         const objects=this.objectValue(input,context),selected=new Set<string>();
@@ -7506,21 +7532,49 @@ class SourceValueFlow {
         const result=this.newCell(),objects=coerce?this.toObject(input,context):input;calls.set(signature,result);
         this.returnTransforms.set(result,{kind:"allocation",inputs:[input],evaluate:inputs=>this.ownKeyArray(inputs[0]!,context,kind,coerce,projection)});
         const pairs=new Map<string,ObjectOwner>();
-        const element=(key:SourcePropertyKey):void=>{
-            if(projection==="names"||projection==="keys"){this.publish(values,this.primitive(key));return;}
-            if(projection==="values"){this.copy(this.property(objects,key,context),values);return;}
+        const element=(key:SourcePropertyKey,target:Cell):void=>{
+            if(projection==="names"||projection==="keys"){this.publish(target,this.primitive(key));return;}
+            if(projection==="values"){this.copy(this.property(objects,key,context),target);return;}
             const id=this.keyIdentity(key);let pair=pairs.get(id);
             if(!pair){
                 pair=this.arrayOwner(context);const two=this.newCell(),name=this.newCell();this.publish(two,this.primitive(2));this.publish(name,this.primitive(key));
                 this.defineField(pair,"length",two,false);this.defineField(pair,"0",name,true);this.defineField(pair,"1",this.property(objects,key,context),true);pairs.set(id,pair);
             }
-            this.publish(values,{tag:"object",owner:pair});
+            this.publish(target,{tag:"object",owner:pair});
         };
         const owner=this.descriptorOwner(context),values=this.newCell(),indices=this.newCell(),length=this.newCell();
         this.ownKeyElements.set(result,values);this.ownKeyLengths.set(result,length);
         this.arrayOwner(context,owner);
-        this.defineField(owner,"length",length,false);this.publish(indices,this.nonStringKinds(KIND_NUMBER));
-        this.defineField(owner,null,values,true,indices);
+        this.defineField(owner,"length",length,false);
+        // The List's elements sit at the positions OrdinaryOwnPropertyKeys
+        // (ES2026 10.1.11.1) gives them where the order is decided: index
+        // properties "0".."n-1", each absent for an object with fewer keys.
+        // Any other object's elements sit at indices the analysis does not
+        // name (one unknown-key location), and every named position may then
+        // be absent.
+        const positions:Cell[]=[];let shortest=Infinity,summarized=false,waiting=false;
+        const absences=():void=>{for(let index=shortest;index<positions.length;index++)this.publish(this.ownPresence(owner,String(index)).facts,this.primitive(false));};
+        const position=(index:number):Cell=>{
+            let cell=positions[index];
+            if(!cell){cell=this.newCell();positions[index]=cell;this.defineField(owner,String(index),cell,true);absences();}
+            return cell;
+        };
+        const summary=():void=>{
+            if(summarized)return;summarized=true;shortest=0;absences();
+            this.publish(indices,this.nonStringKinds(KIND_NUMBER));this.defineField(owner,null,values,true,indices);
+        };
+        // A group of several keys leaves their positions undecided: the
+        // List takes the unknown-key form (naming each position's possible
+        // keys would multiply a join's choices).
+        const layout=(source:ObjectOwner,keys:readonly SourcePropertyKey[]):void=>{
+            const groups=this.ownKeyOrder(source,keys);
+            if(groups.some(group=>group.length>1)){summary();return;}
+            groups.forEach((group,index)=>element(group[0]!,position(index)));
+            if(keys.length<shortest){shortest=keys.length;absences();}
+        };
+        // A List whose presence facts never settle takes the unknown-key
+        // form before the key closure.
+        this.keyLayoutFallbacks.add(()=>{if(!waiting||summarized)return false;summary();return true;});
         const unknownNumber=this.nonStringKinds(KIND_NUMBER),unknownSymbol=this.nonStringKinds(KIND_SYMBOL);
         let escaped=false;const escapedTrapResults=new Set<Cell>();
         // With an incomplete key List, an ordinary object's values are still
@@ -7542,11 +7596,13 @@ class SourceValueFlow {
             return elements;
         };
         const indexedIncomplete=():void=>{
+            summary();
             if(projection==="names"||projection==="keys")this.publish(values,this.indexKeyText());
             else this.copy(ordinaryElements(true),values);
             this.publish(length,unknownNumber);
         };
         const incomplete=(effects:boolean,valuesKnown=false,ordinary=false):void=>{
+            summary();
             if((projection==="entries"||projection==="values")&&ordinary&&!effects)this.copy(ordinaryElements(),values);
             else if(projection==="entries"||projection==="values"&&!valuesKnown)this.publish(values,this.unknown);
             else{if(kind!=="symbol")this.publish(values,this.unknownString);if(kind!=="string")this.publish(values,unknownSymbol);}
@@ -7555,14 +7611,14 @@ class SourceValueFlow {
                 if(!escaped){escaped=true;this.onActive(context,()=>this.escapeCallableArgument(objects,context));}}
         };
         const fail=()=>{this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));};
-        let rule!:Rule;rule=this.rule([objects],()=>{for(const atom of objects.values){
+        let rule!:Rule;rule=this.rule([objects],()=>{waiting=false;for(const atom of objects.values){
             if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
             const source=this.ordinaryOwner(atom);
             // A native object's [[OwnPropertyKeys]] and [[Get]] run no code:
             // its keys are unknown and its values native.
             if(!source&&this.isNativeValue(atom)){
                 this.publish(result,{tag:"object",owner});
-                if(projection==="names")incomplete(false);else{this.publish(values,this.nativeUnknown);this.publish(length,unknownNumber);}
+                if(projection==="names")incomplete(false);else{summary();this.publish(values,this.nativeUnknown);this.publish(length,unknownNumber);}
                 continue;
             }
             if(!source){if(atom.tag==="unknown"||atom.tag==="opaque-object"){this.publish(result,{tag:"object",owner});incomplete(true);}else fail();continue;}
@@ -7576,6 +7632,7 @@ class SourceValueFlow {
             // decided, is listed (a sound superset of the keys) and leaves
             // only the length open.
             let uncertain=names===null||!represented||this.opaqueShape(source,context)||opaqueAlgorithm,pending=false,count=0,indexed=false,counted=true;
+            const listed:SourcePropertyKey[]=[];
             for(const key of names??[]){
                 if(key===null){if(!uncertain&&this.numericUnknownKeys(source,rule))indexed=true;else uncertain=true;continue;}
                 if(kind!=="all"&&typeof key!==kind)continue;
@@ -7589,7 +7646,7 @@ class SourceValueFlow {
                     if(enumerable.values.nonempty&&!enumerable.values.has(this.primitive(true)))continue;
                     if(!enumerable.values.nonempty||enumerable.values.has(this.primitive(false)))counted=false;
                 }
-                element(key);count++;
+                element(key,values);listed.push(key);count++;
                 if(present.values.has(this.primitive(false)))counted=false;
             }
             // A builtin's exotic [[OwnPropertyKeys]] (a String wrapper, a
@@ -7624,7 +7681,8 @@ class SourceValueFlow {
                     }
                 }
                 incomplete(nested,valuesKnown);
-            }else if(uncertain)incomplete(false,false,true);else if(indexed)indexedIncomplete();else if(!counted)this.publish(length,unknownNumber);else if(!pending)this.publish(length,this.primitive(count));
+            }else if(uncertain)incomplete(false,false,true);else if(indexed)indexedIncomplete();else if(!counted){summary();this.publish(length,unknownNumber);}
+            else if(pending)waiting=true;else{layout(source,listed);this.publish(length,this.primitive(count));}
         }});
         return result;
     }
@@ -7655,6 +7713,46 @@ class SourceValueFlow {
     private readonly forInKeyCells=new Map<ts.Node,Cell>();
     private readonly ownKeyElements=new WeakMap<Cell,Cell>();
     private readonly ownKeyLengths=new WeakMap<Cell,Cell>();
+    private readonly keyLayoutFallbacks=new Set<()=>boolean>();
+    /** The order OrdinaryOwnPropertyKeys (ES2026 10.1.11.1) lists `keys`,
+     * each a present own key of the ordinary `owner`, in: a sequence of
+     * groups, decided between groups and not within one. Array indices come
+     * first in ascending order, then String keys, then Symbol keys, each in
+     * creation order. An owner with a `creationOrder` creates those keys, in
+     * that order, before its other keys (the rest of its creation's keys,
+     * then the keys later stores add); another owner's String (or Symbol)
+     * keys form one group. */
+    private ownKeyOrder(owner:ObjectOwner,keys:readonly SourcePropertyKey[]):SourcePropertyKey[][] {
+        const indices:string[]=[],strings:SourcePropertyKey[]=[],symbols:SourcePropertyKey[]=[];
+        for(const key of keys){
+            if(typeof key==="string"&&/^(?:0|[1-9][0-9]*)$/.test(key)&&Number(key)<4294967295)indices.push(key);
+            else if(typeof key==="string")strings.push(key);else symbols.push(key);
+        }
+        indices.sort((left,right)=>Number(left)-Number(right));
+        const order=owner.creationOrder,ranks=new Map(order?.map((key,rank)=>[key,rank]));
+        const groups=(members:SourcePropertyKey[]):SourcePropertyKey[][]=>{
+            if(!members.length)return [];
+            if(!order)return [members];
+            const created=members.filter(key=>owner.own?.get(key)?.initial),later=members.filter(key=>!owner.own?.get(key)?.initial);
+            const ranked=created.filter(key=>ranks.has(key)).sort((left,right)=>ranks.get(left)!-ranks.get(right)!),unranked=created.filter(key=>!ranks.has(key));
+            return [...ranked.map(key=>[key]),...unranked.length?[unranked]:[],...later.length?[later]:[]];
+        };
+        return [...indices.map(key=>[key]),...groups(strings),...groups(symbols)];
+    }
+    /** The keys an object literal's evaluation creates first, in source
+     * order: its static keys before its first spread or computed member
+     * (PropertyDefinitionEvaluation, ES2026 13.2.5.5). A later member may
+     * create a key those keys do not include, never one before them. */
+    private literalCreationOrder(node:ts.ObjectLiteralExpression):SourcePropertyKey[] {
+        const order:SourcePropertyKey[]=[],json=!!(node.getSourceFile().flags&ts.NodeFlags.JsonFile);
+        for(const member of node.properties){
+            if(ts.isSpreadAssignment(member)||!member.name||ts.isComputedPropertyName(member.name))break;
+            const key=propertyName(member.name);if(key===null)break;
+            if(!json&&ts.isPropertyAssignment(member)&&key==="__proto__")continue;
+            if(!order.includes(key))order.push(key);
+        }
+        return order;
+    }
     private primitiveTextAtom(atom:Atom):boolean {return atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation";}
     /** A String method's argument split into its RegExp values, its other
      * Object values (abrupt and pending marks included) and its primitives,
@@ -7822,7 +7920,7 @@ class SourceValueFlow {
         // properties holding a Number and one-code-unit Strings.
         const stringWrapperMembers=()=>{
             if(wrapper)return;wrapper=true;
-            const descriptor=this.descriptorOwner(context),value=this.newCell(),object=this.newCell(),keys=this.newCell();
+            const descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),value=this.newCell(),object=this.newCell(),keys=this.newCell();
             this.publish(value,this.unknownString);this.publish(value,this.numberValue());this.defineField(descriptor,"value",value);
             for(const attribute of ["writable","configurable"]){const flag=this.newCell();this.publish(flag,this.primitive(false));this.defineField(descriptor,attribute,flag);}
             this.defineBooleanField(descriptor,"enumerable");
@@ -7831,7 +7929,7 @@ class SourceValueFlow {
         };
         const nativeMembers=()=>{
             if(!native){
-                const descriptor=this.descriptorOwner(context),value=this.newCell();native=this.newCell();
+                const descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),value=this.newCell();native=this.newCell();
                 this.publish(value,this.nativeUnknown);this.publish(value,this.primitive(undefined));
                 this.publish(native,{tag:"object",owner:descriptor});
                 for(const name of ["value","get","set"])this.defineField(descriptor,name,value);
@@ -7867,7 +7965,7 @@ class SourceValueFlow {
                 // an accessor descriptor holding its functions.
                 for(const slots of projection.accessors){
                     if(unknownAccessors.has(slots))continue;unknownAccessors.add(slots);
-                    const descriptor=this.descriptorOwner(context),object=this.newCell();this.publish(object,{tag:"object",owner:descriptor});
+                    const descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell();this.publish(object,{tag:"object",owner:descriptor});
                     for(const kind of ["get","set"] as const)this.defineField(descriptor,kind,this.captureRead(slots[kind],context));
                     for(const attribute of ["enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
                     this.copy(object,result);
@@ -7880,7 +7978,7 @@ class SourceValueFlow {
                     // member may instead be an accessor, whose descriptor is
                     // a second object holding native accessor functions.
                     if(!extra){
-                        const descriptor=this.descriptorOwner(context),object=this.newCell(),value=this.newCell();
+                        const descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell(),value=this.newCell();
                         this.publish(object,{tag:"object",owner:descriptor});this.defineField(descriptor,"value",value);
                         for(const attribute of ["writable","enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
                         extra={value};this.copy(object,result);
@@ -7888,7 +7986,7 @@ class SourceValueFlow {
                     if(projection.opaque){
                         this.publish(extra.value,this.nativeUnknown);
                         if(!extra.accessor){
-                            const descriptor=this.descriptorOwner(context),object=this.newCell(),accessor=this.newCell();
+                            const descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell(),accessor=this.newCell();
                             this.publish(object,{tag:"object",owner:descriptor});this.publish(accessor,this.primitive(undefined));this.publish(accessor,this.nativeUnknown);
                             this.defineField(descriptor,"get",accessor);this.defineField(descriptor,"set",accessor);
                             for(const attribute of ["enumerable","configurable"])this.defineBooleanField(descriptor,attribute);
@@ -7918,7 +8016,7 @@ class SourceValueFlow {
                         if(name==="length"){if(text!==null)this.publish(value,this.primitive(text.length));else this.publish(value,this.nonStringKinds(KIND_NUMBER));}
                         else if(text!==null){const index=Number(name);if(index<text.length)this.publish(value,this.primitive(text[index]!));else{this.publish(result,this.primitive(undefined));continue;}}
                         else{this.publish(value,this.unknownString);this.publish(result,this.primitive(undefined));}
-                        const descriptor=this.descriptorOwner(context);this.defineField(descriptor,"value",value);
+                        const descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER);this.defineField(descriptor,"value",value);
                         for(const [attribute,flag] of [["writable",false],["enumerable",name!=="length"],["configurable",false]] as const){const cell=this.newCell();this.publish(cell,this.primitive(flag));this.defineField(descriptor,attribute,cell);}
                         const object=this.newCell();this.publish(object,{tag:"object",owner:descriptor});this.copy(object,result);
                     }
@@ -7982,7 +8080,7 @@ class SourceValueFlow {
                     let entries=records.get(owner);if(!entries){entries=new Map();records.set(owner,entries);}
                     let record=entries.get(name);
                     if(!record){
-                        const descriptor=this.descriptorOwner(context);
+                        const descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER);
                         // The call received its own operands: this object is
                         // the descriptor of exactly this owner and key.
                         if(syntactic)this.descriptorSources.set(descriptor,{owner,key:name,call:context});
@@ -13449,9 +13547,12 @@ class SourceValueFlow {
                     }
                 });
             }
+            if (ts.isObjectLiteralExpression(node)) owner.creationOrder=this.literalCreationOrder(node);
+            else owner.creationOrder=[];
             if (ts.isObjectLiteralExpression(node)) for (const [index,member] of node.properties.entries()) {
                 if(ts.isSpreadAssignment(member)){this.copyDataProperties(owner,this.cell(member.expression),member,this.laterLiteralKeys(node,index));continue;}
                 if(!(node.getSourceFile().flags & ts.NodeFlags.JsonFile)&&ts.isPropertyAssignment(member)&&!ts.isComputedPropertyName(member.name)&&propertyName(member.name)==="__proto__")continue;
+                if(this.literalMemberReplaced(node,index)){this.cell(ts.isPropertyAssignment(member)?member.initializer:ts.isShorthandPropertyAssignment(member)?member.name:member);continue;}
                 this.projectMemberKeys(member.name,member,key=>{
                     if(ts.isGetAccessorDeclaration(member)||ts.isSetAccessorDeclaration(member))this.defineAccessor(owner,key,ts.isGetAccessorDeclaration(member)?"get":"set",this.cell(member),member);
                     else {
@@ -15965,6 +16066,7 @@ class SourceValueFlow {
             // A collection whose Proxy key List never completed (its rules
             // stopped short) has its absence decided now.
             for(const gate of this.ownKeyGateCells)if(!gate.values.nonempty){this.publish(gate,this.primitive(true));changed=true;}
+            for(const fallback of this.keyLayoutFallbacks)if(fallback())changed=true;
             if(changed)continue;
             if(!this.keysClosed){this.keysClosed=true;if(this.pendingKeyRules.size){for(const rule of this.pendingKeyRules)this.schedule(rule);continue;}}
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell,false,true)||changed;
