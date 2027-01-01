@@ -1623,3 +1623,12 @@ Builtin instance tags (2027-01-01): Object.prototype.toString and ToString know 
 - A builtin constructor's own keys (`Map[Symbol.toStringTag]`, `Map.groupBy`) are not closed, so Object.prototype.toString of Map itself is unknown.
 - After `Object.setPrototypeOf(x, null)` or a store to x's @@toStringTag, the string before the change is still proposed (the analysis does not order the change before the read).
 - A construct whose newTarget is a Proxy that its own get trap revokes still admits the normal completion: the analysis does not order the revocation before GetFunctionRealm.
+
+IsArray (2027-01-01): Array.isArray and concat's IsConcatSpreadable decide IsArray from the builtinTag derivation, concat no longer appends an array whole beside spreading it, and Array.of is modelled. Open:
+- An empty operand that a rule reads is any value at the primitive closure. A cell that is empty because a rule filtered every value out (as concat's flag was) gets the same treatment; other filtered cells read through booleanPrimitive or primitiveState may still lose precision that way.
+- The elements of an Array the Array constructor or a subclass constructs are not known, so an index read of it may be any value.
+
+ArrayBuffer slice (2027-01-01): ArrayBuffer.prototype.slice and SharedArrayBuffer.prototype.slice validate their receiver and construct through SpeciesConstructor instead of returning a native value. Open:
+- Spreading or iterating a TypedArray gives elements of unknown type (`[...new Int8Array(8)]`), where they are Numbers (BigInts for the BigInt kinds). With the slice result now a modelled buffer, staging/sm/ArrayBuffer/slice-species.js loses its `${ctor.name}` source at `assert.compareArray([...new ctor(buf)], answer)` and stays unsupported.
+- The detached and too-short checks always admit their TypeError.
+- `e instanceof TypeError` is not decided for a native error object (`null.x` included), so a catch that tests it admits both branches.

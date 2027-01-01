@@ -106,7 +106,7 @@ type SourceTypeFact={readonly names:ReadonlySet<string>;readonly guards:readonly
 type Domain = "constructor" | "prototype" | "instance";
 type CollectionKind = "Map" | "Set";
 type Operation = "object-value-of" | `promise-capability-executor:${number}` | `set-prototype:${"object"|"reflect"}` | `native-object-static:${string}` | `native-reflect:${string}` | "object-is" | "reflect-has" | "reflect-define-property" | `reflect-extensibility:${"isExtensible"|"preventExtensions"}` | `object-integrity:${"preventExtensions"|"seal"|"freeze"}` | `object-integrity-test:${"isExtensible"|"isSealed"|"isFrozen"}` | `regexp-flag:${string}` | `regexp-member:${string}` | `object-enumerable:${"keys"|"values"|"entries"}` | `object-has-own:${"static"|"prototype"}` | `array-iteration:${ArrayIterationMode}` | "array-push" | "object-own-keys:string" | "object-own-keys:symbol" | "reflect-own-keys" | "reflect-get" | `native-string-static:${string}` | "string-codes:unit" | "string-codes:point" | `native-array:${string}` | `native-typed-array:${string}` | `native-typed-array-static:${string}` | `native-uint8-codec:${string}` | "typed-array-species" | `native-function:${string}` | "throw-type-error" | `legacy-function-accessor:${"caller"|"arguments"}:${"get"|"set"}` | `callback-timer:${string}` | "ordinary-has-instance" | "object-get-prototype" | "reflect-get-prototype" | "eval" | "eval-script" | "agent-start" | "realm" | "host-print" | "host-gc" | "host-detach-array-buffer" | "call" | "apply" | "bind" | "reflect-apply" | "construct" |
-    "proxy-revocable" | "proxy-revoke" | "define-property" | "define-properties" | "create-object" | "set-property" | "delete-property" | "own-descriptor" | "own-descriptors" | "function-text" | "object-locale-text" | "object-text" | "symbol-for" | "symbol-key-for" | "array-join" | "array-text" | "array-values" | "array-keys" | "array-entries" | "json-stringify" | "json-parse" | "json-raw" | "json-is-raw" | "error-text" | "error-brand" | "array-brand" | "array-from" | "util-format" | "native-require" | `set-composition:${string}` | `collection-iterator:${string}` | "regexp-string-iterator-next" | `iterator-helper:${string}` | "wrap-iterator:next" | "wrap-iterator:return" | "string-iterator" | "string-iterator-next" | "iterator-helper-next" | "iterator-helper-return" | `collection-member:${string}` | "promise-finally-forward" | `promise-element:${number}` | "species-getter" | "proto-accessor:get" | "proto-accessor:set" | `promise-member:${string}` | `generator-member:${string}` | `agent-member:${string}` | `primitive-value:${string}` | `primitive-text:${string}` | `math-member:${string}` | `atomics-member:${string}` | `primitive-member:${string}`;
+    "proxy-revocable" | "proxy-revoke" | "define-property" | "define-properties" | "create-object" | "set-property" | "delete-property" | "own-descriptor" | "own-descriptors" | "function-text" | "object-locale-text" | "object-text" | "symbol-for" | "symbol-key-for" | "array-join" | "array-text" | "array-values" | "array-keys" | "array-entries" | "json-stringify" | "json-parse" | "json-raw" | "json-is-raw" | "error-text" | "error-brand" | "array-brand" | "array-from" | "array-of" | `native-buffer-slice:${string}` | "util-format" | "native-require" | `set-composition:${string}` | `collection-iterator:${string}` | "regexp-string-iterator-next" | `iterator-helper:${string}` | "wrap-iterator:next" | "wrap-iterator:return" | "string-iterator" | "string-iterator-next" | "iterator-helper-next" | "iterator-helper-return" | `collection-member:${string}` | "promise-finally-forward" | `promise-element:${number}` | "species-getter" | "proto-accessor:get" | "proto-accessor:set" | `promise-member:${string}` | `generator-member:${string}` | `agent-member:${string}` | `primitive-value:${string}` | `primitive-text:${string}` | `math-member:${string}` | `atomics-member:${string}` | `primitive-member:${string}`;
 type Primitive = SourcePrimitive;
 /** Callables and collection-iterator cells reachable from one escaping value;
  * a sink forwards them into one escaping call. */
@@ -428,7 +428,7 @@ const BUILTIN_NUMERIC_CONSTANTS:ReadonlyMap<string,readonly (readonly [string,nu
 ]);
 const INITIAL_SOURCE_OPERATIONS: ReadonlyMap<string, ReadonlyMap<string, Operation>> = new Map<string, ReadonlyMap<string, Operation>>([
     ["Error", new Map([["isError", "error-brand"]])],
-    ["Array", new Map([["isArray", "array-brand"], ["from", "array-from"]])],
+    ["Array", new Map([["isArray", "array-brand"], ["from", "array-from"], ["of", "array-of"]])],
     ["JSON", new Map([...jsonMethods.values()].map(descriptor=>[descriptor.name,descriptor.operation]))],
     ["console", new Map([...consoleOperations].map(name=>[name,"host-print" as const]))],
     ["Object", new Map([["is","object-is"],["preventExtensions","object-integrity:preventExtensions"],["seal","object-integrity:seal"],["freeze","object-integrity:freeze"],["isExtensible","object-integrity-test:isExtensible"],["isSealed","object-integrity-test:isSealed"],["isFrozen","object-integrity-test:isFrozen"],["keys","object-enumerable:keys"],["values","object-enumerable:values"],["entries","object-enumerable:entries"],["hasOwn","object-has-own:static"],["getPrototypeOf", "object-get-prototype"], ["setPrototypeOf", "set-prototype:object"], ["create", "create-object"], ["defineProperty", "define-property"], ["defineProperties", "define-properties"],
@@ -9830,7 +9830,12 @@ class SourceValueFlow {
         // it does not own is only inherited. A method's value is native; an
         // accessor's is its getter's result, which a read gives natively.
         const members=NATIVE_PROTOTYPE_METHODS.get(name)!,method=this.newCell();this.publish(method,this.nativeUnknown);
-        for(const key of members.methods)this.defineField(owner,key,method,false);
+        for(const key of members.methods){
+            // ArrayBuffer.prototype.slice and SharedArrayBuffer.prototype.slice
+            // are modelled (bufferSlice); the other methods are native values.
+            if(key==="slice"&&(name==="ArrayBuffer"||name==="SharedArrayBuffer")){const slice=this.newCell();this.publish(slice,this.operation(`native-buffer-slice:${name}`));this.defineField(owner,key,slice,false);}
+            else this.defineField(owner,key,method,false);
+        }
         for(const key of runtimeNativePrototypeAccessors.get(name)??[])this.defineField(owner,key,this.newCell(),false);
         const symbol=this.wellKnownSymbols.get(members.symbol)!,symbolValue=this.newCell();
         this.publish(symbolValue,members.symbol==="toStringTag"?this.primitive(name):this.nativeUnknown);
@@ -10494,15 +10499,22 @@ class SourceValueFlow {
         if(!this.ownerCreations.has(owner)){this.ownerCreations.set(owner,context);this.ownerMutation(owner);}
         return owner;
     }
-    /** IsArray (ES2026 7.2.2) of one value: true for an Array exotic object
-     * (Array.prototype included), false for a primitive or any other
-     * represented object, undefined when unknown (an unknown value, a Proxy,
-     * which IsArray follows to its target). */
-    private isArrayValue(atom:Atom):boolean|undefined {
-        if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")return false;
+    /** IsArray (ES2026 7.2.2) of one value that is not a Proxy: whether an
+     * object the atom stands for may be an Array exotic object (`array`)
+     * and whether one may be anything else (`other`), or null when one is
+     * not known (an unknown value, a Proxy, which IsArray follows to its
+     * target). An Array exotic object is exactly a value whose builtinTag is
+     * "Array" (20.1.3.6 step 4), so builtinTags decides it, for every way an
+     * allocation site may construct. `rule` watches the owner's
+     * property-algorithm cell, which a later construction at the site grows. */
+    private isArrayAnswers(atom:Atom,rule:Rule):{array:boolean;other:boolean}|null {
+        if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")return {array:false,other:true};
         const owner=this.ordinaryOwner(atom);
-        if(!owner||owner.proxy)return undefined;
-        return this.arrayExotics.has(owner)||owner.nativeInstance==="Array"||atom.tag==="builtin"&&atom.name==="Array.prototype";
+        if(owner?.proxy)return null;
+        if(owner){owner.propertyAlgorithm??=this.newCell();this.watch(rule,owner.propertyAlgorithm);}
+        const tags=this.builtinTags(atom,owner??null,rule);
+        if(!tags)return null;
+        return {array:tags.has("Array"),other:[...tags].some(tag=>tag!=="Array")};
     }
     /** Array.prototype.concat's IsConcatSpreadable (ES2026 23.1.3.2.1) over
      * the values of one item: a non-Object is never spread; an Object is
@@ -10517,12 +10529,17 @@ class SourceValueFlow {
         const whole=this.newCell(),spread=this.newCell(),outcome={whole,spread};sites.set(item,outcome);
         const flag=this.property(item,this.wellKnownSymbols.get("isConcatSpreadable")!,context),defined=this.newCell(),truth=this.booleanPrimitive(defined);
         this.rule([flag],()=>{for(const atom of flag.values)if(!(atom.tag==="primitive"&&atom.value===undefined)&&atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.publish(defined,atom);});
-        this.rule([item,flag,truth],()=>{
-            const absent=flag.values.has(this.primitive(undefined)),spreads=truth.values.has(this.primitive(true)),keeps=truth.values.has(this.primitive(false));
+        let rule!:Rule;
+        rule=this.rule([item,flag,defined,truth],()=>{
+            // ToBoolean of the flag applies only to a flag that is not
+            // undefined: `defined` is empty for an item that has none, and
+            // the primitive closure reads an operand empty at its end as any
+            // value, so `truth` counts only when `defined` holds a value.
+            const absent=flag.values.has(this.primitive(undefined)),present=defined.values.nonempty,spreads=present&&truth.values.has(this.primitive(true)),keeps=present&&truth.values.has(this.primitive(false));
             for(const atom of item.values){
                 if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
-                const array=this.isArrayValue(atom);
-                if(array===false&&(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")){this.publish(whole,atom);continue;}
+                if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation"){this.publish(whole,atom);continue;}
+                const answers=this.isArrayAnswers(atom,rule),array=answers===null||answers.array&&answers.other?undefined:answers.array;
                 if(spreads||absent&&array!==false)this.publish(spread,atom);
                 if(keeps||absent&&array!==true)this.publish(whole,atom);
             }
@@ -10651,7 +10668,8 @@ class SourceValueFlow {
      * must validate as a TypedArray (a TypeError otherwise) and is the
      * member's result. */
     private readonly typedArraySpeciesResults=new Map<ts.Node,Set<string>>();
-    private typedArraySpeciesCreate(receiver:Cell,mode:"length"|"subarray",context:ts.Node,result:Cell):void {
+    private typedArraySpeciesCreate(receiver:Cell,mode:"length"|"subarray"|"buffer:ArrayBuffer"|"buffer:SharedArrayBuffer",context:ts.Node,result:Cell):void {
+        const buffer=mode==="buffer:ArrayBuffer"?"ArrayBuffer":mode==="buffer:SharedArrayBuffer"?"SharedArrayBuffer":undefined;
         let calls=this.typedArraySpeciesResults.get(context);if(!calls){calls=new Set();this.typedArraySpeciesResults.set(context,calls);}
         const key=receiver.id+":"+mode+":"+result.id;if(calls.has(key))return;calls.add(key);
         const candidates=this.newCell(),species=this.newCell(),caught=this.exceptionHandlers.get(context);
@@ -10664,6 +10682,9 @@ class SourceValueFlow {
         let defaulted=false;
         const useDefault=():void=>{
             if(defaulted)return;defaulted=true;
+            // A buffer's default is its kind's intrinsic constructor (the
+            // receiver is already validated as that kind).
+            if(buffer){const original=[...this.globalBinding(buffer).values].find(value=>value.tag==="builtin"&&value.name===buffer);if(original)this.publish(species,original);else this.publish(result,this.nativeUnknown);return;}
             this.rule([receiver],()=>{for(const atom of receiver.values){
                 const owner=this.ordinaryOwner(atom);
                 const kinds=owner&&!owner.proxy?[...owner.builtinKinds??[]].filter(kind=>runtimeTypedArrayDescriptors.has(kind)):[];
@@ -10694,9 +10715,76 @@ class SourceValueFlow {
             if(started||!species.values.nonempty)return;started=true;
             // A constructed object that is no TypedArray of a valid length is a TypeError.
             throwType();
-            const lists:Cell[][]=mode==="length"?[[numbers]]:[[this.viewedBuffers(receiver),numbers],[this.viewedBuffers(receiver),numbers,numbers]];
+            const lists:Cell[][]=mode==="length"||buffer?[[numbers]]:[[this.viewedBuffers(receiver),numbers],[this.viewedBuffers(receiver),numbers,numbers]];
             for(const list of lists)this.invoke(step,species,self,list.map(cell=>({cell,spread:false})),constructed,true);
-            this.copy(constructed,result);
+            // A buffer's new object must have that kind's [[ArrayBufferData]]
+            // (ES2026 25.1.6.7 steps 17-18, 25.2.5.6): any other is the
+            // TypeError above, not the result.
+            if(!buffer){this.copy(constructed,result);return;}
+            let check!:Rule;
+            check=this.rule([constructed],()=>{for(const atom of constructed.values){
+                if(atom.tag==="abrupt"||atom.tag==="pending-source"){this.publish(result,atom);continue;}
+                const kinds=this.bufferKinds(atom,check);
+                if(kinds===null||kinds.has(buffer))this.publish(result,atom);
+            }});
+        });
+    }
+    /** The buffer kinds (ArrayBuffer, SharedArrayBuffer) an object the atom
+     * stands for may have, from how it came to be (a builtin construction,
+     * a subclass's, a TypedArray's or DataView's buffer), or null when that
+     * is not known (an unknown value, an object whose builtinTag is not
+     * known). A Proxy has no [[ArrayBufferData]]. `rule` watches the owner's
+     * property-algorithm cell, which a later construction at its site grows. */
+    private bufferKinds(atom:Atom,rule:Rule):ReadonlySet<string>|null {
+        if(atom.tag==="primitive"||atom.tag==="non-string"||atom.tag==="unknown-string"||atom.tag==="text-operation")return new Set();
+        const owner=this.ordinaryOwner(atom);
+        if(owner?.proxy)return new Set();
+        if(owner){owner.propertyAlgorithm??=this.newCell();this.watch(rule,owner.propertyAlgorithm);}
+        if(!this.builtinTags(atom,owner??null,rule))return null;
+        const kinds=new Set<string>();
+        for(const kind of [...owner?.builtinKinds??[],...owner?.nativeInstance!==undefined?[owner.nativeInstance]:[]])if(kind==="ArrayBuffer"||kind==="SharedArrayBuffer")kinds.add(kind);
+        return kinds;
+    }
+    /** ArrayBuffer.prototype.slice and SharedArrayBuffer.prototype.slice
+     * (ES2026 25.1.6.7, 25.2.5.6): RequireInternalSlot(O, [[ArrayBufferData]])
+     * and the IsSharedArrayBuffer check reject every other receiver with a
+     * TypeError before anything runs; for a buffer of the method's kind,
+     * ToIntegerOrInfinity converts start and then end (unless undefined),
+     * and the result is Construct(SpeciesConstructor(O, default), « newLen »)
+     * (typedArraySpeciesCreate's buffer mode). A detached or too short
+     * buffer, or a constructed object that fails the checks, is a TypeError.
+     * An unknown receiver may be any buffer: its call is a native one whose
+     * receiver and arguments escape. */
+    private readonly bufferSlices=new Map<ts.Node,Set<string>>();
+    private bufferSlice(kind:string,receiver:Cell,start:Cell,end:Cell,context:ts.Node,result:Cell):void {
+        let calls=this.bufferSlices.get(context);if(!calls){calls=new Set();this.bufferSlices.set(context,calls);}
+        const key=kind+":"+receiver.id+":"+start.id+":"+end.id+":"+result.id;if(calls.has(key))return;calls.add(key);
+        const handler=this.exceptionHandlers.get(context);
+        const throwType=():void=>{this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));};
+        const buffers=this.newCell();let escaped=false,converted=false;
+        let classify!:Rule;
+        classify=this.rule([receiver],()=>{for(const atom of receiver.values){
+            if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
+            const kinds=atom.tag==="unknown"||atom.tag==="opaque-object"?null:this.bufferKinds(atom,classify);
+            if(kinds===null){
+                this.publish(result,this.nativeUnknown);if(handler)this.publish(handler,this.unknown);
+                if(!escaped){escaped=true;this.onActive(context,()=>{for(const actual of [receiver,start,end])this.escapeCallableArgument(actual,context);});}
+                continue;
+            }
+            if(kinds.has(kind))this.publish(buffers,atom);
+            if(!kinds.has(kind)||kinds.size>1)throwType();
+        }});
+        this.rule([buffers],()=>{
+            if(converted||!buffers.values.nonempty)return;converted=true;
+            this.coerceCell(start,context,"number");
+            // An undefined end is not converted; the conversion starts only
+            // once end may hold another value (an operand empty at the
+            // primitive closure would be read as any value).
+            const defined=this.newCell();let endConverted=false;
+            this.rule([end],()=>{for(const atom of end.values)if(atom!==this.primitive(undefined))this.publish(defined,atom);if(!endConverted&&defined.values.nonempty){endConverted=true;this.coerceCell(defined,context,"number");}});
+            // IsDetachedBuffer of O, then of the new object, and its length.
+            throwType();
+            this.typedArraySpeciesCreate(buffers,`buffer:${kind}` as "buffer:ArrayBuffer"|"buffer:SharedArrayBuffer",context,result);
         });
     }
     /** Array.from's mapping (ES2026 23.1.2.1): mapfn undefined keeps each
@@ -11748,12 +11836,12 @@ class SourceValueFlow {
                 const name=this.newCell(),length=this.newCell(),operation=atom.operation.slice("set-composition:".length);this.publish(name,this.primitive([...runtimeSetCompositionMethods].find(([,value])=>value===operation)![0]));this.publish(length,this.primitive(1));this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }return owner;
         }
-        if(atom.tag==="operation"&&(jsonOperations.has(atom.operation as JSONSourceOperation)||atom.operation==="util-format"||atom.operation==="error-brand"||atom.operation==="array-brand"||atom.operation==="array-from")) {
+        if(atom.tag==="operation"&&(jsonOperations.has(atom.operation as JSONSourceOperation)||atom.operation==="util-format"||atom.operation==="error-brand"||atom.operation==="array-brand"||atom.operation==="array-from"||atom.operation==="array-of"||atom.operation.startsWith("native-buffer-slice:"))) {
             let owner=this.intrinsicOwners.get(atom);
             if(!owner) {
                 owner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.callablePrototype("ordinary")};this.intrinsicOwners.set(atom,owner);this.markPropertyAlgorithm(owner,"ordinary");
                 this.copy(this.opaqueMutation,owner.shape);
-                const descriptor=atom.operation==="util-format"?{name:"format",length:1}:atom.operation==="error-brand"?{name:"isError",length:1}:atom.operation==="array-brand"?{name:"isArray",length:1}:atom.operation==="array-from"?{name:"from",length:1}:jsonOperations.get(atom.operation as JSONSourceOperation)!,name=this.newCell(),length=this.newCell();
+                const descriptor=atom.operation==="util-format"?{name:"format",length:1}:atom.operation==="error-brand"?{name:"isError",length:1}:atom.operation==="array-brand"?{name:"isArray",length:1}:atom.operation==="array-from"?{name:"from",length:1}:atom.operation==="array-of"?{name:"of",length:0}:atom.operation.startsWith("native-buffer-slice:")?{name:"slice",length:2}:jsonOperations.get(atom.operation as JSONSourceOperation)!,name=this.newCell(),length=this.newCell();
                 this.publish(name,this.primitive(descriptor.name));this.publish(length,this.primitive(descriptor.length));
                 this.defineField(owner,"name",name,false);this.defineField(owner,"length",length,false);
             }
@@ -14538,6 +14626,34 @@ class SourceValueFlow {
                         const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));
                         continue;
                     }
+                    if(atom.tag==="operation"&&atom.operation.startsWith("native-buffer-slice:")) {
+                        // A method is not a constructor: [[Construct]] of it is a TypeError.
+                        if(invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));continue;}
+                        this.bufferSlice(atom.operation.slice("native-buffer-slice:".length),invocation.receiver,argument(0)??omittedArgument,argument(1)??omittedArgument,node,result);
+                        continue;
+                    }
+                    if(atom.tag==="operation"&&atom.operation==="array-of") {
+                        // Array.of (ES2026 23.1.2.3) called on %Array% is
+                        // ArrayCreate(len) given each argument as an element:
+                        // it runs no user code and cannot throw. Another
+                        // receiver C is Construct(C, « len ») (or ArrayCreate
+                        // when C is not a constructor), then
+                        // CreateDataPropertyOrThrow of each argument and Set of
+                        // "length" on what it returns: the escape of the
+                        // receiver and arguments, as for Array.from.
+                        const actuals=invocation.args??(invocation.sequence?[this.allArgumentValues(invocation.sequence)]:[]);
+                        this.watch(rule,invocation.receiver);
+                        const plain=[...invocation.receiver.values].every(value=>value.tag==="builtin"&&value.name==="Array");
+                        if(plain&&invocation.receiver.values.nonempty){
+                            const elements=this.newCell();for(const actual of actuals)this.copy(actual,elements);
+                            this.copy(this.arrayOfValues(node,"of",elements),result);
+                        }else{
+                            this.publish(result,this.nativeUnknown);
+                            this.onActive(node,()=>{for(const actual of [invocation.receiver,...actuals])this.escapeCallableArgument(actual,node);});
+                            const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));
+                        }
+                        continue;
+                    }
                     if(atom.tag==="operation"&&atom.operation==="array-brand") {
                         // IsArray reads only internal slots: it runs no user
                         // code, so the argument does not escape. A Proxy is
@@ -14550,13 +14666,17 @@ class SourceValueFlow {
                         const kinds=this.primitiveKinds(input);
                         if(kinds&~(KIND_OBJECT|KIND_FUNCTION))this.publish(result,this.primitive(false));
                         if(kinds&(KIND_OBJECT|KIND_FUNCTION)){
-                            this.publish(result,this.primitive(false));this.publish(result,this.primitive(true));
+                            // Each object answers its own IsArray (isArrayAnswers);
+                            // one that is not known answers both, and may be a
+                            // revoked Proxy unless it is represented.
                             let proxy=false;
                             for(const value of input.values){
                                 if(value.tag==="abrupt"||value.tag==="pending-source"||value.tag==="primitive"||value.tag==="non-string"||value.tag==="unknown-string"||value.tag==="text-operation")continue;
-                                if(value.tag==="global")continue;
+                                const answers=this.isArrayAnswers(value,rule);
+                                if(answers){if(answers.array)this.publish(result,this.primitive(true));if(answers.other)this.publish(result,this.primitive(false));continue;}
+                                this.publish(result,this.primitive(false));this.publish(result,this.primitive(true));
                                 const owner=this.ordinaryOwner(value);
-                                if(!owner||owner.proxy){proxy=true;break;}
+                                if(value.tag!=="global"&&(!owner||owner.proxy))proxy=true;
                             }
                             if(proxy){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node,"TypeError"));}
                         }
