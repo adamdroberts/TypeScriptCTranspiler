@@ -216,14 +216,18 @@ const NATIVE_PROXY_INTERNAL_METHODS:ReadonlyMap<string,readonly NativeProxyOpera
     ["reflect-has",[{operand:0,traps:["has"],chain:true},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
     ["reflect-extensibility:isExtensible",[{operand:0,traps:["isExtensible"],chain:false}]],
     ["reflect-extensibility:preventExtensions",[{operand:0,traps:["preventExtensions"],chain:false}]],
-    ["own-descriptor",[{operand:0,traps:["getOwnPropertyDescriptor"],chain:false},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
+    ["own-descriptor",[{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
     ["delete-property",[{operand:0,traps:["deleteProperty"],chain:false},{operand:1,traps:PROXY_KEY_CONVERSION,chain:true}]],
     // ObjectDefineProperties(O, Properties): Properties' own keys, descriptors
     // and enumerable values; each value's descriptor fields; O's definitions.
     ["define-properties",[{operand:0,traps:["defineProperty"],chain:false},{operand:1,traps:PROXY_OWN_READ,chain:false},{operand:1,traps:["get"],chain:true}]],
     ["create-object",[{operand:1,traps:PROXY_OWN_READ,chain:false},{operand:1,traps:["get"],chain:true}]],
-    // Own keys and descriptors.
-    ["own-descriptors",[{operand:0,traps:["ownKeys","getOwnPropertyDescriptor"],chain:false}]],
+    // Own keys and descriptors. Object.getOwnPropertyDescriptor(O, P) and
+    // Object.getOwnPropertyDescriptors(O) call a Proxy O's ownKeys and
+    // getOwnPropertyDescriptor traps with their own keys (ownDescriptors),
+    // and a Proxy they cannot follow escapes there: only P's conversion
+    // runs here.
+    ["own-descriptors",[]],
     ["object-own-keys:string",[{operand:0,traps:["ownKeys"],chain:false}]],
     ["object-own-keys:symbol",[{operand:0,traps:["ownKeys"],chain:false}]],
     ["reflect-own-keys",[{operand:0,traps:["ownKeys"],chain:false}]],
@@ -7297,11 +7301,30 @@ class SourceValueFlow {
             else if(this.ordinaryOwner(atom)||atom.tag==="opaque-object")this.publish(objects,atom);
             else this.publish(result,this.abrupt);
         }});
-        const converted=this.propertyDescriptor(objects,context),descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell(),flag=this.newCell();
-        this.publish(object,{tag:"object",owner:descriptor});this.publish(flag,this.primitive(false));this.publish(flag,this.primitive(true));
-        for(const field of ["value","get","set"])this.defineField(descriptor,field,converted.fields.get(field)!.value,true);
-        for(const attribute of ["writable","enumerable","configurable"])this.defineField(descriptor,attribute,flag,true);
-        for(const field of ["value","writable","get","set","enumerable","configurable"])this.publish(this.presence(descriptor,field),this.primitive(false));
+        // CompletePropertyDescriptor (6.2.6.6) gives a data descriptor (no get
+        // or set field) its value and writable fields and an accessor its get
+        // and set, an absent value, get or set being undefined and an absent
+        // attribute false; FromPropertyDescriptor (6.2.6.4) then defines
+        // exactly the complete descriptor's fields.
+        const converted=this.propertyDescriptor(objects,context),descriptor=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell();
+        this.publish(object,{tag:"object",owner:descriptor});
+        const completed=new Map<string,Cell>();
+        for(const field of ["value","get","set"])completed.set(field,converted.fields.get(field)!.value);
+        for(const attribute of ["writable","enumerable","configurable"]){
+            const input=converted.fields.get(attribute)!.value,flag=this.newCell();completed.set(attribute,flag);
+            this.rule([input],()=>{for(const atom of input.values)this.publish(flag,atom===this.primitive(undefined)?this.primitive(false):atom);});
+        }
+        for(const attribute of ["enumerable","configurable"])this.defineField(descriptor,attribute,completed.get(attribute)!,true);
+        const accessorFields=[converted.fields.get("get")!.present,converted.fields.get("set")!.present],kinds=new Set<string>();
+        this.rule(accessorFields,()=>{
+            if(accessorFields.some(present=>!present.values.nonempty))return;
+            const selected=[accessorFields.some(present=>present.values.has(this.primitive(true)))&&"accessor",accessorFields.every(present=>present.values.has(this.primitive(false)))&&"data"];
+            for(const kind of selected)if(kind&&!kinds.has(kind)){
+                kinds.add(kind);
+                for(const field of kind==="data"?["value","writable"]:["get","set"])this.defineField(descriptor,field,completed.get(field)!,true);
+                if(kinds.size===2)for(const field of ["value","writable","get","set"])this.publish(this.presence(descriptor,field),this.primitive(false));
+            }
+        });
         this.rule([converted.normal],()=>{for(const atom of converted.normal.values){if(atom.tag==="abrupt"||atom.tag==="pending-source")this.publish(result,atom);else this.copy(object,result);}});
         return result;
     }
@@ -8128,7 +8151,11 @@ class SourceValueFlow {
                         if(atom===this.primitive(undefined)||atom.tag==="unknown")this.publish(location.facts,this.primitive(false));
                         if(atom!==this.primitive(undefined)){this.publish(field,atom);this.publish(location.facts,this.primitive(true));if(!location.initial){location.initial=true;this.publish(collection.shape,{tag:"descriptor",identity:field});}}
                     }
-                    if(!decided&&descriptor.values.nonempty){decided=true;undecided--;settle();}
+                    // Only a normal result decides the key: a trap's TypeError
+                    // (an invariant check) arrives before its converted
+                    // descriptor. A key whose call only throws is opened
+                    // before key closure.
+                    if(!decided&&[...descriptor.values].some(atom=>atom.tag!=="abrupt"&&atom.tag!=="pending-source")){decided=true;undecided--;settle();}
                 });
             }
             listed=true;settle();

@@ -46,8 +46,9 @@ const keyLists:readonly (readonly string[])[]=[[],['a'],['a','b'],['a','b','c','
 
 /* Exact: the keys come from an ownKeys trap's literal List or from the
  * target, and each descriptor from the target. Covered: a
- * getOwnPropertyDescriptor trap also runs with keys the analysis does not
- * pair with its call, so its results and effects need only be included. */
+ * getOwnPropertyDescriptor trap's parameter holds every key it is called
+ * with, and its effects run once per key, so a trap that branches on its
+ * key, or appends to a shared string, need only be included. */
 test('a Proxy\'s descriptors are its traps\' or its target\'s',()=>{
  for(const owned of keyLists)for(const listed of [null,...keyLists])for(const answered of [null,owned,keyLists[3]!]){
   if(answered&&listed===null&&answered!==owned)continue;
@@ -58,6 +59,27 @@ test('a Proxy\'s descriptors are its traps\' or its target\'s',()=>{
    if(answered===null&&label!=='effects')expect({text,label,admitted}).toEqual({text,label,admitted:[expected]});
    else expect({text,label,covered:admitted===null||admitted.includes(expected)}).toEqual({text,label,covered:true});
   }
+ }
+},900_000);
+
+/* A trap called with one key (the target's, or the one an ownKeys trap
+ * lists) answers for that key only: the descriptor it returns is completed
+ * (CompletePropertyDescriptor, 6.2.6.6) and returned as
+ * FromPropertyDescriptor's object (6.2.6.4), whose keys are exactly the
+ * complete descriptor's fields, in their order. */
+test('a trap called with each key answers for that key',()=>{
+ const results=[
+  'return {value: k + "h;", writable: true, enumerable: true, configurable: true};',
+  'return {value: k + "h;", configurable: true};',
+  'return {get: function () { return k; }, configurable: true};',
+  'return {set: function (v) {}, enumerable: true, configurable: true};',
+ ];
+ const observations=['d.a ? Object.keys(d.a).join() : "-"','Object.keys(d).join()','d.a && d.a.value','d.a && typeof d.a.get','d.a && d.a.writable','Object.keys(Object.getOwnPropertyDescriptor(p, "a")).join()','Object.getOwnPropertyDescriptor(p, "a").enumerable'];
+ for(const result of results)for(const keys of ['',' ownKeys() { return ["a"]; },'])for(const observe of observations){
+  const text=`var p = new Proxy({a: 1}, {${keys} getOwnPropertyDescriptor(t, k) { ${result} }});\nvar d = Object.getOwnPropertyDescriptors(p);\neval(${observe} + ";");\n`;
+  const expected=oracle(text);
+  if(expected===null)continue;
+  expect({text,admitted:choices(text)}).toEqual({text,admitted:[expected]});
  }
 },900_000);
 

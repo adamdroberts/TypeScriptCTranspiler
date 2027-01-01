@@ -1593,3 +1593,7 @@ Key order (2027-01-01): Object.keys, values and entries, getOwnPropertyNames and
 - Keys whose relative order is undecided (two keys later stores add, a spread's keys, a class instance's or function's keys) keep the unknown-index form, so their join is unknown.
 - `"a" in o` of a collection or a descriptor still gives both answers.
 - A store after a literal (`o.a = 1` after `{a: 0}`) updates the field weakly, so a later read still sees both values.
+
+Proxy descriptor traps (2027-01-01): Object.getOwnPropertyDescriptor and getOwnPropertyDescriptors call a Proxy's getOwnPropertyDescriptor and ownKeys traps only with their own keys, and the result is the completed descriptor with exactly its fields. This closes the unknown-key item from "Proxy own descriptors". Open:
+- A trap's parameter holds every key it is called with, so a trap that branches on its key gives a covering set.
+- `[].indexOf(k) < 0` is not decided even for a known `k`.
