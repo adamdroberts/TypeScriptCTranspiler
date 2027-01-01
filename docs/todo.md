@@ -1632,3 +1632,7 @@ ArrayBuffer slice (2027-01-01): ArrayBuffer.prototype.slice and SharedArrayBuffe
 - Spreading or iterating a TypedArray gives elements of unknown type (`[...new Int8Array(8)]`), where they are Numbers (BigInts for the BigInt kinds). With the slice result now a modelled buffer, staging/sm/ArrayBuffer/slice-species.js loses its `${ctor.name}` source at `assert.compareArray([...new ctor(buf)], answer)` and stays unsupported.
 - The detached and too-short checks always admit their TypeError.
 - `e instanceof TypeError` is not decided for a native error object (`null.x` included), so a catch that tests it admits both branches.
+
+TypedArray iteration (2027-01-01): iterating a TypedArray and reading it at an unknown index now give its elements: Numbers, or BigInts for the BigInt kinds. This resolves the TypedArray spread item of "ArrayBuffer slice". Before, an unknown-index read of a TypedArray admitted only undefined, which was unsound. Open:
+- staging/sm/ArrayBuffer/slice-species.js still has an unknown `${ctor.name}` source. No single section of its loop body causes this by itself; a combination of sections does.
+- An element's value is any Number or BigInt of its kind. The analysis does not bound an element by the kind's range.

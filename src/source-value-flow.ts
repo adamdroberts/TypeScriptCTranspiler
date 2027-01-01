@@ -11076,6 +11076,16 @@ class SourceValueFlow {
     }
     private readonly arrayLikeElements=new Map<ts.Node,Map<Cell,Cell>>();
     private indexedPropertyPositions(receiver:Cell,context:ts.Node,rule:Rule):readonly number[]|null|undefined {
+        // A TypedArray (an integer-indexed exotic object, ES2026 10.4.5) has
+        // an element at every index below its length and no index property
+        // the owner graph enumerates: its index shape is not enumerable, so
+        // no position below the length is a hole.
+        this.watch(rule,receiver);
+        for(const atom of receiver.values){
+            const owner=this.ordinaryOwner(atom);if(!owner)continue;
+            owner.propertyAlgorithm??=this.newCell();this.watch(rule,owner.propertyAlgorithm);
+            if(this.typedArrayInstance(owner))return null;
+        }
         const keys=this.propertyDomainKeys(receiver,context,rule,"index");
         return keys===null||keys===undefined?keys:keys.map(Number).sort((left,right)=>left-right);
     }
@@ -11147,6 +11157,10 @@ class SourceValueFlow {
             // index keys (one-code-unit Strings), "length" and the members
             // the program gave it (10.4.3): unknown indices, not unknown code.
             if(names===null&&this.primitiveStringFields.has(owner)){unknownKeys=true;locations.add(this.stringIndexValues());add("length");}
+            // A TypedArray's integer indices are its elements (10.4.5.4
+            // TypedArrayGetElement): a Number, or a BigInt for a BigInt kind.
+            if(owner.propertyAlgorithm)this.watch(rule,owner.propertyAlgorithm);
+            if(this.typedArrayInstance(owner)){unknownKeys=true;for(const kind of owner.builtinKinds!){const descriptor=runtimeTypedArrayDescriptors.get(kind);if(descriptor)locations.add(this.typedArrayElementValues(descriptor.kind.startsWith("BIG_")));}}
             else if(names===null){opaque=true;generic=true;}
             else if(names===undefined)unresolved=true;
             for(const key of names??[...owner.fields.keys(),...owner.accessors.keys()])add(key);
@@ -11176,6 +11190,14 @@ class SourceValueFlow {
     private stringIndexValues():Cell {
         if(!this.stringIndexCell){this.stringIndexCell=this.newCell();this.publish(this.stringIndexCell,this.unknownString);}
         return this.stringIndexCell;
+    }
+    /** The value at an integer index of a TypedArray of a Number or a
+     * BigInt element kind. */
+    private typedArrayElementCells=new Map<boolean,Cell>();
+    private typedArrayElementValues(bigint:boolean):Cell {
+        let cell=this.typedArrayElementCells.get(bigint);
+        if(!cell){cell=this.newCell();this.publish(cell,this.nonStringKinds(bigint?KIND_BIGINT:KIND_NUMBER));this.typedArrayElementCells.set(bigint,cell);}
+        return cell;
     }
     private propertyDomainKeys(receiver:Cell,context:ts.Node,rule:Rule,domain:"index"|"numeric"):readonly string[]|null|undefined {
         const projection=this.propertyKeyDomain(receiver,context,rule,domain);
@@ -14465,6 +14487,13 @@ class SourceValueFlow {
                         else if(atom.tag==="operation"&&atom.operation==="native-typed-array:get buffer"&&!proxy)this.copy(this.viewedBuffers(invocation.receiver),result!);
                         else if(atom.tag==="operation"&&atom.operation==="native-typed-array:get [Symbol.toStringTag]"&&!proxy)this.copy(this.typedArrayNames(invocation.receiver),result!);
                         // A species member's result is TypedArraySpeciesCreate's.
+                        // values, keys and entries (and @@iterator, the same
+                        // function as values) return CreateArrayIterator(O, kind)
+                        // once ValidateTypedArray passes (its TypeError is the
+                        // handler's native error above): an Array Iterator over
+                        // the TypedArray's elements (ES2026 23.2.3.37).
+                        else if(atom.tag==="operation"&&!proxy&&!invocation.construct&&TYPED_ARRAY_ITERATION_METHODS.some(name=>atom.operation===`native-typed-array:${name}`))
+                            this.copy(this.arrayIterator(invocation.receiver,node,atom.operation.slice("native-typed-array:".length) as "keys"|"values"|"entries"),result!);
                         else if(typedSpecies){}
                         else if(directCallees)this.publish(result!,this.nativeUnknown);
                         // Unknown code runs only in the invocations whose own
