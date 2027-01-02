@@ -3821,6 +3821,26 @@ class SourceValueFlow {
         if(timing.repeated||timing.deferred){this.invocationTimings.set(context,{repeated:!!timing.repeated,deferred:!!timing.deferred});this.factRevision++;this.timingRevision++;}
         return context;
     }
+    /** The synthetic context at which a native running at `context` makes
+     * its protocol calls: its species constructor ("species") or its
+     * repeated callback ("callback"). There is one per purpose, per escape
+     * point and per exception handler, shared by every receiver, callback
+     * and result the native meets there, as the calls one source site makes
+     * share that site. A native that unknown code calls inside an escape
+     * invocation is placed at the escape point itself, as escapeContext
+     * places every other synthetic call there: a context made per call or
+     * per nested escape would give each array a protocol call creates its
+     * own escape graph, whose invocations make further arrays and contexts
+     * without bound. The step keeps the caller's exception handler, so a
+     * throw still reaches the catch that encloses the native's call. */
+    private protocolStep(context:ts.Node,purpose:"species"|"callback"):ts.Node {
+        const caught=this.exceptionHandlers.get(context),point=this.escapeContext(context);
+        let steps=this.protocolSteps.get(point);if(!steps){steps=new Map();this.protocolSteps.set(point,steps);}
+        const key=purpose+":"+(caught?caught.id:"-");let step=steps.get(key);
+        if(!step){step=this.invocationContext(point,purpose==="callback"?{repeated:true}:{});steps.set(key,step);if(caught)this.exceptionHandlers.set(step,caught);}
+        return step;
+    }
+    private readonly protocolSteps=new Map<ts.Node,Map<string,ts.Node>>();
     private hasInvocationTiming(context:ts.Node,kind?:"repeated"|"deferred"):boolean {
         let query=this.timingQueries.get(context);
         if(!query||query.revision!==this.timingRevision){query={revision:this.timingRevision,answers:new Map()};this.timingQueries.set(context,query);}
@@ -10802,7 +10822,7 @@ class SourceValueFlow {
         const key=objects.id+":"+fresh.id+":"+elements.id,prior=calls.get(key);if(prior)return prior;
         const result=this.newCell(),arrays=this.newCell(),candidates=this.newCell(),species=this.newCell();calls.set(key,result);
         const caught=this.exceptionHandlers.get(context);
-        const step=this.invocationContext(context);if(caught)this.exceptionHandlers.set(step,caught);
+        const step=this.protocolStep(context,"species");
         const throwType=():void=>{this.publish(result,this.abrupt);if(caught)this.publish(caught,this.nativeException(context,"TypeError"));};
         let defaulted=false;const fallback=():void=>{if(!defaulted){defaulted=true;this.copy(fresh,result);}};
         const algorithms=new Set<Cell>();
@@ -10856,7 +10876,7 @@ class SourceValueFlow {
         let calls=this.typedArraySpeciesResults.get(context);if(!calls){calls=new Set();this.typedArraySpeciesResults.set(context,calls);}
         const key=receiver.id+":"+mode+":"+result.id;if(calls.has(key))return;calls.add(key);
         const candidates=this.newCell(),species=this.newCell(),caught=this.exceptionHandlers.get(context);
-        const step=this.invocationContext(context);if(caught)this.exceptionHandlers.set(step,caught);
+        const step=this.protocolStep(context,"species");
         const throwType=():void=>{this.publish(result,this.abrupt);if(caught)this.publish(caught,this.nativeException(context,"TypeError"));};
         // The default constructor (an undefined "constructor" or @@species, a null
         // @@species) is the receiver's own intrinsic %TypedArray% constructor
@@ -10982,8 +11002,7 @@ class SourceValueFlow {
             const input=this.newCell(),values=this.newCell(),completion=this.newCell(),checked=this.newCell(),indices=this.newCell(),returned=this.newCell();
             entry={input,values,completion};calls.set(key,entry);
             this.publish(indices,this.numberValue());
-            const step=this.invocationContext(context,{repeated:true});
-            const caught=this.exceptionHandlers.get(context);if(caught)this.exceptionHandlers.set(step,caught);
+            const step=this.protocolStep(context,"callback");
             let unmapped=false;
             this.rule([mapfn],()=>{for(const atom of mapfn.values){
                 if(atom===this.primitive(undefined)){if(!unmapped){unmapped=true;this.copy(input,values);}}
@@ -11009,8 +11028,7 @@ class SourceValueFlow {
     private typedArrayCallback(mode:"element"|"reduce"|"compare",receiver:Cell,callback:Cell,extra:Cell|null,context:ts.Node,origins:Cell|undefined):void {
         let calls=this.typedArrayCallbacks.get(context);if(!calls){calls=new Set();this.typedArrayCallbacks.set(context,calls);}
         const key=mode+":"+receiver.id+":"+callback.id+":"+(extra?extra.id:"-");if(calls.has(key))return;calls.add(key);
-        const step=this.invocationContext(context,{repeated:true});
-        const caught=this.exceptionHandlers.get(context);if(caught)this.exceptionHandlers.set(step,caught);
+        const step=this.protocolStep(context,"callback");
         const checked=this.newCell();
         if(mode==="compare")this.rule([callback],()=>{for(const atom of callback.values)if(atom!==this.primitive(undefined))this.publish(checked,atom);});
         else this.copy(callback,checked);
@@ -11036,8 +11054,7 @@ class SourceValueFlow {
         const result=this.newCell(),objects=this.toObject(receiver,context),checked=this.newCell(),selected=this.newCell(),indices=this.newCell(),callee=this.newCell(),returned=this.newCell(),normalReturns=this.newCell(),accumulator=this.newCell(),undefinedCell=this.newCell();calls.set(key,result);
         this.publish(undefinedCell,this.primitive(undefined));this.publish(indices,this.numberValue());
         const reduction=mode==="reduce"||mode==="reduceRight",collecting=mode==="map"||mode==="filter"||mode==="flatMap";
-        const step=this.invocationContext(context,{repeated:true});
-        const caught=this.exceptionHandlers.get(context);if(caught)this.exceptionHandlers.set(step,caught);
+        const step=this.protocolStep(context,"callback"),caught=this.exceptionHandlers.get(context);
         const length=this.coerceCell(this.property(objects,"length",context),context,"length"),target=this.callableTarget(checked,step);this.copy(target.completion,result);
         // The callback sees only present elements (HasProperty before Get):
         // the values at the known index keys and the abstract indexed
