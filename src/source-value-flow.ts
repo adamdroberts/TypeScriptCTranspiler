@@ -14545,8 +14545,10 @@ class SourceValueFlow {
             }
             const parts = (node.arguments ?? []).map(argument => ({ cell: this.cell(ts.isSpreadElement(argument) ? argument.expression : argument), spread: ts.isSpreadElement(argument) }));
             const callee = ts.isCallExpression(node) && node.questionDotToken ? this.nonNullish(this.cell(target)) : this.cell(target);
+            // SuperCall constructs the base with GetNewTarget() (ES2026
+            // 13.3.7.1 steps 4-5): the derived constructor's own newTarget.
             this.invoke(node,superOwner?.base ?? callee,receiver,parts,result,ts.isNewExpression(node) || !!superOwner,
-                ts.isCallExpression(node) && !node.questionDotToken && ts.isIdentifier(target) && target.text === "eval");
+                ts.isCallExpression(node) && !node.questionDotToken && ts.isIdentifier(target) && target.text === "eval",undefined,superOwner?.newTarget);
             // SuperCall binds this to the result of Construct (ES2026
             // 13.3.7.1 step 6): whatever the base constructs or returns (a
             // promise a %Promise% base makes, an object a base constructor
@@ -14691,8 +14693,8 @@ class SourceValueFlow {
     }
     /** `site`: a context call's replay is recorded at the call site of the
      * one invocation whose context it replays (see replayContextCalls). */
-    private invoke(node: ts.Node, callee: Cell, receiver: Cell, parts: readonly ListPart[], result: Cell, construct = false, direct = false, site?: ts.Node): void {
-        const signature=callee.id+":"+receiver.id+":"+parts.map(part=>part.cell.id+":"+part.spread+":"+!!part.abstractList).join(",")+":"+construct+":"+direct+(site?":"+this.nodeKey(site):"");
+    private invoke(node: ts.Node, callee: Cell, receiver: Cell, parts: readonly ListPart[], result: Cell, construct = false, direct = false, site?: ts.Node, newTarget?: Cell): void {
+        const signature=callee.id+":"+receiver.id+":"+parts.map(part=>part.cell.id+":"+part.spread+":"+!!part.abstractList).join(",")+":"+construct+":"+direct+(site?":"+this.nodeKey(site):"")+(newTarget?":nt"+newTarget.id:"");
         let calls=this.callResults.get(node);
         if(!calls){calls=new Map();this.callResults.set(node,calls);}
         const existing=calls.get(signature);
@@ -14738,7 +14740,7 @@ class SourceValueFlow {
             for (const part of parts) if (part.spread&&!part.abstractList) this.watchList(rule, part.cell,node);
             const worklist: Array<{ target: Cell; receiver: Cell; args: readonly Cell[] | null; sequence: ArgumentSequence | null; boundPath: Set<Atom>; direct: boolean; construct: boolean;newTarget?:Cell }> = [
                 ...this.arguments(parts,node).map(args => ({ target: callee, receiver: receiver, args, boundPath: new Set<Atom>(),
-                    sequence, construct, direct }))];
+                    sequence, construct, direct, ...(newTarget?{newTarget}:{}) }))];
             const routed = new Map<Atom, Set<string>>();
             // Whether every value of a receiver is a builtin, intrinsic,
             // operation or native value: asked once per callee atom, so the
@@ -15783,8 +15785,11 @@ class SourceValueFlow {
                     // Delegation remains an evolving graph edge: its
                     // target may acquire facts after this call is handled.
                     if (atom.tag === "function" && invocation.construct && ts.isClassLike(atom.owner.definition) && !atom.owner.node && atom.owner.base && !invocation.boundPath.has(atom)) {
+                        // The default derived constructor's super call passes
+                        // its newTarget (ES2026 10.2.2, 15.7.14 step 14.a): this
+                        // class unless the construction gave another.
                         const path = new Set(invocation.boundPath); path.add(atom);
-                        worklist.push({...invocation, target:atom.owner.base, direct:false, boundPath:path});
+                        worklist.push({...invocation, target:atom.owner.base, direct:false, boundPath:path, newTarget:invocation.newTarget??this.atomCell(atom)});
                     }
                     if(atom.tag==="builtin"&&atom.name==="RegExp"){this.copy(this.regexpConstruct(argument(0)??omittedArgument,argument(1)??omittedArgument,node,invocation.construct,invocation.construct&&invocation.newTarget&&invocation.newTarget!==invocation.target?invocation.newTarget:undefined),result!);continue;}
                     if(atom.tag==="builtin"&&atom.name==="Proxy") {
@@ -16083,7 +16088,7 @@ class SourceValueFlow {
                             // With no distinct newTarget, newTarget is this function F
                             // itself, not every callee the target cell may hold.
                             const own=!invocation.newTarget||invocation.newTarget===invocation.target;
-                            const linked=instance.prototype,prototype=this.property(own?this.atomCell(atom):invocation.target,"prototype"),realms=this.executionRealms(atom.owner.definition);
+                            const linked=instance.prototype,prototype=this.property(own?this.atomCell(atom):invocation.newTarget!,"prototype"),realms=this.executionRealms(atom.owner.definition);
                             if(this.firstPrototypeLink(instance,prototype,realms))this.rule([prototype,realms],()=>{for(const value of prototype.values){
                                 if(value.tag==="abrupt")continue;
                                 if(value.tag==="primitive"||value.tag==="non-string"||value.tag==="unknown-string"||value.tag==="text-operation"){for(const realm of realms.values)if(realm.tag==="realm-record")this.copy(this.realmObjectPrototype(realm.realm),linked);}

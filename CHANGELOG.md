@@ -1,3 +1,20 @@
+- Source-value analysis (ES2026 13.3.7.1 SuperCall; 10.2.2 [[Construct]]; 15.7.14 default derived constructor; 28.1.2 Reflect.construct; 10.1.13 OrdinaryCreateFromConstructor): **soundness.** [[Construct]] now passes newTarget down a class hierarchy.
+  - **Base constructor's new.target.** A base class or function constructor reached through `super()`, or through a derived class's default constructor, now sees the derived constructor's newTarget as `new.target`. Before, it saw itself.
+  - **Prototype of the new object.** The object it allocates takes its prototype from `newTarget.prototype`.
+  - **Reflect.construct with a distinct newTarget.** A program function constructed by `Reflect.construct(F, args, G)` now allocates from `G.prototype`. Before, it used `F.prototype`.
+  - **What went wrong before.** `eval(new.target.name)` in a base constructor could not propose the derived class's name. A derived instance also carried the base's prototype beside its own.
+  - **How it works.** `invoke` takes an optional newTarget, which the SuperCall passes (the derived constructor's own `newTarget` cell). The default derived constructor's delegation passes the construction's newTarget, or the class itself when there is none. The function construct path reads "prototype" from that newTarget.
+  - **Precision.** A derived instance's prototype is now exact, including `class A extends Array`.
+  - **Still open:** the derived-instance key listing (the explicit `super()` model still allocates the base's object separately).
+
+  New test: tests/property/construct-new-target generates class chains of depth 1 to 4 over a class or function base, with explicit or default constructors, constructed with `new` or `Reflect.construct` and a newTarget. It also includes one 24-deep explicit chain. Every constructor's `new.target.name` and the result's prototype tag must equal Node 26's reports exactly. On the previous commit the derived class's name and tag were missing.
+
+  Verification:
+  - `bun run build` and `bun run compliance:matrix` pass.
+  - The source is identical to the tree swept with the previous change: 681 property tests, with only the known baseline failures.
+  - Test262 built-ins/Reflect/construct passes 20/20.
+  - staging/sm/Reflect/construct.js still times out. The derived-instance key listing described under "Still open" is part of its cost.
+
 - Source-value analysis (ES2026 7.1 type conversion; 19.2 global functions; 20.1.3.3 Object.prototype.isPrototypeOf; 7.3.21 OrdinaryHasInstance; 10.5.1 Proxy [[GetPrototypeOf]]): **precision and termination.** More natives now have exact Proxy internal-method entries, and the prototype-chain walk calls a Proxy's getPrototypeOf trap. Before, every native without an entry in `NATIVE_PROXY_INTERNAL_METHODS` installed every trap, with unknown keys and descriptors, on its receiver, its arguments and their prototype chains.
   - Conversions. String, Number, BigInt, Symbol, Boolean, isNaN, isFinite, parseFloat, parseInt, the four URI functions, escape and unescape reach their argument only through ToPrimitive's [[Get]]s of @@toPrimitive, "toString" and "valueOf" (ToBoolean reads nothing). So each has an empty entry. The call's own model (`coerceCell`, `stringHintCell`) performs those reads, with their keys. A new branch (`GLOBAL_CONVERSION_FUNCTIONS`) models the global functions in the same way: isNaN and isFinite give a Boolean; parseInt (which also converts its radix) and parseFloat give a Number; the URI functions, escape and unescape give a String, and the URI functions may throw a URIError. Before, these calls fell through to the generic native.
   - Other natives with empty entries, each one whose model already performs its reads or which performs none on a Proxy:
