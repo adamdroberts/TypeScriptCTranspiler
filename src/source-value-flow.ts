@@ -3608,12 +3608,18 @@ class SourceValueFlow {
      * primitive) keeps the unbounded shape mutation of a native. */
     private nativeArrayReceiverWrites(receiver:Cell,effect:NativeArrayReceiverEffect,inputs:readonly Cell[],context:ts.Node):void {
         const ordinary=this.newCell(),other=this.newCell(),algorithms=new Set<Cell>();
+        // A method that stores nothing performs no [[Set]], [[DefineOwnProperty]]
+        // or [[Delete]] on its receiver, whatever kind of object it is: a
+        // represented owner is left as it is (a Proxy's traps for its reads
+        // run as the program's own invocations). An unrepresented receiver
+        // may be a Proxy whose handler holds natives, so it keeps the write.
+        const writes=effect.set||effect.remove||effect.length;
         let rule!:Rule;
         rule=this.rule([receiver],()=>{for(const atom of receiver.values){
             const algorithm=this.ordinaryOwner(atom)?.propertyAlgorithm;
             if(algorithm&&!algorithms.has(algorithm)){algorithms.add(algorithm);this.watch(rule,algorithm);}
             if(algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque")))this.publish(ordinary,atom);
-            else this.publish(other,atom);
+            else if(writes||!this.ordinaryOwner(atom))this.publish(other,atom);
         }});
         // The native's own mutation: its execution origins as native values
         // (nativeOrigins), since the keys it writes hold what it read or was
