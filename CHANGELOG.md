@@ -1,3 +1,18 @@
+- Source-value analysis (ES2026 10.2.2 [[Construct]] step 5.a; 10.1.13 OrdinaryCreateFromConstructor; 10.1.11 OrdinaryOwnPropertyKeys): **precision and termination.** A derived class's instance whose bases are all resolved program constructors is now an ordinary object.
+  - **The new predicate.** `derivedOrdinary` holds when the owner's only opaque marks are derived-class marks, those bases are resolved (`derivedAlgorithmsState` is "known"), and no builtin base has recorded a kind.
+  - **Where it now applies.** The own-key listing (Object.keys, Reflect.ownKeys, for-in) and the unknown-key write rule now treat such an instance as ordinary, as do the native-escape ordinary receiver check, the property-presence check and ArraySpeciesCreate's IsArray.
+  - **What happened before.** The derived-class "opaque" mark made the instance's keys unknown. A write with an unknown key then ran an opaque effect, because an explicit `super()` constructs the base at its own site and never marks the derived construction's object "ordinary".
+  - **Effect on the Test262 harness.** `assert.deepEqual.format` of a derived instance now converges in about 15,000 steps. Before, it did not converge in 5,000,000.
+
+  New test: tests/property/derived-instance-keys generates class chains over class, function, Array, Map and Error bases, with explicit or default constructors each defining a field, and one 20-deep chain. Each program lists the instance's keys with Object.keys, Reflect.ownKeys or for-in.
+  - The proposals must include Node 26's reports.
+  - Over program bases, they must equal the proposals for an object literal with the same fields.
+  - On the previous commit the derived listings were unresolved.
+
+  Verification:
+  - `bun run build` and `bun run compliance:matrix` pass.
+  - A sweep of 682 property tests showed no new failures against the baseline. Five tests that failed beside concurrent memory-heavy probes passed when rerun alone.
+
 - Source-value analysis (ES2026 13.3.7.1 SuperCall; 10.2.2 [[Construct]]; 15.7.14 default derived constructor; 28.1.2 Reflect.construct; 10.1.13 OrdinaryCreateFromConstructor): **soundness.** [[Construct]] now passes newTarget down a class hierarchy.
   - **Base constructor's new.target.** A base class or function constructor reached through `super()`, or through a derived class's default constructor, now sees the derived constructor's newTarget as `new.target`. Before, it saw itself.
   - **Prototype of the new object.** The object it allocates takes its prototype from `newTarget.prototype`.

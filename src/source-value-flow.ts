@@ -3690,9 +3690,9 @@ class SourceValueFlow {
         const writes=effect.set||effect.remove||effect.length;
         let rule!:Rule;
         rule=this.rule([receiver],()=>{for(const atom of receiver.values){
-            const algorithm=this.ordinaryOwner(atom)?.propertyAlgorithm;
+            const owner=this.ordinaryOwner(atom),algorithm=owner?.propertyAlgorithm;
             if(algorithm&&!algorithms.has(algorithm)){algorithms.add(algorithm);this.watch(rule,algorithm);}
-            if(algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque")))this.publish(ordinary,atom);
+            if(algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"))||owner&&this.derivedOrdinary(owner,rule))this.publish(ordinary,atom);
             else if(writes||!this.ordinaryOwner(atom))this.publish(other,atom);
         }});
         // The native's own mutation: its execution origins as native values
@@ -5448,6 +5448,14 @@ class SourceValueFlow {
      * object). A Proxy or other unknown exotic mark, or a base of unknown
      * origin, is not resolved. */
     private derivedAlgorithmsKnown(owner:ObjectOwner,rule?:Rule):boolean {return this.derivedAlgorithmsState(owner,rule)==="known";}
+    /** Whether a derived class's instance is an ordinary object: its only
+     * opaque marks are derived-class marks whose bases are resolved program
+     * constructors (no builtin base recorded a kind here), so each base's
+     * [[Construct]] is OrdinaryCreateFromConstructor (ES2026 10.2.2 step
+     * 5.a, 10.1.13) and its own-property algorithms are the ordinary ones. */
+    private derivedOrdinary(owner:ObjectOwner,rule?:Rule):boolean {
+        return !!owner.exoticAlgorithm&&!owner.proxy&&!owner.unknownExotic&&!owner.builtinKinds?.size&&this.derivedAlgorithmsState(owner,rule)==="known";
+    }
     /** derivedAlgorithmsKnown's answer, or "pending" while a builtin base
      * (other than %Promise%, whose construction records no kind) has not
      * yet recorded its kind here: its [[Construct]] records it when the
@@ -5534,7 +5542,11 @@ class SourceValueFlow {
             // yet waits for it rather than deciding its writes run code.
             if(state==="pending")return;
             const derived=state==="known";
-            const ordinary=algorithm.values.has(this.primitive("ordinary"))&&(!algorithm.values.has(this.primitive("opaque"))||derived);
+            // A derived instance whose bases are all resolved program
+            // constructors is ordinary even when no base construction marked
+            // this owner itself (an explicit super() constructs at its own
+            // site).
+            const ordinary=algorithm.values.has(this.primitive("ordinary"))&&(!algorithm.values.has(this.primitive("opaque"))||derived)||derived&&this.derivedOrdinary(owner);
             const array=owner.nativeInstance==="Array"&&!owner.proxy,lengthKey=array&&this.keyMayContain(current.keys,"length",rule);
             const kinds=!owner.proxy&&(!owner.exoticAlgorithm||derived)?owner.builtinKinds:undefined;
             for(const event of current.events.values())if(!ordinary&&!(array&&(event.mode==="delete"||!lengthKey))&&!kinds){
@@ -8036,9 +8048,10 @@ class SourceValueFlow {
             // full member list (closedOwn).
             const enumerableIntrinsic=projection!=="names"&&!!source.intrinsic;
             const nativeKeysRepresented=enumerableIntrinsic||this.builtinInstanceKeysRepresented(source);
-            const represented=algorithm?.values.has(this.primitive("ordinary"))||nativeKeysRepresented||this.literalLists.has(source)||this.primitiveStringFields.has(source)||!!source.boxed;
+            const derivedOrdinary=this.derivedOrdinary(source,rule);
+            const represented=algorithm?.values.has(this.primitive("ordinary"))||derivedOrdinary||nativeKeysRepresented||this.literalLists.has(source)||this.primitiveStringFields.has(source)||!!source.boxed;
             const names=this.ownerKeys(source,rule);if(names===undefined)continue;
-            const opaqueAlgorithm=!!source.proxy||!!algorithm?.values.has(this.primitive("opaque"))&&!nativeKeysRepresented;
+            const opaqueAlgorithm=!!source.proxy||!!algorithm?.values.has(this.primitive("opaque"))&&!nativeKeysRepresented&&!derivedOrdinary;
             // A key that may be absent, or whose enumerability is not
             // decided, is listed (a sound superset of the keys) and leaves
             // only the length open.
@@ -8286,7 +8299,7 @@ class SourceValueFlow {
                 const owner=this.ordinaryOwner(atom);
                 if(owner)this.watch(rule,owner.shape);
                 const algorithm=owner?.propertyAlgorithm;if(algorithm)this.watch(rule,algorithm);
-                const known=owner&&(atom.tag==="global"||owner.ordinary||owner.boxed||algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"))||["function","bound","intrinsic","operation","promise","promise-resolver"].includes(atom.tag));
+                const known=owner&&(atom.tag==="global"||owner.ordinary||owner.boxed||algorithm?.values.has(this.primitive("ordinary"))&&!algorithm.values.has(this.primitive("opaque"))||this.derivedOrdinary(owner,rule)||["function","bound","intrinsic","operation","promise","promise-resolver"].includes(atom.tag));
                 if(!known||owner.proxy){
                     uncertain();
                     const caught=this.exceptionHandlers.get(context);
@@ -10997,7 +11010,7 @@ class SourceValueFlow {
             if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
             const owner=this.ordinaryOwner(atom),algorithm=owner?.propertyAlgorithm;
             if(algorithm&&!algorithms.has(algorithm)){algorithms.add(algorithm);this.watch(select,algorithm);}
-            if(owner&&!owner.listLength&&!owner.proxy&&!algorithm?.values.has(this.primitive("opaque")))fallback();
+            if(owner&&!owner.listLength&&!owner.proxy&&(!algorithm?.values.has(this.primitive("opaque"))||this.derivedOrdinary(owner,select)))fallback();
             else this.publish(arrays,atom);
         }});
         const constructors=this.property(arrays,"constructor",context);
