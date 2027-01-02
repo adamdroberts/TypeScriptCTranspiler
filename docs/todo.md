@@ -1693,3 +1693,10 @@ species.js after the Proxy receiver fix (2027-01-02, measured): the reduced "not
 
 
 - [x] A built-in's protocol calls run at one context per escape point, purpose and exception handler (`protocolStep`), so a species step or callback that unknown code reaches inside an escape no longer creates a new context, escape graph and array per receiver. The reduced staging/sm/Array/species.js shape now analyses in 0.4 s, and it did not terminate before (tests/property/native-protocol-step). staging/sm/Array/species.js itself is still unsupported. With this change, one fresh trap key cell per Proxy read (`proxyReadEffects`) gave the get traps one return projection per read (3,141 after 8M steps), and capture regions keep growing with the escape points after that.
+
+Built-in enumeration (2027-01-02): for-in and the enumerable key listings give exact keys for ECMA-262 intrinsics and built-in-constructed instances, and a for-in body whose object enumerates nothing no longer runs. Open:
+- A TypedArray constructor's for-in still gives unknown keys: %TypedArray% is not in ECMASCRIPT_INTRINSIC_GLOBALS' owners.
+- An Object.assign target and a `class extends Object` instance still give unknown keys (the assign's unknown-key definition, the derived instance's exoticAlgorithm).
+- Other intrinsic prototypes the model builds without the `intrinsic` flag (%TypedArray%, the iterator prototypes) stay uncertain unless they are closed.
+- staging/sm/Reflect/construct.js still exhausts the rule budget. Its remaining unknown keys come from `new g.F(local)`, where `g` is a foreign realm's global that the first solve does not know, and the capture regions' property-read replays dominate its cost.
+- A `var` loop binding keeps its hoisted undefined inside the body, so `for (var k in o) eval(k)` also proposes "undefined".

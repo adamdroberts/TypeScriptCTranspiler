@@ -934,7 +934,7 @@ interface SourceCollectionRecord {readonly kind:CollectionKind;readonly entries:
 interface SourceSetLikeRecord {readonly object:Cell;readonly size:Cell;readonly has:Cell;readonly keys:Cell;readonly normal:Cell;}
 interface UnknownOwnPropertyRecord {readonly keys:Cell;readonly value:Cell;readonly algorithm:Cell;readonly events:Map<string,{mode:"set"|"define"|"delete";context?:ts.Node;keys:Cell}>;readonly prototypeInputs:Set<Cell>;readonly receiver:Cell;}
 interface SourcePrivateSlot {readonly kind:"field"|"method"|"accessor";readonly value:Cell;readonly get:Cell;readonly set:Cell;}
-interface ObjectOwner { nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; derivedBases?:Set<Cell>; unknownExotic?:true; constructedOrdinary?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; ownKeyGates?: Cell[]; creationOrder?: readonly SourcePropertyKey[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; immutablePrototype?:true; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
+interface ObjectOwner { intrinsic?:true; nativeInstance?:string; viewedBuffer?:Cell; builtinKinds?:Set<string>; exoticAlgorithm?:true; derivedBases?:Set<Cell>; unknownExotic?:true; constructedOrdinary?:true; arguments?:SourceArgumentsRecord; privateSlots?:Map<ClassPrivateName,SourcePrivateSlot>;propertyAlgorithm?:Cell; collectionIterator?:{kind:CollectionKind|"Array"|"String";elements:Cell;activity:Cell;source?:Cell;operation?:"keys"|"values"|"entries"}; collections?:Map<CollectionKind,SourceCollectionRecord>; readonly fields: Map<SourcePropertyKey, Cell>; readonly accessors: Map<SourcePropertyKey|null, {get:Cell;set:Cell}>; readonly shape: Cell; computedDefinitions?: {key:Cell;defined:Cell;context:ts.Node}[]; ownKeyGates?: Cell[]; creationOrder?: readonly SourcePropertyKey[]; own?: Map<SourcePropertyKey, OwnPresence>; listLength?: Cell; listSources?: readonly Cell[]; prototype?: Cell; closedIndices?:boolean; closedOwn?:boolean; immutableOwn?:boolean; immutablePrototype?:true; rawJSON?:Cell; boxed?:Map<string,Cell>; unboxed?:boolean; ordinary?:boolean; proxy?:{target:Cell;handler:Cell;context:ts.Node;callable:boolean}; iterated?:{iterator:Cell;next:Cell}; }
 interface SourceDescriptorRecord {readonly normal:Cell;readonly fields:Map<string,{present:Cell;value:Cell}>;}
 interface SourceJSONRecord {readonly value:Atom;readonly children:Map<string,SourceJSONRecord>;readonly source:string|null;readonly array:boolean;}
 interface SourceCallArguments {readonly args:readonly Cell[]|null;readonly sequence:ArgumentSequence|null;readonly context:ts.Node;}
@@ -1150,6 +1150,11 @@ const BUILTIN_INSTANCE_TAGS:ReadonlyMap<string,string>=new Map([
     ...["Object","BigInt","Symbol","ArrayBuffer","SharedArrayBuffer","DataView","Map","Set","WeakMap","WeakSet","WeakRef","FinalizationRegistry","Promise","DisposableStack","AsyncDisposableStack",
         "Int8Array","Uint8Array","Uint8ClampedArray","Int16Array","Uint16Array","Int32Array","Uint32Array","Float16Array","Float32Array","Float64Array","BigInt64Array","BigUint64Array"].map(name=>[name,"Object"] as const),
 ]);
+/** The global constructors and namespace objects ECMA-262 defines (clauses
+ * 19.3 and 19.4), as opposed to a host's (console, Buffer, URL, a timer):
+ * only an ECMA-262 intrinsic is known to own no enumerable property it
+ * does not list. */
+const ECMASCRIPT_INTRINSIC_GLOBALS:ReadonlySet<string>=new Set([...BUILTIN_INSTANCE_TAGS.keys(),...NAMESPACE_OBJECTS,"Proxy","Iterator"]);
 const NATIVE_INSTANCE_OWN_KEYS:ReadonlyMap<string,NativeOwnKeys>=new Map<string,NativeOwnKeys>([
     ...["Error","EvalError","RangeError","ReferenceError","SyntaxError","TypeError","URIError"].map(name=>[name,{named:new Set(["message","cause","stack"]),indices:false}] as const),
     ["AggregateError",{named:new Set(["message","cause","stack","errors"]),indices:false}],
@@ -2840,6 +2845,7 @@ class SourceValueFlow {
                 const elements=this.iteratorElements(this.cell(parent.expression),parent);
                 guards.push({condition:this.iterationActivity.get(elements)!,truthy:true});
             }
+            if(ts.isForInStatement(parent)&&child===parent.statement)guards.push({condition:this.forInActivity(parent),truthy:true});
         }
         this.executionGuards.set(node,guards);return guards;
     }
@@ -7926,9 +7932,19 @@ class SourceValueFlow {
             this.publish(result,{tag:"object",owner});this.watch(rule,source.shape);
             if(!this.definitionsReady(source,rule))continue;
             const algorithm=source.propertyAlgorithm;if(algorithm)this.watch(rule,algorithm);
-            const represented=algorithm?.values.has(this.primitive("ordinary"))||this.literalLists.has(source)||this.primitiveStringFields.has(source)||!!source.boxed;
+            // Every own property of an ECMA-262 intrinsic that the model does
+            // not list is a non-enumerable data property (ES2026 clause 18:
+            // { [[Writable]]: true, [[Enumerable]]: false, [[Configurable]]:
+            // true } unless its clause says otherwise, and none of clauses
+            // 19-28 makes a property of a constructor or namespace object
+            // enumerable), so an enumerable listing of one is the keys the
+            // program defines; only a listing of every key (names) needs its
+            // full member list (closedOwn).
+            const enumerableIntrinsic=projection!=="names"&&!!source.intrinsic;
+            const nativeKeysRepresented=enumerableIntrinsic||this.builtinInstanceKeysRepresented(source);
+            const represented=algorithm?.values.has(this.primitive("ordinary"))||nativeKeysRepresented||this.literalLists.has(source)||this.primitiveStringFields.has(source)||!!source.boxed;
             const names=this.ownerKeys(source,rule);if(names===undefined)continue;
-            const opaqueAlgorithm=!!source.proxy||!!algorithm?.values.has(this.primitive("opaque"));
+            const opaqueAlgorithm=!!source.proxy||!!algorithm?.values.has(this.primitive("opaque"))&&!nativeKeysRepresented;
             // A key that may be absent, or whose enumerability is not
             // decided, is listed (a sound superset of the keys) and leaves
             // only the length open.
@@ -7987,6 +8003,26 @@ class SourceValueFlow {
         }});
         return result;
     }
+    /** Whether every own key of a builtin constructor's instance is one the
+     * analysis represents: each construction that made it (builtinKinds) is
+     * of a builtin whose instance natively owns no key (an Object, Number,
+     * Boolean, Date, Map, ... : NATIVE_INSTANCE_OWN_KEYS), or a String
+     * wrapper whose index keys its represented [[StringData]] gives
+     * (primitiveStringFields; its `length` is non-enumerable). Such an
+     * instance's [[OwnPropertyKeys]] is OrdinaryOwnPropertyKeys (or the
+     * String exotic one, 10.4.3.3), so its keys are those the program
+     * defines. A Proxy, a derived class's instance (exoticAlgorithm) and an
+     * Error (which owns `message`) are not. */
+    private builtinInstanceKeysRepresented(owner:ObjectOwner):boolean {
+        if(owner.proxy||owner.exoticAlgorithm||!owner.builtinKinds?.size)return false;
+        for(const kind of owner.builtinKinds){
+            const own=NATIVE_INSTANCE_OWN_KEYS.get(kind);
+            if(own&&!own.indices&&own.named.size===0)continue;
+            if(kind==="String"&&this.primitiveStringFields.has(owner))continue;
+            return false;
+        }
+        return true;
+    }
     /** The keys a for-in statement enumerates (EnumerateObjectProperties,
      * ES2026 14.7.5.9): the enumerable own String keys of the object and of
      * each object on its prototype chain, as Object.keys lists them for
@@ -7998,12 +8034,13 @@ class SourceValueFlow {
     private forInKeys(node:ts.ForInStatement):Cell {
         let keys=this.forInKeyCells.get(node);if(keys)return keys;
         keys=this.newCell();this.forInKeyCells.set(node,keys);
-        const chain=this.newCell(),ordinary=this.newCell(),seen=new Set<Atom>();
+        const chain=this.newCell(),ordinary=this.newCell(),seen=new Set<Atom>(),activity=this.forInActivity(node);
         this.copy(this.objectValue(this.nonNullish(this.cell(node.expression)),node),chain);
         const prototype=this.getPrototype(ordinary,node,false);
         this.rule([prototype],()=>{for(const atom of prototype.values)if(atom!==this.primitive(null)&&atom.tag!=="abrupt"&&atom.tag!=="pending-source")this.publish(chain,atom);});
         this.rule([chain],()=>{for(const atom of chain.values){
             if(seen.has(atom))continue;seen.add(atom);
+            if(atom.tag==="pending-source")this.publish(activity,atom);
             if(atom.tag==="abrupt"||atom.tag==="pending-source")continue;
             const owner=this.ordinaryOwner(atom);
             if(owner&&!owner.proxy)this.publish(ordinary,atom);else this.publish(keys!,this.unknownString);
@@ -8012,6 +8049,20 @@ class SourceValueFlow {
         return keys;
     }
     private readonly forInKeyCells=new Map<ts.Node,Cell>();
+    /** Whether a for-in statement's body runs (ForIn/OfBodyEvaluation,
+     * ES2026 14.7.5.7: each iteration starts with an enumerated key, and the
+     * loop ends at the first done step): true once its key set holds a
+     * value, false once the statement runs, as a for-of's iterationActivity.
+     * An object a later solve compiles keeps the body pending. */
+    private forInActivity(node:ts.ForInStatement):Cell {
+        let activity=this.forInActivityCells.get(node);if(activity)return activity;
+        const cell=this.newCell();activity=cell;this.forInActivityCells.set(node,cell);
+        const keys=this.forInKeys(node);
+        this.rule([keys],()=>{if(keys.values.nonempty)this.publish(cell,this.primitive(true));});
+        this.onActive(node,()=>this.publish(cell,this.primitive(false)));
+        return cell;
+    }
+    private readonly forInActivityCells=new Map<ts.Node,Cell>();
     private readonly ownKeyElements=new WeakMap<Cell,Cell>();
     private readonly ownKeyLengths=new WeakMap<Cell,Cell>();
     private readonly keyLayoutFallbacks=new Set<()=>boolean>();
@@ -8729,8 +8780,13 @@ class SourceValueFlow {
             const descriptor = runtimeGlobalBindings.get(key);
             if (descriptor?.normalResult && !cell.values.nonempty) {
                 const fields: ObjectOwner = {fields:new Map(),accessors:new Map(),shape:this.newCell()};this.copy(this.opaqueMutation,fields.shape);
+                if(ECMASCRIPT_INTRINSIC_GLOBALS.has(key))fields.intrinsic=true;
+                // A built-in's function properties are non-enumerable (ES2026
+                // clause 18: every data property of clauses 19-28 is
+                // { [[Writable]]: true, [[Enumerable]]: false,
+                // [[Configurable]]: true } unless specified otherwise).
                 for (const [name, operation] of INITIAL_SOURCE_OPERATIONS.get(key) ?? []) {
-                    const value = this.newCell();this.publish(value,this.operation(operation));this.defineField(fields,name,value);
+                    const value = this.newCell();this.publish(value,this.operation(operation));this.defineField(fields,name,value,false);
                 }
                 if(descriptor.kind==="function"){
                     // A global function (sec-function-properties-of-the-global-object)
@@ -8818,10 +8874,10 @@ class SourceValueFlow {
                 }
                 if(key==="Symbol") {
                     for (const [name, symbol] of this.wellKnownSymbols) {
-                        const value = this.newCell(); this.publish(value, this.primitive(symbol)); this.defineField(fields, name, value);
+                        const value = this.newCell(); this.publish(value, this.primitive(symbol)); this.defineField(fields, name, value, false);
                     }
                     for (const [name, operation] of [["for", "symbol-for"], ["keyFor", "symbol-key-for"]] as const) {
-                        const value = this.newCell(); this.publish(value, this.operation(operation)); this.defineField(fields, name, value);
+                        const value = this.newCell(); this.publish(value, this.operation(operation)); this.defineField(fields, name, value, false);
                     }
                 }
                 // %Object% (20.1.2) and %Reflect% (28.1) own exactly the
@@ -9631,7 +9687,7 @@ class SourceValueFlow {
     }
     private collectionPrototype(kind:CollectionKind):Cell {
         const prior=this.collectionPrototypes.get(kind);if(prior)return prior;
-        const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true};
+        const value=this.newCell(),owner:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true,intrinsic:true};
         this.collectionPrototypes.set(kind,value);this.publish(value,{tag:"object",owner});this.copy(this.opaqueMutation,owner.shape);
         this.defineField(owner,"constructor",this.globalBinding(kind),false);
         const tag=this.newCell();this.publish(tag,this.primitive(kind));this.defineToStringTag(owner,tag);
@@ -9640,13 +9696,13 @@ class SourceValueFlow {
             if(descriptor.mapOnly&&!mapLike||!mapLike&&descriptor.operation==="KEYS"||weak&&WEAK_COLLECTION_ABSENT.has(descriptor.operation))continue;
             const method=this.newCell();this.publish(method,this.operation(`collection-member:${kind}:${descriptor.operation}`));
             const name=descriptor.operation==="WRITE"?(mapLike?"set":"add"):descriptor.name;
-            if(descriptor.operation==="SIZE")this.defineAccessor(owner,name,"get",method);else this.defineField(owner,name,method);
+            if(descriptor.operation==="SIZE"){this.defineAccessor(owner,name,"get",method);this.publish(this.ownPresence(owner,name).enumerable,this.primitive(false));}else this.defineField(owner,name,method,false);
             if(descriptor.operation==="VALUES")values=method;
-            if(descriptor.operation===(kind==="Map"?"ENTRIES":"VALUES"))this.defineField(owner,this.wellKnownSymbols.get("iterator")!,method);
+            if(descriptor.operation===(kind==="Map"?"ENTRIES":"VALUES"))this.defineField(owner,this.wellKnownSymbols.get("iterator")!,method,false);
         }
         if(kind==="Set"){
-            if(values)this.defineField(owner,"keys",values);
-            for(const [name,operation]of runtimeSetCompositionMethods){const value=this.newCell();this.publish(value,this.operation(`set-composition:${operation}`));this.defineField(owner,name,value);}
+            if(values)this.defineField(owner,"keys",values,false);
+            for(const [name,operation]of runtimeSetCompositionMethods){const value=this.newCell();this.publish(value,this.operation(`set-composition:${operation}`));this.defineField(owner,name,value,false);}
         }
         return value;
     }
