@@ -3678,7 +3678,7 @@ class SourceValueFlow {
         // marks it so itself.
         const constructedOwner=this.owner(invocation);this.markPropertyAlgorithm(constructedOwner,"ordinary");
         this.publish(constructed,{tag:"object",owner:constructedOwner});
-        visit(returned);visit(thrown);
+        visit(returned);visit(thrown,sourceCallbacksOnly?"direct":"argument");
         const parts:readonly ListPart[]=[{cell:actuals,spread:true,abstractList:true}];
         // Each escaped callable is invoked through its own constant callee
         // cell. One dispatch over the growing set re-ran for every callee
