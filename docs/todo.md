@@ -1700,3 +1700,10 @@ Built-in enumeration (2027-01-02): for-in and the enumerable key listings give e
 - Other intrinsic prototypes the model builds without the `intrinsic` flag (%TypedArray%, the iterator prototypes) stay uncertain unless they are closed.
 - staging/sm/Reflect/construct.js still exhausts the rule budget. Its remaining unknown keys come from `new g.F(local)`, where `g` is a foreign realm's global that the first solve does not know, and the capture regions' property-read replays dominate its cost.
 - A `var` loop binding keeps its hoisted undefined inside the body, so `for (var k in o) eval(k)` also proposes "undefined".
+
+
+Predicate-narrowed calls and iterator results (2027-01-02): a value narrowed by a predicate that rejects every input is sealed as completing no value, and the native iterator `next`/`return` results are ordinary `{value, done}` objects (see CHANGELOG). This resolves the "Capture cost" entry above: its case `var o = {}; o.self = o; assert.deepEqual(o, 1); eval("k;")` finishes in 1.4 s. staging/sm/String/iterator_edge_cases.js now passes in both modes (22 s), and staging/sm/Function/arguments-iterator.js passes (29 s). Open:
+- A for-in over a %RegExpStringIteratorPrototype%.next result or an Iterator Helper's `next` result (`"ab".matchAll(/a/g).next()`, `[1].values().map(f).next()`) is still unresolved. Both take the generic native-result path instead of CreateIterResultObject's ordinary object.
+- staging/sm/Reflect/construct.js is still unsupported: its second solve reaches the 8,000,000-cell limit after 80 M steps and about 1,440 s, with a 114 GB peak.
+- staging/sm/Reflect/set.js and TypedArray/of.js are still unsupported. Their rerun beside construct stopped on the free-memory floor at about 5 M steps, so they need a measurement on their own.
+- staging/sm/Array/species.js is still unsupported at the funcName eval (lines 160 and 161).

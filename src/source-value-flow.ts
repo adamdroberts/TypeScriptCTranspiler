@@ -1016,6 +1016,9 @@ const CONDITIONAL_EFFECT_RECORDS = 16;
 /** Iterator.prototype helpers that return an Iterator Helper object. */
 const LAZY_ITERATOR_HELPERS:ReadonlySet<string>=new Set(["map","filter","take","drop","flatMap"].map(name=>`iterator-helper:${name}`));
 const CAPTURE_COMPOSITION_BOUND = 8;
+/** CreateIterResultObject (ES2026 7.4.14): OrdinaryObjectCreate(%Object.prototype%),
+ * then CreateDataPropertyOrThrow of "value" and of "done", in that order. */
+const ITERATOR_RESULT_KEYS:readonly SourcePropertyKey[]=["value","done"];
 /** A typeof refinement in the split form (null apart from "object") that
  * selects no null. */
 const SPLIT_WITHOUT_NULL = "split:no-null";
@@ -9668,7 +9671,7 @@ class SourceValueFlow {
             let done:Cell|undefined;
             this.rule([method],()=>{for(const atom of method.values){
                 if(atom===this.primitive(undefined)||atom===this.primitive(null)){
-                    if(!done){done=this.newCell();const fields:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype()},value=this.newCell(),state=this.newCell();
+                    if(!done){done=this.newCell();const fields=this.descriptorOwner(context,ITERATOR_RESULT_KEYS),value=this.newCell(),state=this.newCell();
                         this.publish(value,this.primitive(undefined));this.publish(state,this.primitive(true));this.defineField(fields,"value",value);this.defineField(fields,"done",state);
                         this.sourceObjectOwners.add(fields);this.publish(done,{tag:"object",owner:fields});this.copy(done,result);}
                 }else this.publish(callee,atom);
@@ -9785,7 +9788,7 @@ class SourceValueFlow {
             if(!owner||!view||view.kind!==kind){const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context));this.publish(result,this.isNativeValue(atom)?this.nativeUnknown:atom.tag==="unknown"||atom.tag==="opaque-object"?this.unknown:this.abrupt);continue;}
             if(view.kind==="Array"&&view.source&&!activated.has(owner)){activated.add(owner);const actual=this.arrayIterationView(view.source,context,view.operation!);this.copy(actual.elements,view.elements);this.copy(actual.activity,view.activity);}
             this.watch(rule,view.activity);this.watch(rule,view.elements);
-            let records=results.get(owner);if(!records){const make=(done:boolean)=>{const record=this.newCell(),fields:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype()},state=this.newCell(),value=this.newCell();this.publish(state,this.primitive(done));if(done)this.publish(value,this.primitive(undefined));else this.copy(view.elements,value);this.defineField(fields,"done",state);this.defineField(fields,"value",value);this.publish(record,{tag:"object",owner:fields});return record;};records={normal:make(false),done:make(true)};results.set(owner,records);}
+            let records=results.get(owner);if(!records){const make=(done:boolean)=>{const record=this.newCell(),fields=this.descriptorOwner(context,ITERATOR_RESULT_KEYS),state=this.newCell(),value=this.newCell();this.publish(state,this.primitive(done));if(done)this.publish(value,this.primitive(undefined));else this.copy(view.elements,value);this.defineField(fields,"value",value);this.defineField(fields,"done",state);this.publish(record,{tag:"object",owner:fields});return record;};records={normal:make(false),done:make(true)};results.set(owner,records);}
             this.copy(records.done,result);if(view.activity.values.has(this.primitive(true)))this.copy(records.normal,result);
         }});
     }
@@ -11999,7 +12002,7 @@ class SourceValueFlow {
         const key=receiver.id+":"+kind+":"+completion+":"+input.id,prior=calls.get(key);if(prior)return prior;
         const result=this.newCell(),value=this.newCell(),rejection=this.exceptionCell(),record=this.newCell(),seen=new Set<Atom>();calls.set(key,result);
         const callback=ts.setTextRange(ts.factory.createEmptyStatement(),context);(callback as ts.Node&{parent:ts.Node}).parent=context;this.exceptionHandlers.set(callback,rejection);
-        const fields:ObjectOwner={fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.objectPrototype(),ordinary:true};
+        const fields=this.descriptorOwner(context,ITERATOR_RESULT_KEYS);
         this.sourceObjectOwners.add(fields);this.defineField(fields,"value",kind==="async-generator"?this.promiseAwait(value,callback):value);this.defineBooleanField(fields,"done");this.publish(record,{tag:"object",owner:fields});
         const fail=()=>{const error=this.nativeException(context);if(kind==="async-generator")this.publish(rejection,error);else{this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,error);}};
         if(kind==="async-generator"){const adopted=this.promiseAssimilation(record,callback);this.copy(adopted.rejection,rejection);this.publish(result,{tag:"promise",value:adopted.value,rejection});}
@@ -13739,6 +13742,10 @@ class SourceValueFlow {
      * unknown or native object may be the host's [[IsHTMLDDA]] object, whose
      * typeof is "undefined" (B.3.6), so "undefined" keeps it. */
     private readonly narrowedReads=new WeakMap<Cell,Cell>();
+    /** Every narrowed value (a node's read or an internal cell, such as the
+     * argument a predicate-guarded call passes) with its input and predicate
+     * guards, for the seal below. */
+    private readonly narrowedTargets=new Map<Cell,{readonly source:Cell;readonly guards:readonly SourceTypeCalleeGuard[]}>();
     private readonly typeofValues=new Map<Cell,Cell>();
     /** The type names `typeof` yields for operand's values, one cell per
      * operand so a return projection rebuilds it on each call's operand. */
@@ -13884,7 +13891,7 @@ class SourceValueFlow {
         byCall.set(key,result);return result;
     }
     private narrowByType(source:Cell,target:Cell,fixed:ReadonlySet<string>,guards:readonly SourceTypeCalleeGuard[]=[]):void {
-        const selected=new Set<Atom>(),passed=new Set<Atom>();this.narrowedReads.set(target,source);
+        const selected=new Set<Atom>(),passed=new Set<Atom>();this.narrowedReads.set(target,source);this.narrowedTargets.set(target,{source,guards});
         let selectedNames="";
         this.rule([source,...guards.map(guard=>guard.callee)],()=>{
             // A predicate call's outcome narrows only while its callee is
@@ -16872,6 +16879,16 @@ class SourceValueFlow {
             for(const fallback of this.keyLayoutFallbacks)if(fallback())changed=true;
             if(changed)continue;
             if(!this.keysClosed){this.keysClosed=true;if(this.pendingKeyRules.size){for(const rule of this.pendingKeyRules)this.schedule(rule);continue;}}
+            // A narrowed value whose input has values, every one of which its
+            // decided types (and predicate calls) reject, is read only on a
+            // path that never runs: it completes no value, as a narrowed node
+            // read does (sealSourceValue). Left empty, the reads it reaches
+            // (a callee's formal through `compare(a, b)` under `test(a)`)
+            // would be sealed as unknown values, and calling them would run
+            // unknown code at every call site they reach.
+            for(const [target,{source,guards}]of this.narrowedTargets)
+                if(!target.values.nonempty&&source.values.nonempty&&guards.every(guard=>guard.callee.values.nonempty&&!guard.callee.values.has(this.pendingSource))){this.publish(target,this.abrupt);changed=true;}
+            if(changed)continue;
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell,false,true)||changed;
             if(changed)continue;
             for(const [node,cell]of this.cells)changed=this.sealSourceValue(node,cell)||changed;
