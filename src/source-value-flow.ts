@@ -1915,7 +1915,13 @@ class SourceValueFlow {
     private readonly ownerCreations=new WeakMap<ObjectOwner,ts.Node>();
     private readonly thisBindings=new Map<ts.Node,Cell>();
     private proxyCreated=false;
-    private readonly pendingProxyMethods:{objects:Cell;traps:readonly string[];context:ts.Node;chain:boolean}[]=[];
+    private readonly pendingProxyMethods:{objects:Cell;traps:readonly string[];context:ts.Node;chain:boolean;descriptor:Cell|undefined}[]=[];
+    /** FromPropertyDescriptor's object for each ToPropertyDescriptor record
+     * (`fromPropertyDescriptor`). */
+    private readonly descriptorObjects=new WeakMap<SourceDescriptorRecord,Cell>();
+    /** The Reflect.set calls whose target's unrepresented values install the
+     * receiver's Proxy internal methods. */
+    private readonly setReceiverTargets=new WeakMap<ts.Node,Set<string>>();
     private readonly proxyInternalCalls=new Map<ts.Node,Set<string>>();
     private readonly proxyTrapCalls=new Map<ts.Node,Map<string,Cell>>();
     private readonly arrayLengthWrites=new WeakMap<ObjectOwner,Map<string,Cell>>();
@@ -5811,16 +5817,18 @@ class SourceValueFlow {
             this.rule([source],()=>{for(const value of source.values)if(value!==this.primitive(undefined))this.publish(target,value);});}
         return callee;
     }
-    private writeProperty(base: Cell, key: SourcePropertyKey | null, value: Cell, unknownGlobal = true, mode: "set"|"define"|"delete" = "set", context?: ts.Node, receiver = base,keys?:Cell,origins?:Cell): void {
+    private writeProperty(base: Cell, key: SourcePropertyKey | null, value: Cell, unknownGlobal = true, mode: "set"|"define"|"delete" = "set", context?: ts.Node, receiver = base,keys?:Cell,origins?:Cell,descriptor?:Cell): void {
         // `origins`: the execution origins of an opaque mutation that only
         // some invocations perform (an opaque call's), rather than every
-        // invocation of the enclosing function.
+        // invocation of the enclosing function. `descriptor`: the object a
+        // definition passes a Proxy's defineProperty trap, when the caller
+        // knows its Desc (`fromPropertyDescriptor`).
         const handler=context?this.exceptionHandlers.get(context):undefined;
         if(handler)this.publish(handler,this.nativeException(context!));
-        const signature=base.id+":"+this.keyIdentity(key)+":"+value.id+":"+unknownGlobal+":"+mode+":"+(context?this.cell(context).id:"none")+":"+receiver.id+":"+keys?.id+":"+origins?.id;
+        const signature=base.id+":"+this.keyIdentity(key)+":"+value.id+":"+unknownGlobal+":"+mode+":"+(context?this.cell(context).id:"none")+":"+receiver.id+":"+keys?.id+":"+origins?.id+":"+descriptor?.id;
         if(this.propertyWrites.has(signature))return;
         this.propertyWrites.add(signature);
-        if(context&&mode!=="set")this.proxyInternalMethod(base,[mode==="delete"?"deleteProperty":"defineProperty"],context);
+        if(context&&mode!=="set")this.proxyInternalMethod(base,[mode==="delete"?"deleteProperty":"defineProperty"],context,false,mode==="define"?descriptor:undefined);
         if(mode==="set"&&context){
             const primitives=this.newCell();let opened=false;
             this.rule([base],()=>{
@@ -7450,7 +7458,7 @@ class SourceValueFlow {
                     // aliased objects' members change with native origins.
                     else if(this.isNativeValue(atom)){
                         this.publish(nativeBase,atom);
-                        this.writeProperty(nativeBase,name,accessorValues,true,"define",context,nativeBase,unknownKeys);
+                        this.writeProperty(nativeBase,name,accessorValues,true,"define",context,nativeBase,unknownKeys,undefined,this.fromPropertyDescriptor(converted,context));
                         this.copy(this.nativeOrigins(this.executionOrigins(context)),this.nativeAliasMutation);
                     }
                     // An object unknown code holds runs its own
@@ -7467,7 +7475,7 @@ class SourceValueFlow {
                     }
                     else if(atom.tag!=="abrupt"&&atom.tag!=="pending-source"){const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context!));}
                 }}
-                if(data&&getter.values.nonempty&&setter.values.nonempty)this.writeProperty(base,name,value,true,"define",context,base,unknownKeys);
+                if(data&&getter.values.nonempty&&setter.values.nonempty)this.writeProperty(base,name,value,true,"define",context,base,unknownKeys,undefined,this.fromPropertyDescriptor(converted,context));
             }
         });
     }
@@ -7526,9 +7534,9 @@ class SourceValueFlow {
      * follows each reached object's prototype, as [[HasProperty]], a for-in
      * walk and the natives that read through the chain do. Until a Proxy
      * exists nothing is installed. */
-    private proxyInternalMethod(objects:Cell,traps:readonly string[],context:ts.Node,chain=false):void {
-        if(!this.proxyCreated){this.pendingProxyMethods.push({objects,traps,context,chain});return;}
-        this.installProxyInternalMethod(objects,traps,context,chain);
+    private proxyInternalMethod(objects:Cell,traps:readonly string[],context:ts.Node,chain=false,descriptor?:Cell):void {
+        if(!this.proxyCreated){this.pendingProxyMethods.push({objects,traps,context,chain,descriptor});return;}
+        this.installProxyInternalMethod(objects,traps,context,chain,descriptor);
     }
     /** Invoke `handler[trap]` (when it is neither undefined nor null) with
      * the target and unknown operands, or with a property store's own
@@ -7542,10 +7550,10 @@ class SourceValueFlow {
         return this.proxyTrapKeyCell;
     }
     private proxyTrapKeyCell:Cell|undefined;
-    private proxyTrapCall(owner:ObjectOwner,trap:string,context:ts.Node,store?:ProxyStoreOperands):Cell {
+    private proxyTrapCall(owner:ObjectOwner,trap:string,context:ts.Node,store?:ProxyStoreOperands,descriptor?:Cell):Cell {
         const proxy=owner.proxy!;
         let calls=this.proxyTrapCalls.get(context);if(!calls){calls=new Map();this.proxyTrapCalls.set(context,calls);}
-        const key=owner.shape.id+":"+trap+(store?":"+store.key.id+":"+(store.value?store.value.id:"-")+":"+store.receiver.id:""),prior=calls.get(key);if(prior)return prior;
+        const key=owner.shape.id+":"+trap+(store?":"+store.key.id+":"+(store.value?store.value.id:"-")+":"+store.receiver.id:"")+(descriptor&&trap==="defineProperty"?":d"+descriptor.id:""),prior=calls.get(key);if(prior)return prior;
         const method=this.property(proxy.handler,trap,context),callee=this.newCell(),operand=this.newCell();calls.set(key,method);
         this.rule([method],()=>{for(const atom of method.values)if(atom!==this.primitive(undefined)&&atom!==this.primitive(null))this.publish(callee,atom);});
         this.publish(operand,this.nativeUnknown);
@@ -7555,7 +7563,7 @@ class SourceValueFlow {
         else if(store&&trap==="getOwnPropertyDescriptor")operands.push({cell:store.key,spread:false});
         // Every trap taking a property key receives one (ES2026 10.5.5-10.5.10:
         // P is a String or a Symbol), never an object to convert.
-        else for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:trap==="defineProperty"&&index===1?this.proxyTrapDescriptor(context):index===0&&PROXY_KEY_TRAPS.has(trap)?this.proxyTrapKey():operand,spread:false});
+        else for(let index=0;index<(PROXY_TRAP_OPERANDS.get(trap)??0);index++)operands.push({cell:trap==="defineProperty"&&index===1?descriptor??this.proxyTrapDescriptor(context):index===0&&PROXY_KEY_TRAPS.has(trap)?this.proxyTrapKey():operand,spread:false});
         const returned=this.newCell();this.proxyTrapResults.set(method,returned);
         this.invoke(context,callee,proxy.handler,operands,returned);
         return method;
@@ -7574,6 +7582,24 @@ class SourceValueFlow {
         for(const name of stored?["value"]:["value","get","set"])this.defineField(owner,name,value,true);
         for(const attribute of ["writable","enumerable","configurable"])this.defineField(owner,attribute,flag,true);
         for(const name of ["value","writable","get","set","enumerable","configurable"])this.publish(this.presence(owner,name),this.primitive(false));
+        this.publish(object,{tag:"object",owner});return object;
+    }
+    /** FromPropertyDescriptor(Desc) (ES2026 6.2.6.4) of a Desc that
+     * ToPropertyDescriptor read (`propertyDescriptor`), not completed: a fresh
+     * ordinary object defining exactly the fields Desc may have, each with
+     * Desc's value, and absent where Desc may lack it. A Proxy's
+     * [[DefineOwnProperty]] passes it to the defineProperty trap (10.5.6 step
+     * 8) when Reflect.defineProperty or Object.defineProperty defines Desc. */
+    private fromPropertyDescriptor(converted:SourceDescriptorRecord,context:ts.Node):Cell {
+        const prior=this.descriptorObjects.get(converted);if(prior)return prior;
+        const owner=this.descriptorOwner(context,DESCRIPTOR_KEY_ORDER),object=this.newCell();this.descriptorObjects.set(converted,object);
+        for(const field of DESCRIPTOR_KEY_ORDER){
+            const {present,value}=converted.fields.get(field)!;let defined=false,absent=false;
+            this.rule([present],()=>{
+                if(!defined&&present.values.has(this.primitive(true))){defined=true;this.defineField(owner,field,value,true);}
+                if(!absent&&present.values.has(this.primitive(false))){absent=true;this.publish(this.presence(owner,field),this.primitive(false));}
+            });
+        }
         this.publish(object,{tag:"object",owner});return object;
     }
     /** Object.getOwnPropertyDescriptor of a Proxy for one key: its
@@ -7630,8 +7656,8 @@ class SourceValueFlow {
      * absent trap (undefined or null) forwards that internal method, a
      * present one has its result checked (PROXY_INVARIANT_TRAPS), and a trap
      * the analysis cannot see may do either. */
-    private proxyTargetMethods(owner:ObjectOwner,traps:readonly string[],context:ts.Node,chain:boolean,store?:ProxyStoreOperands):void {
-        const proxy=owner.proxy!,methods=traps.map(trap=>[trap,this.proxyTrapCall(owner,trap,context,store)] as const),selected=new Set<string>();
+    private proxyTargetMethods(owner:ObjectOwner,traps:readonly string[],context:ts.Node,chain:boolean,store?:ProxyStoreOperands,descriptor?:Cell):void {
+        const proxy=owner.proxy!,methods=traps.map(trap=>[trap,this.proxyTrapCall(owner,trap,context,store,descriptor)] as const),selected=new Set<string>();
         this.rule(methods.map(([,method])=>method),()=>{
             const before=selected.size;
             for(const [trap,method] of methods)for(const atom of method.values){
@@ -7639,12 +7665,12 @@ class SourceValueFlow {
                 if(!present)selected.add(trap);
                 if(!absent)for(const check of PROXY_INVARIANT_TRAPS)selected.add(check);
             }
-            if(selected.size!==before)this.installProxyInternalMethod(proxy.target,PROXY_TRAPS.filter(trap=>selected.has(trap)),context,chain);
+            if(selected.size!==before)this.installProxyInternalMethod(proxy.target,PROXY_TRAPS.filter(trap=>selected.has(trap)),context,chain,descriptor);
         });
     }
-    private installProxyInternalMethod(objects:Cell,traps:readonly string[],context:ts.Node,chain:boolean):void {
+    private installProxyInternalMethod(objects:Cell,traps:readonly string[],context:ts.Node,chain:boolean,descriptor?:Cell):void {
         let calls=this.proxyInternalCalls.get(context);if(!calls){calls=new Set();this.proxyInternalCalls.set(context,calls);}
-        const key=objects.id+":"+traps.join(",")+":"+chain;if(calls.has(key))return;calls.add(key);
+        const key=objects.id+":"+traps.join(",")+":"+chain+(descriptor?":"+descriptor.id:"");if(calls.has(key))return;calls.add(key);
         const owners=new Set<ObjectOwner>(),inputs=new Set<Cell>([objects]);
         let rule!:Rule;
         rule=this.rule([objects],()=>{
@@ -7654,7 +7680,7 @@ class SourceValueFlow {
                 for(const atom of input.values){
                     const owner=this.ordinaryOwner(atom);if(!owner||owners.has(owner))continue;owners.add(owner);
                     const next:Cell[]=[];
-                    if(owner.proxy)this.proxyTargetMethods(owner,traps,context,chain);
+                    if(owner.proxy)this.proxyTargetMethods(owner,traps,context,chain,undefined,descriptor);
                     else if(chain&&owner.prototype)next.push(owner.prototype);
                     for(const cell of next)if(!inputs.has(cell)){inputs.add(cell);this.watch(rule,cell);pending.push(cell);}
                 }
@@ -7707,7 +7733,7 @@ class SourceValueFlow {
             return owner;
         });
         calls.set(key,result);
-        if(!this.proxyCreated){this.proxyCreated=true;for(const pending of this.pendingProxyMethods.splice(0))this.installProxyInternalMethod(pending.objects,pending.traps,pending.context,pending.chain);}
+        if(!this.proxyCreated){this.proxyCreated=true;for(const pending of this.pendingProxyMethods.splice(0))this.installProxyInternalMethod(pending.objects,pending.traps,pending.context,pending.chain,pending.descriptor);}
         this.returnTransforms.set(result,{kind:"allocation",inputs:[target,handler],evaluate:inputs=>this.proxyCreate(inputs[0]!,inputs[1]!,context,revocable)});
         const fail=()=>{this.publish(result,this.abrupt);const caught=this.exceptionHandlers.get(context);if(caught)this.publish(caught,this.nativeException(context,"TypeError"));};
         const operands=[target,handler].map(input=>{
@@ -14752,15 +14778,43 @@ class SourceValueFlow {
                     // only checks that its operands are Objects.
                     if(atom.tag==="operation"&&!PROXY_FORWARDING_OPERATIONS.has(atom.operation)||atom.tag==="builtin"&&atom.name!=="Proxy"){
                         const exact=NATIVE_PROXY_INTERNAL_METHODS.get(atom.tag==="operation"?atom.operation:"builtin:"+atom.name)??(atom.tag==="operation"?TYPED_ARRAY_PROXY_INTERNAL_METHODS.get(atom.operation):undefined);
+                        // Reflect.defineProperty and Object.defineProperty pass a
+                        // Proxy's defineProperty trap FromPropertyDescriptor of
+                        // the Desc their attributes argument gives (ES2026 10.5.6
+                        // step 8).
+                        const attributes=atom.tag==="operation"&&(atom.operation==="define-property"||atom.operation==="reflect-define-property")?invocation.args?invocation.args[2]:invocation.sequence?this.argumentPosition(invocation.sequence,2):undefined:undefined;
+                        const defined=attributes?this.fromPropertyDescriptor(this.propertyDescriptor(attributes,node),node):undefined;
                         if(exact)for(const {operand,traps,chain} of exact){
                             const input=operand==="receiver"?invocation.receiver:invocation.args?invocation.args[operand]:invocation.sequence?this.argumentPosition(invocation.sequence,operand):undefined;
-                            if(input)this.proxyInternalMethod(input,traps,node,chain);
+                            if(input)this.proxyInternalMethod(input,traps,node,chain,traps.includes("defineProperty")?defined:undefined);
                         }
                         else for(const input of [invocation.receiver,...(invocation.args??(invocation.sequence?[this.allArgumentValues(invocation.sequence)]:[]))])this.proxyInternalMethod(input,PROXY_TRAPS,node,true);
                     }
-                    if(atom.tag==="operation"&&atom.operation==="set-property"){
-                        const setReceiver=invocation.args?invocation.args[3]:invocation.sequence?this.allArgumentValues(invocation.sequence):undefined;
-                        if(setReceiver)this.proxyInternalMethod(setReceiver,["getOwnPropertyDescriptor","defineProperty"],node);
+                    // Reflect.set's [[Set]] of a target the store model represents
+                    // reaches a Proxy receiver with its own operands
+                    // (writeComputedProperty: OrdinarySetWithOwnDescriptor,
+                    // ES2026 10.1.9.2 steps 2.c-e). A native value's [[Set]] is
+                    // that same algorithm, so the receiver's defineProperty trap
+                    // gets a data descriptor holding the stored value
+                    // (`proxyTrapDescriptor`); an object unknown code made may
+                    // pass the receiver anything.
+                    const setReceiver=atom.tag==="operation"&&atom.operation==="set-property"?invocation.args?invocation.args[3]:invocation.sequence?this.allArgumentValues(invocation.sequence):undefined:undefined;
+                    const setTarget=setReceiver?invocation.args?invocation.args[0]:invocation.sequence?this.argumentPosition(invocation.sequence,0):undefined:undefined;
+                    let setCalls=this.setReceiverTargets.get(node);if(setReceiver&&!setCalls){setCalls=new Set();this.setReceiverTargets.set(node,setCalls);}
+                    const setCall=setReceiver?setReceiver.id+":"+(setTarget?setTarget.id:"-"):"";
+                    if(setReceiver&&setCalls&&!setCalls.has(setCall)){
+                        setCalls.add(setCall);const target=setTarget;
+                        if(!target)this.proxyInternalMethod(setReceiver,["getOwnPropertyDescriptor","defineProperty"],node);
+                        else {
+                            let stored:Cell|undefined=invocation.args?invocation.args[2]:invocation.sequence?this.argumentPosition(invocation.sequence,2):undefined;
+                            if(!stored){stored=this.newCell();this.publish(stored,this.primitive(undefined));}
+                            let native=false,opaque=false;const value=stored;
+                            this.rule([target],()=>{for(const candidate of target.values){
+                                if(candidate.tag!=="unknown"&&candidate.tag!=="opaque-object")continue;
+                                if(this.isNativeValue(candidate)){if(!native){native=true;this.proxyInternalMethod(setReceiver,["getOwnPropertyDescriptor","defineProperty"],node,false,this.proxyTrapDescriptor(node,value));}}
+                                else if(!opaque){opaque=true;this.proxyInternalMethod(setReceiver,["getOwnPropertyDescriptor","defineProperty"],node);}
+                            }});
+                        }
                     }
                     // Iterator.from's wrapper calls its [[Iterated]] record. An
                     // unrepresented receiver keeps the opaque path below.
