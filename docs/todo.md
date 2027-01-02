@@ -1707,3 +1707,7 @@ Predicate-narrowed calls and iterator results (2027-01-02): a value narrowed by 
 - staging/sm/Reflect/construct.js is still unsupported: its second solve reaches the 8,000,000-cell limit after 80 M steps and about 1,440 s, with a 114 GB peak.
 - staging/sm/Reflect/set.js and TypedArray/of.js are still unsupported. Their rerun beside construct stopped on the free-memory floor at about 5 M steps, so they need a measurement on their own.
 - staging/sm/Array/species.js is still unsupported at the funcName eval (lines 160 and 161).
+
+Native iterator results (2027-01-02): %RegExpStringIteratorPrototype%.next and an Iterator Helper's next and return now return ordinary `{value, done}` objects, which closes the first open item of "Predicate-narrowed calls and iterator results" above (see CHANGELOG). Open:
+- %WrapForValidIteratorPrototype%.next (Iterator.from's wrapper) still returns an unmodelled native value, instead of the object the underlying `next` returns.
+- Measured alone (no other run beside them) after eec2de744: staging/sm/Reflect/set.js and TypedArray/of.js both time out at 30 minutes in both modes, with peaks of 105 GB and 116 GB. This replaces the earlier note that their result under parallel load needed a solo measurement. Their cost is in the analysis itself.

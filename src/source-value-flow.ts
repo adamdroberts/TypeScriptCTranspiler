@@ -1019,6 +1019,14 @@ const CAPTURE_COMPOSITION_BOUND = 8;
 /** CreateIterResultObject (ES2026 7.4.14): OrdinaryObjectCreate(%Object.prototype%),
  * then CreateDataPropertyOrThrow of "value" and of "done", in that order. */
 const ITERATOR_RESULT_KEYS:readonly SourcePropertyKey[]=["value","done"];
+/** The natives whose every normal completion is a fresh object
+ * CreateIterResultObject makes (ES2026 7.4.14): %StringIteratorPrototype%.next
+ * (22.1.5.1.1), %RegExpStringIteratorPrototype%.next (22.2.9.2.1) and
+ * %IteratorHelperPrototype%.next and .return (27.1.2.1.1-2), all of which
+ * resume a built-in generator closure; a receiver without its internal slots
+ * is a TypeError. %WrapForValidIteratorPrototype%.next returns whatever the
+ * underlying next returns, so it is not one of them. */
+const NATIVE_ITERATOR_RESULT_OPERATIONS:ReadonlySet<string>=new Set(["string-iterator-next","regexp-string-iterator-next","iterator-helper-next","iterator-helper-return"]);
 /** A typeof refinement in the split form (null apart from "object") that
  * selects no null. */
 const SPLIT_WITHOUT_NULL = "split:no-null";
@@ -1527,6 +1535,9 @@ class SourceValueFlow {
     private stringIteratorPrototypeCell:Cell|undefined;
     private iteratorHelperPrototypeCell:Cell|undefined;
     private readonly iteratorHelperObjects=new Map<ts.Node,Cell>();
+    /** The result object of each NATIVE_ITERATOR_RESULT_OPERATIONS native
+     * called at a node with a receiver the model does not represent. */
+    private readonly nativeIteratorResults=new Map<ts.Node,Map<string,Cell>>();
     private readonly stringIterators=new Map<ts.Node,Cell>();
     private readonly wrappedIteratorSteps=new Map<ts.Node,Map<"next"|"return",Cell>>();
     private readonly wrappedIterators=new Map<ts.Node,Cell>();
@@ -9680,6 +9691,26 @@ class SourceValueFlow {
         this.invoke(context,callee,target,[],returned);this.copy(returned,result);
         return result;
     }
+    /** CreateIterResultObject's object (ES2026 7.4.14) that `operation`, one
+     * of NATIVE_ITERATOR_RESULT_OPERATIONS, returns at `context`: a fresh
+     * ordinary object defining "value" then "done". Its value is a code
+     * point string or undefined for a String Iterator, undefined for a
+     * helper's return, and otherwise what the native computed from its
+     * receiver and the callables that escaped there (a match, a callback's
+     * result, an underlying iterator's value); its done is a boolean (true
+     * for a helper's return). */
+    private nativeIteratorResult(context:ts.Node,operation:string):Cell {
+        let byOperation=this.nativeIteratorResults.get(context);if(!byOperation){byOperation=new Map();this.nativeIteratorResults.set(context,byOperation);}
+        const prior=byOperation.get(operation);if(prior)return prior;
+        const record=this.newCell(),fields=this.descriptorOwner(context,ITERATOR_RESULT_KEYS),value=this.newCell();byOperation.set(operation,record);
+        if(operation==="string-iterator-next")this.publish(value,this.unknownString);
+        if(operation==="string-iterator-next"||operation==="iterator-helper-return")this.publish(value,this.primitive(undefined));
+        else this.publish(value,this.nativeUnknown);
+        this.defineField(fields,"value",value);
+        if(operation==="iterator-helper-return"){const done=this.newCell();this.publish(done,this.primitive(true));this.defineField(fields,"done",done);}
+        else this.defineBooleanField(fields,"done");
+        this.publish(record,{tag:"object",owner:fields});return record;
+    }
     /** CreateRegExpStringIterator's object at one @@matchAll site; its
      * [[IteratingRegExp]] is internal, so it has no own properties. */
     private regexpStringIterator(context:ts.Node):Cell {
@@ -14886,6 +14917,7 @@ class SourceValueFlow {
                         else if(atom.tag==="operation"&&!proxy&&!invocation.construct&&TYPED_ARRAY_ITERATION_METHODS.some(name=>atom.operation===`native-typed-array:${name}`))
                             this.copy(this.arrayIterator(invocation.receiver,node,atom.operation.slice("native-typed-array:".length) as "keys"|"values"|"entries"),result!);
                         else if(typedSpecies){}
+                        else if(atom.tag==="operation"&&!proxy&&!invocation.construct&&NATIVE_ITERATOR_RESULT_OPERATIONS.has(atom.operation))this.copy(this.nativeIteratorResult(node,atom.operation),result!);
                         else if(directCallees)this.publish(result!,this.nativeUnknown);
                         // Unknown code runs only in the invocations whose own
                         // callee is unknown: an opaque call inside a function

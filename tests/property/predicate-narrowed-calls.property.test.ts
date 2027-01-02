@@ -22,6 +22,8 @@ import {sourceEvaluationInvocations} from '../../src/source-value-flow';
  * Iterator result objects are ordinary (CreateIterResultObject, ES2026
  * 7.4.14: OrdinaryObjectCreate(%Object.prototype%), then "value" and "done"
  * as enumerable data properties): a for-in over one lists value and done.
+ * That includes the results of %RegExpStringIteratorPrototype%.next and of
+ * an Iterator Helper's next and return, whose "value" the native computes.
  *
  * Generated programs cross the compared operands (primitives, undefined,
  * null, literals, arrays, and the iterator results a String, Array, Map and
@@ -91,7 +93,8 @@ test('a comparison whose predicates reject an operand never calls the guarded co
 
 test('a for-in over an iterator result lists value and done',()=>{
  const results=['"x"[Symbol.iterator]().next()','"x"[Symbol.iterator]().next().value&&""[Symbol.iterator]().next()','[1].values().next()','new Map([[1,2]]).keys().next()','new Set([1]).values().next()',
-  '(function*(){yield 1;})().next()','Iterator.from({next(){return {done:true,value:1};}}).return()'];
+  '(function*(){yield 1;})().next()','Iterator.from({next(){return {done:true,value:1};}}).return()',
+  '"ab".matchAll(/a/g).next()','[1].values().map(v=>v).next()','[1,2].values().filter(v=>v>1).take(1).next()','[1].values().drop(0).return()'];
  check(results.map(result=>`for(const k in ${result})eval(k+";");`));
 },600_000);
 
