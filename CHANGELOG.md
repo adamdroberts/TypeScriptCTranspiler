@@ -1,3 +1,18 @@
+- Source-value analysis (ES2026 10.4.1 bound function exotic objects; 10.4.1.2 [[Construct]]; 20.2.3.2 Function.prototype.bind): **soundness, precision and termination.**
+  - **Soundness: the newTarget swap.** A bound function's [[Construct]] now replaces a newTarget that is the bound function itself with the bound target (step 5), in `boundNewTarget`. Before, `Reflect.construct(g, args)` and `Reflect.construct(g, args, g)` kept `g` as newTarget. Inside the target, `new.target` was then the bound function. GetPrototypeFromConstructor read the bound function's absent "prototype", so the instance's prototype was proposed as %Object.prototype% and never as the target's "prototype". A program observing either got no proposal for what it actually sees.
+  - **Precision: ordinary property methods.** A bound function now has the ordinary property algorithm. Its "length" and "name" are non-enumerable (SetFunctionLength, SetFunctionName), so for-in and Object.keys list only the keys the program defines, as for an ordinary function. Before, its keys were unknown.
+  - **Effect on the Test262 harness.** `assert.deepEqual` of instances holding a bound function walked the whole built-in Realm: the unknown keys fed `compareStructuralEquality`'s `a[key]` recursion. The class section of staging/sm/Reflect/construct.js now converges in 1.7 s, where before it did not converge in 300 s.
+
+  New test: tests/property/bound-function-object binds a function, a class or a derived class through zero, one or two binds, plus one 16-deep chain. It constructs each with `new`, Reflect.construct with and without a newTarget, and a subclass of the bound function. The test then checks two things:
+  - Each program evaluates new.target's tag and the instance prototype's tag, and those must equal Node 26's exactly.
+  - for-in and Object.keys listings of a bound function must include Node's and equal those of an ordinary function with the same program keys.
+
+  Both failed on the previous commit.
+
+  Verification:
+  - `bun run build` and `bun run compliance:matrix` pass.
+  - A sweep of 684 property tests over this change and the @@species fix before it showed no new failures against the baseline. eval-source-family, which is sensitive to load, failed in the sweep and passed when rerun alone.
+
 - Source-value analysis (ES2026 23.1.2.5, 23.2.2.4, 24.1.2.3, 24.2.3.2, 25.1.5.3, 25.2.4.2, 27.2.4.9, 22.2.5.2; 10.4.2.3 ArraySpeciesCreate): **precision and termination.** @@species is now a known absence on the ECMA-262 builtins that own no species getter.
   - **The rule.** `SPECIESLESS_BUILTINS` lists the ECMA-262 constructors, global functions and namespace objects of the Realm's global bindings that own no @@species: Object, Function, String, Number, Boolean, BigInt, Symbol, Proxy, Date, DataView, Iterator, WeakMap, WeakSet, WeakRef, FinalizationRegistry, the Error constructors, Math, JSON, Reflect, Atomics and the global functions. A [[Get]] of @@species on one of them publishes no native value. The read continues on the builtin's [[Prototype]], where only a program's definition answers. Before, only Object had this rule.
   - **What happened before.** A builtin that is not closed (its own keys are not all represented) answered every unlisted key with an unknown native value. ArraySpeciesCreate, when an Array's "constructor" was such a builtin (String, say), read its @@species as that unknown value and constructed it. The unknown constructor could then reach every object passed to a native.

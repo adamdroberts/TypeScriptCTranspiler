@@ -14714,6 +14714,22 @@ class SourceValueFlow {
             });
         });
     }
+    /** A bound function's [[Construct]] (ES2026 10.4.1.2 step 5) replaces
+     * a newTarget that is the bound function itself with its target; any
+     * other newTarget (a subclass, an explicit Reflect.construct argument)
+     * passes through. One cell per newTarget cell and bound function. */
+    private readonly boundNewTargets=new Map<Cell,Map<Atom,Cell>>();
+    private boundNewTarget(newTarget:Cell,bound:Extract<Atom,{tag:"bound"}>):Cell {
+        let byBound=this.boundNewTargets.get(newTarget);if(!byBound){byBound=new Map();this.boundNewTargets.set(newTarget,byBound);}
+        let result=byBound.get(bound);if(result)return result;
+        const cell=this.newCell();result=cell;byBound.set(bound,cell);
+        let replaced=false;
+        this.rule([newTarget],()=>{for(const atom of newTarget.values){
+            if(atom!==bound){this.publish(cell,atom);continue;}
+            if(!replaced){replaced=true;this.copy(bound.target,cell);}
+        }});
+        return cell;
+    }
     /** `site`: a context call's replay is recorded at the call site of the
      * one invocation whose context it replays (see replayContextCalls). */
     private invoke(node: ts.Node, callee: Cell, receiver: Cell, parts: readonly ListPart[], result: Cell, construct = false, direct = false, site?: ts.Node, newTarget?: Cell): void {
@@ -15351,7 +15367,8 @@ class SourceValueFlow {
                         const boundPath = new Set(invocation.boundPath); boundPath.add(atom);
                         worklist.push({ ...invocation, target: atom.target, args: argv && atom.prefix ? [...atom.prefix, ...argv] : null, direct: false,
                             sequence: invocation.sequence && atom.prefix ? this.transformArguments(invocation.sequence, {prefix: atom.prefix}) : null,
-                            receiver: invocation.construct ? invocation.receiver : atom.receiver, boundPath }); continue;
+                            receiver: invocation.construct ? invocation.receiver : atom.receiver, boundPath,
+                            ...(invocation.construct&&invocation.newTarget?{newTarget:this.boundNewTarget(invocation.newTarget,atom)}:{}) }); continue;
                     }
                     if(atom.tag==="operation"&&atom.operation.startsWith("atomics-member:")) {
                         const descriptor=runtimeAtomicsMethods.get(atom.operation.slice("atomics-member:".length))!,operation=descriptor.operation,handler=this.exceptionHandlers.get(node);
@@ -16404,12 +16421,18 @@ class SourceValueFlow {
                             if(!target.callable.values.nonempty)continue;
                             let value = boundValues.get(signature);
                             if (!value) {
+                                // A bound function exotic object (ES2026 10.4.1) has the
+                                // ordinary internal methods but [[Call]] and [[Construct]]:
+                                // its own properties are its non-enumerable "length" and
+                                // "name" (SetFunctionLength, SetFunctionName) and what a
+                                // program defines.
                                 const fields: ObjectOwner = {fields:new Map(),accessors:new Map(),shape:this.newCell(),prototype:this.newCell()};
+                                this.markPropertyAlgorithm(fields,"ordinary");
                                 this.copy(this.opaqueMutation,fields.shape);
                                 value = { tag: "bound", target: target.callable, receiver: argv?.[0] ?? this.empty, prefix: argv?.slice(1) ?? null, fields }; boundValues.set(signature, value);
                                 const length=this.property(target.callable,"length",node,true),boundLength=this.newCell();
                                 const name = this.property(target.callable, "name", node), boundName = this.newCell();
-                                this.defineField(fields, "name", boundName);
+                                this.defineField(fields, "name", boundName, false);
                                 const primitiveName = this.newCell();
                                 const derivedName: Atom = {tag:"text-operation",operation:"bound-name",parts:[primitiveName]};
                                 this.rule([name], () => {
@@ -16426,7 +16449,7 @@ class SourceValueFlow {
                                         else if (spelling.tag !== "pending-source" && spelling.tag !== "abrupt") this.publish(boundName, this.primitive("bound "));
                                     }
                                 });
-                                this.defineField(fields,"length",boundLength);
+                                this.defineField(fields,"length",boundLength,false);
                                 let lengthRule!:Rule;
                                 lengthRule=this.rule([length],()=>{
                                     if(!length.values.nonempty)return;

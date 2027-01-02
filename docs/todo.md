@@ -1735,3 +1735,7 @@ Species absence (2027-01-02): a [[Get]] of @@species on an ECMA-262 builtin that
 - Other symbol-keyed reads on builtins that are not closed (@@toStringTag, @@iterator) still answer with an unknown native value. Each such constructor's full own-key list (closedOwn) would settle every key at once.
 - `Array.isArray` of a `map` result is not exact even for a plain Array receiver: the proposals add the not-an-Array branch.
 - A species constructor a program defines with Object.defineProperty still leaves the pre-definition branch and a throw branch in the proposals.
+
+Bound function objects (2027-01-02): a bound function's [[Construct]] swaps its own newTarget for its target, and its property methods are ordinary with non-enumerable length and name. Open:
+- staging/sm/Reflect/construct.js's cross-realm section (`var local = {here: this}` compared with assert.deepEqual) converges but takes 384 s and 57 GB. The structural comparison and `format` walk every own property of the global object and, through them, the built-in Realm.
+- The Promise.prototype.finally wrappers (`promise-finally-forward`) are "bound" atoms whose owners are not marked ordinary.
