@@ -1097,6 +1097,16 @@ const CAPTURE_ORIGIN_BOUND = 32;
  * %TypedArray% owns its own (23.2.2.4) and the concrete TypedArray
  * constructors inherit it. */
 const SPECIES_CONSTRUCTORS: ReadonlySet<string> = new Set(["Array","Map","Set","ArrayBuffer","SharedArrayBuffer","Promise","RegExp"]);
+/** The ECMA-262 constructors, global functions and namespace objects of the
+ * Realm's global bindings that own no @@species: ES2026 gives a
+ * `get [%Symbol.species%]` only to Array, %TypedArray%, Map, Set,
+ * ArrayBuffer, SharedArrayBuffer, Promise and RegExp. Their [[Get]] of
+ * @@species continues on their [[Prototype]], where only a program's
+ * definition answers. A host binding is not listed: what it owns is not
+ * ECMA-262's to decide. */
+const SPECIESLESS_BUILTINS: ReadonlySet<string> = new Set(["Object","Function","String","Number","Boolean","BigInt","Symbol","Proxy","Date","DataView","Iterator",
+    "WeakMap","WeakSet","WeakRef","FinalizationRegistry","Error","TypeError","RangeError","SyntaxError","ReferenceError","EvalError","URIError","AggregateError","SuppressedError",
+    "Math","JSON","Reflect","Atomics","eval","parseFloat","parseInt","isFinite","isNaN","encodeURI","encodeURIComponent","decodeURI","decodeURIComponent","escape","unescape"]);
 /** Operand combinations one text operation's value proof may enumerate. Each
  * combination is evaluated and its result interned, so a JSON text, join or
  * concatenation over many independent choices (24 two-way properties already
@@ -12526,7 +12536,7 @@ class SourceValueFlow {
             // `length` and `name` (sec-ecmascript-standard-built-in-objects),
             // so every other key is a known absence on it.
             const plainFunction=current.tag==="builtin"&&(runtimeGlobalBindings.get(current.name)?.kind==="function"||runtimeObjectPrototypeDescriptors.has(current.name)&&current.normalResult!=="not-callable");
-            const representedAbsence=current.tag==="builtin"&&(current.name==="Object"&&key===this.wellKnownSymbols.get("species")&&!runtimeObjectConstructorOwnKeys.has(key)||current.normalResult!=="not-callable"&&key===this.wellKnownSymbols.get("hasInstance")||
+            const representedAbsence=current.tag==="builtin"&&(key===this.wellKnownSymbols.get("species")&&SPECIESLESS_BUILTINS.has(current.name)||current.normalResult!=="not-callable"&&key===this.wellKnownSymbols.get("hasInstance")||
                 key===this.wellKnownSymbols.get("toPrimitive")&&runtimeGlobalBindings.has(current.name)||
                 // No built-in function or constructor owns or inherits a
                 // toJSON (SerializeJSONProperty reads it before treating a

@@ -1730,3 +1730,8 @@ Derived ordinary instances (2027-01-02): a derived instance over program constru
 - staging/sm/Reflect/construct.js still does not converge. Its remaining reduction, `class Base { constructor(...a) { this.args = a; } } class Derived extends Base { constructor() { super(7); } }` with `assert.deepEqual.format(new Derived())`, spends most of its steps re-running per-value property-read rules (`property`'s `baseValues` rules) at the harness's `lazyResult\`...\`(String, join)` call. Primitive bases are read with about 40 numeric keys and "args", each about 5,000 times. The default-constructor form converges.
 - An explicit `super()` still allocates the base's object at the SuperCall beside the derived construction's own object, so each derived instance is two abstract objects.
 - Listing the keys of any object (even `{f0: 0}`) still adds an absent element (undefined) and, for Reflect.ownKeys, a Symbol.
+
+Species absence (2027-01-02): a [[Get]] of @@species on an ECMA-262 builtin that owns no species getter (`SPECIESLESS_BUILTINS`) no longer gives an unknown native value. This removes the Realm-wide walk that kept the staging/sm/Reflect/construct.js reductions from converging. Open:
+- Other symbol-keyed reads on builtins that are not closed (@@toStringTag, @@iterator) still answer with an unknown native value. Each such constructor's full own-key list (closedOwn) would settle every key at once.
+- `Array.isArray` of a `map` result is not exact even for a plain Array receiver: the proposals add the not-an-Array branch.
+- A species constructor a program defines with Object.defineProperty still leaves the pre-definition branch and a throw branch in the proposals.

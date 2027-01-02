@@ -1,3 +1,20 @@
+- Source-value analysis (ES2026 23.1.2.5, 23.2.2.4, 24.1.2.3, 24.2.3.2, 25.1.5.3, 25.2.4.2, 27.2.4.9, 22.2.5.2; 10.4.2.3 ArraySpeciesCreate): **precision and termination.** @@species is now a known absence on the ECMA-262 builtins that own no species getter.
+  - **The rule.** `SPECIESLESS_BUILTINS` lists the ECMA-262 constructors, global functions and namespace objects of the Realm's global bindings that own no @@species: Object, Function, String, Number, Boolean, BigInt, Symbol, Proxy, Date, DataView, Iterator, WeakMap, WeakSet, WeakRef, FinalizationRegistry, the Error constructors, Math, JSON, Reflect, Atomics and the global functions. A [[Get]] of @@species on one of them publishes no native value. The read continues on the builtin's [[Prototype]], where only a program's definition answers. Before, only Object had this rule.
+  - **What happened before.** A builtin that is not closed (its own keys are not all represented) answered every unlisted key with an unknown native value. ArraySpeciesCreate, when an Array's "constructor" was such a builtin (String, say), read its @@species as that unknown value and constructed it. The unknown constructor could then reach every object passed to a native.
+  - **Effect on the Test262 harness.** `assert.deepEqual` runs `assert.deepEqual.format`, whose `value.map(...)` receives every compared value. With a String object compared, the unknown species value flowed back into `compareStructuralEquality`, whose `for-in` and `a[key]` recursion then walked the whole built-in Realm. The staging/sm/Reflect/construct.js reduction `assert.deepEqual(Reflect.construct(String, ["hello"]), new String("hello"))` plus a class instance comparison now converges in 1.6 s; before, it did not converge in 25,000,000 steps.
+  - Host bindings (Buffer, URL, TextEncoder and others) keep the previous behaviour: what they own is not ECMA-262's to decide.
+
+  New test: tests/property/builtin-species-absence runs each program in a fresh Node 26 Realm over 27 builtins. Each program does one of the following:
+  - reads `C[Symbol.species]`;
+  - maps an Array whose "constructor" is the builtin (exact proposals required);
+  - defines @@species on the builtin, or on its prototype (the proposals must be finite and include Node's).
+
+  All three cases failed on the previous commit.
+
+  Verification:
+  - `bun run build` and `bun run compliance:matrix` pass.
+  - A sweep of 684 property tests, run together with the bound-function fix that follows, showed no new failures against the baseline. eval-source-family, which is sensitive to load, failed in the sweep and passed when rerun alone.
+
 - Source-value analysis (ES2026 10.2.2 [[Construct]] step 5.a; 10.1.13 OrdinaryCreateFromConstructor; 10.1.11 OrdinaryOwnPropertyKeys): **precision and termination.** A derived class's instance whose bases are all resolved program constructors is now an ordinary object.
   - **The new predicate.** `derivedOrdinary` holds when the owner's only opaque marks are derived-class marks, those bases are resolved (`derivedAlgorithmsState` is "known"), and no builtin base has recorded a kind.
   - **Where it now applies.** The own-key listing (Object.keys, Reflect.ownKeys, for-in) and the unknown-key write rule now treat such an instance as ordinary, as do the native-escape ordinary receiver check, the property-presence check and ArraySpeciesCreate's IsArray.
