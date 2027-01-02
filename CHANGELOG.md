@@ -1,3 +1,36 @@
+- Source-value analysis (ES2026 7.1 type conversion; 19.2 global functions; 20.1.3.3 Object.prototype.isPrototypeOf; 7.3.21 OrdinaryHasInstance; 10.5.1 Proxy [[GetPrototypeOf]]): **precision and termination.** More natives now have exact Proxy internal-method entries, and the prototype-chain walk calls a Proxy's getPrototypeOf trap. Before, every native without an entry in `NATIVE_PROXY_INTERNAL_METHODS` installed every trap, with unknown keys and descriptors, on its receiver, its arguments and their prototype chains.
+  - Conversions. String, Number, BigInt, Symbol, Boolean, isNaN, isFinite, parseFloat, parseInt, the four URI functions, escape and unescape reach their argument only through ToPrimitive's [[Get]]s of @@toPrimitive, "toString" and "valueOf" (ToBoolean reads nothing). So each has an empty entry. The call's own model (`coerceCell`, `stringHintCell`) performs those reads, with their keys. A new branch (`GLOBAL_CONVERSION_FUNCTIONS`) models the global functions in the same way: isNaN and isFinite give a Boolean; parseInt (which also converts its radix) and parseFloat give a Number; the URI functions, escape and unescape give a String, and the URI functions may throw a URIError. Before, these calls fell through to the generic native.
+  - Other natives with empty entries, each one whose model already performs its reads or which performs none on a Proxy:
+    - Object.prototype.toString reads @@toStringTag in `objectText`, and IsArray asks a Proxy's target. toLocaleString is Invoke(O, "toString"), and valueOf is ToObject.
+    - The Map, Set, WeakMap and WeakSet members that call nothing check their receiver's slot and compare keys by SameValueZero.
+    - Array.isArray.
+    - Function.prototype.toString.
+    - The primitive prototypes' valueOf and toString. Number's and BigInt's toString convert their radix in the call's model.
+    - PerformEval of a non-String argument.
+    - OrdinaryHasInstance (`ordinaryInstanceSource`) and %ThrowTypeError%.
+  - The `__proto__` accessor runs only O.[[GetPrototypeOf]] or O.[[SetPrototypeOf]] on its receiver.
+  - The prototype-chain walk. The walk of OrdinaryHasInstance is now `prototypeChainWalk`. At a Proxy whose getPrototypeOf trap may be present, it calls that trap through `getPrototype` (the same model as Object.getPrototypeOf) and continues at each Object the trap returns. A throw ends the walk abruptly. Before, it called the Proxy's get trap with "prototype" and then treated every value as unknown. The walk stops at the prototype it looks for. It now answers false only where a chain can end:
+    - at null;
+    - at a prototype it does not represent;
+    - at an owner that unseen code may have reached (`ownerOriginEffects`, the origin values `getPrototype` already read).
+    It waits until a handler's getPrototypeOf lookup has a value before treating the Proxy as trapless.
+  - Object.prototype.isPrototypeOf had no value model. `prototypeOfSource` now models it through the same walk: false for a non-Object V; a TypeError for an undefined or null this value; otherwise V's chain is walked for the this value. Its Proxy entry is now empty, because the walk calls the traps itself.
+  - Effect on Test262: in staging/sm/Reflect/set.js, the harness's `assert._toString` calls `String(r)` on Proxies, so every set trap had 51 trap invocations. The analysis of the file now converges in seconds (777,000 steps, 1 GB), and the file passes. Before, it did not finish in 30 minutes, at 105 GB.
+  - Known gap: after a getPrototypeOf trap returns, the analysis still allows the invariant TypeError of 10.5.1 step 8, because it does not model extensibility.
+
+  New tests:
+  - tests/property/proxy-conversion-traps runs each of these natives on a Proxy whose every trap reports itself, and the get trap its key. The proposals must equal Node 26's reports exactly. On the previous commit every trap was proposed and the key was unknown.
+  - tests/property/proxy-instanceof-chain generates prototype chains of ordinary objects, trapped, trapless and throwing Proxies, with a 40-link stress chain, and asks instanceof or isPrototypeOf. Reports must equal Node's, except for the invariant TypeError above. On the previous commit these programs were unresolved.
+
+  Verification:
+  - `bun run build` and `bun run compliance:matrix` pass.
+  - A sweep of 681 property tests on this change together with the next one (Construct newTarget) shows only the known baseline failures.
+  - Test262 on the combined tree:
+    - staging/sm/Reflect/set.js passes in strict and sloppy mode (30 s, 2.3 GB).
+    - built-ins/Object/prototype/isPrototypeOf passes 20/20.
+    - language/expressions/instanceof passes 85/85.
+    - built-ins/Reflect/construct passes 20/20.
+
 - Source-value analysis (ES2026 10.5.6 Proxy [[DefineOwnProperty]] step 8; 6.2.6.4 FromPropertyDescriptor; 28.1.3 Reflect.defineProperty; 28.1.13 Reflect.set): **precision and termination.** A Proxy's defineProperty trap that Reflect.defineProperty or Object.defineProperty reaches now receives FromPropertyDescriptor of the Desc its attributes argument gives. Before, it received a descriptor with every field (`value`, `writable`, `get`, `set`, `enumerable`, `configurable`), each possibly absent, whose value, getter and setter were any native value. Reflect.set's receiver traps are now installed with unknown operands only while its target may be an object the store model does not represent.
   - `fromPropertyDescriptor` builds the trap's object from the ToPropertyDescriptor record `propertyDescriptor` reads (the same record the definition uses). It defines a field only when the attributes object may have it, with that field's values, and marks it absent where the object may lack it. The native's Proxy internal-method entry (`NATIVE_PROXY_INTERNAL_METHODS`), and the definition's own `writeProperty(..., "define", ...)`, pass it through `proxyInternalMethod`'s new `descriptor` operand. That operand flows to `proxyTargetMethods` and `proxyTrapCall`, and on to a trapless Proxy's target.
   - Reflect.set on a target the store model represents already calls a Proxy receiver's getOwnPropertyDescriptor and defineProperty traps with the store's own key, value and receiver (`writeComputedProperty`). Its extra generic installation, with an unknown key and an unknown descriptor, now runs only for the target's unrepresented values. For a native value that is OrdinarySet, so the trap gets a data descriptor holding the stored value (`proxyTrapDescriptor`). For an object unknown code made it stays unknown.

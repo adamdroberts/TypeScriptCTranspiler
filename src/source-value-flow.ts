@@ -188,6 +188,50 @@ const NATIVE_PROXY_INTERNAL_METHODS:ReadonlyMap<string,readonly NativeProxyOpera
     ["object-is",[]],
     ["builtin:Object",[]],
     ["builtin:valueOf",[]],
+    // The global conversion functions reach their operands only through
+    // the conversions they apply, which the call's model performs itself
+    // (`coerceCell`, `stringHintCell`): ToString, ToNumber, ToNumeric and
+    // ToBigInt (ES2026 7.1) call ToPrimitive (7.1.1), whose [[Get]]s of
+    // @@toPrimitive, "toString" and "valueOf" and the calls of what they
+    // find run there with those keys. ToBoolean (7.1.2) reads nothing. So
+    // String (22.1.1.1), Number (21.1.1.1), BigInt (21.2.1.1), Symbol
+    // (20.4.1.1), Boolean (20.3.1.1), isNaN, isFinite, parseFloat and
+    // parseInt (19.2.2-19.2.5), the URI functions (19.2.6) and escape and
+    // unescape (B.2.1) perform no other internal method on them.
+    ...["String","Number","BigInt","Symbol","Boolean","isNaN","isFinite","parseFloat","parseInt","encodeURI","encodeURIComponent","decodeURI","decodeURIComponent","escape","unescape"].map(name=>["builtin:"+name,[]] as const),
+    // Object.prototype.toString (20.1.3.6): IsArray of a Proxy asks its
+    // target, not a trap; then Get(O, @@toStringTag), which `objectText`
+    // reads with that key. toLocaleString (20.1.3.5) is Invoke(O,
+    // "toString"), read the same way; valueOf (20.1.3.7) is ToObject. The
+    // __proto__ accessor (B.2.2.1) runs O.[[GetPrototypeOf]] or
+    // O.[[SetPrototypeOf]]. PerformEval (19.2.1.1) returns a non-String
+    // argument as it is.
+    // OrdinaryHasInstance (ES2026 7.3.21), which `ordinaryInstanceSource`
+    // models: Get(C, "prototype") through the property graph and the walk
+    // of O.[[GetPrototypeOf]](), which calls a Proxy's getPrototypeOf trap.
+    // %ThrowTypeError% (10.2.4.1) only throws.
+    ["ordinary-has-instance",[]],
+    ["throw-type-error",[]],
+    ["object-text",[]],
+    ["object-locale-text",[]],
+    ["object-value-of",[]],
+    // The Map, Set, WeakMap and WeakSet members that call nothing check
+    // their receiver's internal slot (a Proxy has none: a TypeError) and
+    // compare keys by SameValueZero (24.1.3, 24.2.4, 24.3.3, 24.4.3);
+    // forEach and getOrInsertComputed call their callback and keep the
+    // fallback. Array.isArray asks a Proxy's target (IsArray, 7.2.2), and
+    // Function.prototype.toString inspects only its receiver (20.2.3.5).
+    // The primitive prototypes' valueOf and toString check their receiver's
+    // value slot (thisNumberValue and the like); Number's and BigInt's
+    // toString convert their radix (21.1.3.6, 21.2.3.3), which the call's
+    // conversion performs.
+    ...["Map","Set","WeakMap","WeakSet"].flatMap(kind=>["GET","GET_OR_INSERT","HAS","DELETE","CLEAR","KEYS","VALUES","ENTRIES","SIZE","WRITE"].map(operation=>[`collection-member:${kind}:${operation}`,[]] as const)),
+    ["array-brand",[]],
+    ["function-text",[]],
+    ...["string","number","boolean","symbol","bigint"].flatMap(kind=>[[`primitive-value:${kind}`,[]],[`primitive-text:${kind}`,[]]] as const),
+    ["proto-accessor:get",[{operand:"receiver",traps:["getPrototypeOf"],chain:false}]],
+    ["proto-accessor:set",[{operand:"receiver",traps:["setPrototypeOf"],chain:false}]],
+    ["eval",[]],
     ["species-getter",[]],
     ["legacy-function-accessor:caller:get",[]],
     ["legacy-function-accessor:caller:set",[]],
@@ -205,8 +249,9 @@ const NATIVE_PROXY_INTERNAL_METHODS:ReadonlyMap<string,readonly NativeProxyOpera
     ["object-has-own:prototype",[{operand:"receiver",traps:["getOwnPropertyDescriptor"],chain:false},{operand:0,traps:PROXY_KEY_CONVERSION,chain:true}]],
     // propertyIsEnumerable(V): ToPropertyKey(V), then this.[[GetOwnProperty]].
     ["builtin:propertyIsEnumerable",[{operand:"receiver",traps:["getOwnPropertyDescriptor"],chain:false},{operand:0,traps:PROXY_KEY_CONVERSION,chain:true}]],
-    // isPrototypeOf(V): V.[[GetPrototypeOf]]() down V's chain.
-    ["builtin:isPrototypeOf",[{operand:0,traps:["getPrototypeOf"],chain:true}]],
+    // isPrototypeOf(V): V.[[GetPrototypeOf]]() down V's chain, which
+    // `prototypeOfSource` walks, calling each getPrototypeOf trap it meets.
+    ["builtin:isPrototypeOf",[]],
     // Object/Reflect.getPrototypeOf and setPrototypeOf: the target's own method.
     ["object-get-prototype",[{operand:0,traps:["getPrototypeOf"],chain:false}]],
     ["reflect-get-prototype",[{operand:0,traps:["getPrototypeOf"],chain:false}]],
@@ -261,6 +306,9 @@ const BUILTIN_ARGUMENT_ESCAPE:ReadonlyMap<string,EscapeReachKind|null>=new Map([
  * ToNumber, then GetPrototypeFromConstructor), encodeURI, encodeURIComponent,
  * decodeURI, decodeURIComponent (19.2.6: ToString) and escape, unescape
  * (B.2.1: ToString). They throw a native error or what that code throws. */
+/** The global functions that only convert their arguments to a Number or
+ * a String (ES2026 19.2.2-19.2.6, B.2.1). */
+const GLOBAL_CONVERSION_FUNCTIONS:ReadonlySet<string>=new Set(["isNaN","isFinite","parseFloat","parseInt","encodeURI","encodeURIComponent","decodeURI","decodeURIComponent","escape","unescape"]);
 const ARGUMENT_CONVERSION_BUILTINS:ReadonlySet<string>=new Set(["Date","encodeURI","encodeURIComponent","decodeURI","decodeURIComponent","escape","unescape"]);
 type SourcePropertyKey = string | symbol;
 type PrimitiveHint = "string" | "number" | "default";
@@ -5324,13 +5372,19 @@ class SourceValueFlow {
         if(this.typedArrayInstance(owner))keys.add(null);
         return [...keys];
     }
+    /** The unknown values an owner's fields and prototype may hold because
+     * code the analysis does not see reached the owner (its shape's origin
+     * atoms). */
+    private ownerOriginEffects(owner:ObjectOwner):Cell {
+        let effects=this.ownerFieldEffects.get(owner);
+        if(!effects){effects=this.newCell();this.ownerFieldEffects.set(owner,effects);this.copy(owner.shape,effects,"origin");}
+        return effects;
+    }
     private attachField(owner:ObjectOwner,key:SourcePropertyKey,cell:Cell):void {
         if(owner.fields.has(key))return;
         this.propertyLocations.add(cell);owner.fields.set(key,cell);this.publish(owner.shape,this.primitive(key));
         if(this.ownerRealms.has(owner)&&typeof key==="string"&&this.immutableGlobalBinding(key)){this.markReadonly(owner,key,true);return;}
-        let effects=this.ownerFieldEffects.get(owner);
-        if(!effects){effects=this.newCell();this.ownerFieldEffects.set(owner,effects);this.copy(owner.shape,effects,"origin");}
-        this.copy(effects,cell);
+        this.copy(this.ownerOriginEffects(owner),cell);
         const unknown=this.unknownPropertyLocations.get(owner);if(unknown)this.borrowUnknownProperty(unknown,key,cell);
     }
     private field(owner: ObjectOwner, key: SourcePropertyKey): Cell {
@@ -10712,11 +10766,7 @@ class SourceValueFlow {
             const owner=this.ordinaryOwner(atom);
             if(owner){
                 this.watch(rule,owner.shape);
-                if(!owner.immutableOwn){
-                    let effects=this.ownerFieldEffects.get(owner);
-                    if(!effects){effects=this.newCell();this.ownerFieldEffects.set(owner,effects);this.copy(owner.shape,effects,"origin");}
-                    this.copyRead(effects,result,context);
-                }
+                if(!owner.immutableOwn)this.copyRead(this.ownerOriginEffects(owner),result,context);
                 if(selected.has(atom))continue;selected.add(atom);
                 if(owner.proxy){
                     const proxy=owner.proxy,method=this.property(proxy.handler,"getPrototypeOf",context),callee=this.newCell(),returned=this.newCell();
@@ -11594,6 +11644,65 @@ class SourceValueFlow {
         this.invoke(context,callee,objects,[{cell:value,spread:false}],returned);this.copy(this.booleanPrimitive(returned),result);
         this.copy(this.ordinaryInstanceSource(value,ordinary,context),result);return result;
     }
+    /** OrdinaryHasInstance's loop (ES2026 7.3.21 step 4) and
+     * Object.prototype.isPrototypeOf's (20.1.3.3 step 3): O.[[GetPrototypeOf]]()
+     * from `start` until `goal` (null: never met) or null, publishing
+     * the answers into `result` and any abrupt completion of a Proxy trap. */
+    private prototypeChainWalk(start:ObjectOwner,goal:ObjectOwner|null,result:Cell,rule:Rule,context:ts.Node):void {
+        const pending=[start],visited=new Set<ObjectOwner>();while(pending.length){const current=pending.pop()!;if(visited.has(current))continue;visited.add(current);this.watch(rule,current.shape);
+            // A Proxy without a getPrototypeOf trap answers with its
+            // target's [[GetPrototypeOf]] (ES2026 10.5.1 step 7), so
+            // the walk continues at its targets; a native target's
+            // chain is not represented and may hold the prototype.
+            // With a trap, O.[[GetPrototypeOf]]() calls it with the
+            // target (ES2026 10.5.1 step 6): getPrototype models that
+            // call, and the walk continues at each Object it returns;
+            // a throw or a failed invariant check ends it abruptly.
+            // The walk answers false only where a chain can end:
+            // at null, at a prototype the analysis does not
+            // represent, or at an owner unseen code may have
+            // reached (its prototype may then be anything). It
+            // stops at the prototype it looks for (step 4.c).
+            if(!current.immutableOwn){const effects=this.ownerOriginEffects(current);this.watch(rule,effects);if(effects.values.size){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}}
+            let parents=current.prototype;
+            // Until the handler's getPrototypeOf lookup has a value,
+            // whether the trap runs is not known yet.
+            if(current.proxy){const targets=this.traplessProxyTargets(current,["getPrototypeOf"],rule);if(targets&&!this.proxyTrapLookups.get(current)!.get("getPrototypeOf")!.values.size)continue;if(targets){pending.push(...targets.owners);if(targets.natives){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));}continue;}
+                const proxyAtom=this.ownerAtoms.get(current)?.get("object");
+                if(proxyAtom)parents=this.getPrototype(this.atomCell(proxyAtom),context,false);else{this.proxyReadEffects(current,"prototype","get",context);this.activateOpaqueEffect(context);this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));continue;}}
+            if(!parents){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));continue;}
+            this.watch(rule,parents);for(const parent of parents.values){
+                if(parent.tag==="abrupt"||parent.tag==="pending-source"){this.publish(result,parent);continue;}
+                const next=this.ordinaryOwner(parent);
+                if(next&&next===goal){this.publish(result,this.primitive(true));continue;}
+                if(next){pending.push(next);continue;}
+                if(parent.tag==="unknown"||parent.tag==="opaque-object")this.publish(result,this.primitive(true));
+                this.publish(result,this.primitive(false));
+            }
+        }
+    }
+    /** Object.prototype.isPrototypeOf(V) (ES2026 20.1.3.3): false for a
+     * non-Object V; otherwise ToObject(this value), a TypeError for undefined
+     * or null, then V's chain is walked looking for it. A primitive this
+     * value's wrapper is new, so the walk, which still runs every trap it
+     * meets, answers false. */
+    private prototypeOfSource(value:Cell,receiver:Cell,context:ts.Node):Cell {
+        let calls=this.instanceSources.get(context);if(!calls){calls=new Map();this.instanceSources.set(context,calls);}
+        const key="prototype-of:"+value.id+":"+receiver.id,prior=calls.get(key);if(prior)return prior;
+        const result=this.newCell();calls.set(key,result);let rule!:Rule;
+        rule=this.rule([value,receiver],()=>{for(const input of value.values){
+            if(input.tag==="pending-source"||input.tag==="abrupt")continue;
+            const owner=this.ordinaryOwner(input);
+            if(!owner){if(input.tag==="unknown"||input.tag==="opaque-object"){this.publish(result,this.primitive(true));this.publish(result,this.primitive(false));if(receiver.values.has(this.primitive(undefined))||receiver.values.has(this.primitive(null))){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));}}else this.publish(result,this.primitive(false));continue;}
+            for(const atom of receiver.values){
+                if(atom.tag==="pending-source"||atom.tag==="abrupt")continue;
+                if(atom===this.primitive(undefined)||atom===this.primitive(null)){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(context);if(handler)this.publish(handler,this.nativeException(context,"TypeError"));continue;}
+                const goal=this.ordinaryOwner(atom);
+                if(!goal&&(atom.tag==="unknown"||atom.tag==="opaque-object"))this.publish(result,this.primitive(true));
+                this.prototypeChainWalk(owner,goal,result,rule,context);
+            }
+        }});return result;
+    }
     private ordinaryInstanceSource(value:Cell,target:Cell,context:ts.Node):Cell {
         let calls=this.instanceSources.get(context);if(!calls){calls=new Map();this.instanceSources.set(context,calls);}
         const key="ordinary:"+value.id+":"+target.id,prior=calls.get(key);if(prior)return prior;
@@ -11612,16 +11721,7 @@ class SourceValueFlow {
                     // native's result, unknown code's) may be any object, so
                     // its chain may hold the prototype.
                     if(!owner){if(input.tag==="unknown"||input.tag==="opaque-object")this.publish(result,this.primitive(true));if(input.tag!=="pending-source"&&input.tag!=="abrupt")this.publish(result,this.primitive(false));continue;}
-                    const pending=[owner],visited=new Set<ObjectOwner>();while(pending.length){const current=pending.pop()!;if(visited.has(current))continue;visited.add(current);this.watch(rule,current.shape);
-                        // A Proxy without a getPrototypeOf trap answers with its
-                        // target's [[GetPrototypeOf]] (ES2026 10.5.1 step 7), so
-                        // the walk continues at its targets; a native target's
-                        // chain is not represented and may hold the prototype.
-                        // A trap may return any object.
-                        if(current.proxy){const targets=this.traplessProxyTargets(current,["getPrototypeOf"],rule);if(targets){pending.push(...targets.owners);if(targets.natives)this.publish(result,this.primitive(true));continue;}this.proxyReadEffects(current,"prototype","get",context);this.activateOpaqueEffect(context);this.publish(result,this.primitive(true));}
-                        if(current.prototype){this.watch(rule,current.prototype);for(const parent of current.prototype.values){if(this.ordinaryOwner(parent)===this.ordinaryOwner(atom)||parent.tag==="unknown"||parent.tag==="opaque-object")this.publish(result,this.primitive(true));const next=this.ordinaryOwner(parent);if(next)pending.push(next);}}
-                    }
-                    this.publish(result,this.primitive(false));
+                    this.prototypeChainWalk(owner,this.ordinaryOwner(atom),result,rule,context);
                 }
             }
         });return result;
@@ -15808,6 +15908,31 @@ class SourceValueFlow {
                         if(primitive?.constructible){
                             const argumentValue=argument(0)??this.primitiveDefault(primitive.kind),input=argv===null?this.defaultedPrimitiveInput(argumentValue,primitive.kind):argumentValue,converted=primitive.kind==="number"?this.coerceCell(input,node,"Number"):primitive.kind==="string"?this.stringHintCell(input,node,!invocation.construct):this.booleanPrimitive(input);
                             if(invocation.construct)this.copy(this.boxedPrimitive(converted,primitive.kind,node,invocation.newTarget??invocation.target),result);else this.copy(converted,result);
+                            continue;
+                        }
+                        // isNaN and isFinite (ES2026 19.2.3, 19.2.2) are ToNumber of
+                        // their argument, parseFloat (19.2.4) ToString of it, and
+                        // parseInt (19.2.5) ToString of the string, then ToInt32 of
+                        // the radix. The URI functions (19.2.6) and escape and
+                        // unescape (B.2.1) are ToString of it and return a String;
+                        // the URI functions throw a URIError for a malformed
+                        // sequence. None reads its argument otherwise, so what it
+                        // reaches runs only through those conversions.
+                        if(atom.name==="isPrototypeOf"){
+                            if(invocation.construct){this.publish(result,this.abrupt);const handler=this.exceptionHandlers.get(node);if(handler)this.publish(handler,this.nativeException(node));continue;}
+                            this.copy(this.prototypeOfSource(argument(0)??omittedArgument,invocation.receiver,node),result);continue;
+                        }
+                        if (GLOBAL_CONVERSION_FUNCTIONS.has(atom.name)) {
+                            const handler = this.exceptionHandlers.get(node);
+                            if(invocation.construct){this.publish(result,this.abrupt);if(handler)this.publish(handler,this.nativeException(node));continue;}
+                            const input = argument(0) ?? omittedArgument;
+                            if (atom.name === "isNaN" || atom.name === "isFinite") {this.watchText(rule, this.coerceCell(input, node, "Number")); this.publish(result, this.primitive(false)); this.publish(result, this.primitive(true));}
+                            else {
+                                this.watch(rule, this.stringHintCell(input, node));
+                                if (atom.name === "parseInt") this.watchText(rule, this.coerceCell(argument(1) ?? omittedArgument, node, "Number"));
+                                if (atom.name === "parseInt" || atom.name === "parseFloat") this.publish(result, this.numberValue());
+                                else {this.publish(result, this.unknownString); if (handler && atom.name.includes("URI")) this.publish(handler, this.nativeException(node, "URIError"));}
+                            }
                             continue;
                         }
                         if (NUMERIC_CONVERSIONS.has(atom.name)) {
